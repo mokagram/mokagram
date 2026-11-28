@@ -532,6 +532,7 @@ base::weak_qptr<Ui::RpWidget> InnerWidget::createPinnedToTop(
 				controller->showSection(Info::Saved::MakeMusic(shown));
 			},
 		});
+	content->setProperty("mokaExpandOnScroll", true);
 	content->backRequest(
 	) | rpl::start_to_stream(_backClicks, content->lifetime());
 	content->setOnlineCount(_onlineCount.events());
