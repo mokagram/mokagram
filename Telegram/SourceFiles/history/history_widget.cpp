@@ -288,6 +288,10 @@ constexpr auto kMokaComposerButton = "moka-composer-button";
 
 // Mokagram: панель ввода парит баббло́м, отступ от краёв окна.
 [[nodiscard]] int MokaBubbleSkip() {
+	return style::ConvertScale(14);
+}
+
+[[nodiscard]] int MokaBubbleVerticalSkip() {
 	return style::ConvertScale(10);
 }
 
@@ -9215,12 +9219,12 @@ void HistoryWidget::updateHistoryGeometry(
 			|| isJoinChannel()
 			|| isMuteUnmute()
 			|| isReportMessages())) {
-		newScrollHeight -= _unblock->height() + MokaBubbleSkip();
+		newScrollHeight -= _unblock->height() + MokaBubbleVerticalSkip();
 	} else {
 		if (editingMessage() || _canSendMessages) {
 			newScrollHeight -= (fieldHeight()
 				+ 2 * st::historySendPadding
-				+ MokaBubbleSkip());
+				+ MokaBubbleVerticalSkip());
 		} else if (_sendRestriction) {
 			newScrollHeight -= _sendRestriction->height();
 		}
