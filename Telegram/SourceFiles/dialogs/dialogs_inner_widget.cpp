@@ -111,6 +111,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_layers.h"
 #include "styles/style_media_player.h"
 #include "styles/style_menu_icons.h"
+#include "styles/style_widgets.h"
+#include "styles/style_window.h"
 #include "mokagram/streamer/mokagram_streamer.h"
 
 #include <QtWidgets/QApplication>
