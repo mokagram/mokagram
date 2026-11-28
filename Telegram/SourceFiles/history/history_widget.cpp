@@ -8126,7 +8126,8 @@ void HistoryWidget::updateSendAsFileGeometry() {
 
 void HistoryWidget::moveFieldControls() {
 	auto keyboardHeight = 0;
-	auto bottom = height() - MokaBubbleSkip();
+	// Mokagram: край баббла ввода совпадает с краем чата.
+	auto bottom = height();
 	auto maxKeyboardHeight = computeMaxFieldHeight() - fieldHeight();
 	_keyboard->resizeToWidth(width(), maxKeyboardHeight);
 	if (_kbShown) {
