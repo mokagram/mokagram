@@ -20,6 +20,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "settings/settings_credits_graphics.h" // CreditsEntryBoxStyleOverrides
+#include "ui/boxes/about_cocoon_box.h"
 #include "ui/color_contrast.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/shadow.h"
