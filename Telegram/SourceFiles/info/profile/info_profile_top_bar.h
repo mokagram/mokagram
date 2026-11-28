@@ -9,6 +9,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/object_ptr.h"
 #include "data/data_boosts.h"
+#include "info/info_controller.h"
+#include "info/profile/info_profile_badge.h"
 #include "info/profile/tabs/info_profile_tab_top_bar_bindings.h"
 #include "mokagram/music/mokagram_music_presence.h"
 #include "ui/controls/swipe_handler_data.h"
@@ -36,6 +38,10 @@ namespace Lottie {
 class Animation;
 class MultiPlayer;
 } // namespace Lottie
+
+namespace Mokagram::ProfileBanner {
+class Player;
+} // namespace Mokagram::ProfileBanner
 
 namespace Ui {
 class UploadProgressOverlay;
@@ -364,6 +370,7 @@ private:
 	bool _communityEffect = false;
 	QImage _monoforumMask;
 	std::unique_ptr<Ui::VideoUserpicPlayer> _videoUserpicPlayer;
+	std::unique_ptr<Mokagram::ProfileBanner::Player> _profileBanner;
 	std::unique_ptr<TopicIconView> _topicIconView;
 	std::unique_ptr<Ui::UploadProgressOverlay> _uploadOverlay;
 	rpl::lifetime _uploadLifetime;
