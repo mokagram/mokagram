@@ -90,6 +90,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/power_saving.h"
 #include "ui/rect.h"
 #include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
 #include "ui/style/style_core_palette.h"
 #include "window/section_widget.h"
 #include "window/window_session_controller.h"
