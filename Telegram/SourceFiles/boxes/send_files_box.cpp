@@ -73,6 +73,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/ui_utility.h"
 #include "ui/vertical_list.h"
 #include "window/window_controller.h"
+#include "window/window_session_controller.h"
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "mokagram/appearance/mokagram_appearance.h"
