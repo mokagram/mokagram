@@ -369,6 +369,14 @@ MainWidget::MainWidget(
 		setupConnectingWidget();
 	}
 
+	// Mokagram: reload the open social panel when the service changes.
+	Mokagram::TikTok::ServiceChanges() | rpl::on_next([=] {
+		if (tiktokColumnShown()) {
+			destroyThirdSection();
+			updateControlsGeometry();
+		}
+	}, lifetime());
+
 	_history->cancelRequests(
 	) | rpl::on_next([=] {
 		handleHistoryBack();

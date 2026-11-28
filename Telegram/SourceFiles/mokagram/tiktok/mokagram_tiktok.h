@@ -15,6 +15,7 @@ namespace Mokagram::TikTok {
 void SetColumnWidth(QWidget &window, int width);
 
 [[nodiscard]] Ui::IconButton *MakeButton(QWidget *parent);
+[[nodiscard]] rpl::producer<> ServiceChanges();
 [[nodiscard]] std::shared_ptr<Window::SectionMemento> MakeSection();
 [[nodiscard]] bool IsSection(not_null<Window::SectionMemento*> memento);
 

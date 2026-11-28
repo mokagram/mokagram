@@ -2,25 +2,29 @@
 #include "mokagram/tiktok/mokagram_tiktok.h"
 
 #include "lang/lang_keys.h"
+#include "mokagram/lang/mokagram_lang.h"
+#include "mokagram/settings/mokagram_settings.h"
 #include "styles/style_info.h"
 #include "styles/style_widgets.h"
 #include "ui/painter.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
+#include "ui/widgets/popup_menu.h"
 #include "webview/webview_embed.h"
 #include "webview/webview_interface.h"
 #include "window/section_memento.h"
 #include "window/section_widget.h"
 
+#include <QContextMenuEvent>
 #include <QSvgRenderer>
 #include <QTemporaryDir>
 #include <QUrl>
 
+#include <array>
+
 namespace Mokagram::TikTok {
 namespace {
 
-constexpr auto kTitle = "TikTok";
-constexpr auto kUrl = "https://www.tiktok.com/";
 constexpr auto kWidthProperty = "mokaTikTokWidth";
 
 // The desktop feed has a minimum width for navigation, video and actions.
@@ -47,8 +51,8 @@ constexpr auto kFitPage = R"JS(
 })();
 )JS";
 
-// TikTok brand mark from Simple Icons (CC0).
-constexpr auto kLogoPath =
+// Brand marks from Simple Icons (CC0).
+constexpr auto kTikTokLogo =
 	"M12.525.02c1.31-.02 2.61-.01 3.91-.02.08 1.53.63 3.09 1.75 4.17"
 	" 1.12 1.11 2.7 1.62 4.24 1.79v4.03c-1.44-.05-2.89-.35-4.2-.97"
 	"-.57-.26-1.1-.59-1.62-.93-.01 2.92.01 5.84-.02 8.75-.08 1.4-.54"
@@ -60,23 +64,133 @@ constexpr auto kLogoPath =
 	" 3.02 3.5 2.87 1.12-.01 2.19-.66 2.77-1.61.19-.33.4-.67"
 	".41-1.06.1-1.79.06-3.57.07-5.36.01-4.03-.01-8.05.02-12.07z";
 
+constexpr auto kTwitterLogo =
+	"M14.234 10.162 22.977 0h-2.072l-7.591 8.824L7.251 0H.258"
+	"l9.168 13.343L.258 24H2.33l8.016-9.318L16.749 24h6.993z"
+	"m-2.837 3.299-.929-1.329L3.076 1.56h3.182l5.965 8.532"
+	".929 1.329 7.754 11.09h-3.182z";
+
+constexpr auto kShortsLogo =
+	"m18.931 9.99-1.441-.601 1.717-.913a4.48 4.48 0 0 0 1.874-6.078"
+	" 4.506 4.506 0 0 0-6.09-1.874L4.792 5.929a4.504 4.504 0 0 0"
+	"-2.402 4.193 4.521 4.521 0 0 0 2.666 3.904c.036.012 1.442.6"
+	" 1.442.6l-1.706.901a4.51 4.51 0 0 0-2.369 3.967A4.528 4.528"
+	" 0 0 0 6.93 24c.725 0 1.437-.174 2.08-.508l10.21-5.406a4.494"
+	" 4.494 0 0 0 2.39-4.192 4.525 4.525 0 0 0-2.678-3.904Z"
+	"M9.597 15.19V8.824l6.007 3.184z";
+
+struct Service {
+	const char *title;
+	const char *url;
+	const char *logo;
+	QStringView domain;
+	QStringView alternateDomain;
+};
+
+constexpr auto kServices = std::array{
+	Service{
+		"TikTok",
+		"https://www.tiktok.com/",
+		kTikTokLogo,
+		u"tiktok.com",
+		{},
+	},
+	Service{
+		"Twitter (X)",
+		"https://x.com/",
+		kTwitterLogo,
+		u"x.com",
+		u"twitter.com",
+	},
+	Service{
+		"YouTube Shorts",
+		"https://www.youtube.com/shorts",
+		kShortsLogo,
+		u"youtube.com",
+		{},
+	},
+};
+
+[[nodiscard]] const QString &ServiceKey() {
+	static const auto result = [] {
+		const auto key = u"social.service"_q;
+		Settings::Register({
+			.key = key,
+			.title = key,
+			.kind = Settings::Kind::Int,
+			.defaultValue = 0,
+			.minValue = 0,
+			.maxValue = int(kServices.size()) - 1,
+			.hidden = true,
+		});
+		return key;
+	}();
+	return result;
+}
+
+[[nodiscard]] QString ServiceTitle(const Service &service) {
+	return QString::fromUtf8(Lang::Tr(service.title));
+}
+
+[[nodiscard]] bool AllowsNavigation(
+		const Service &service,
+		const QUrl &url,
+		bool popup) {
+	if (popup || !url.isValid() || url.scheme() != u"https"_q) {
+		return false;
+	}
+	const auto host = url.host();
+	const auto matches = [&](QStringView domain) {
+		return !domain.isEmpty() && (host == domain
+			|| (host.size() > domain.size()
+				&& host.endsWith(domain)
+				&& host[host.size() - domain.size() - 1] == u'.'));
+	};
+	return matches(service.domain) || matches(service.alternateDomain);
+}
+
 class Button final : public Ui::IconButton {
 public:
 	explicit Button(QWidget *parent)
 	: IconButton(parent, st::topBarSearch) {
-		setAccessibleName(QString::fromLatin1(kTitle));
+		setFocusPolicy(Qt::TabFocus);
+		Settings::IntValue(ServiceKey()) | rpl::on_next([=](int index) {
+			_index = index;
+			const auto title = ServiceTitle(kServices[_index]);
+			const auto hint = QString::fromUtf8(Lang::Tr(
+				"Нажмите правой кнопкой, чтобы сменить сервис"));
+			setAccessibleName(title);
+			setAccessibleDescription(hint);
+			setToolTip(title + u'\n' + hint);
+			update();
+		}, lifetime());
 	}
 
 protected:
+	void contextMenuEvent(QContextMenuEvent *e) override {
+		const auto menu = new Ui::PopupMenu(this);
+		for (auto i = 0; i != int(kServices.size()); ++i) {
+			menu->addAction(ServiceTitle(kServices[i]), [=] {
+				Settings::SetInt(ServiceKey(), i);
+			})->setEnabled(i != _index);
+		}
+		menu->popup(e->reason() == QContextMenuEvent::Keyboard
+			? mapToGlobal(rect().bottomLeft())
+			: e->globalPos());
+		e->accept();
+	}
+
 	void paintEvent(QPaintEvent *) override {
 		auto p = QPainter(this);
 		paintRipple(p, st().rippleAreaPosition);
-		const auto color = isOver() ? st::menuIconFgOver : st::menuIconFg;
+		const auto color = (isOver() || hasFocus())
+			? st::menuIconFgOver
+			: st::menuIconFg;
 		const auto size = style::ConvertScale(18);
 		const auto svg = QByteArray("<svg xmlns='http://www.w3.org/2000/svg'"
 			" viewBox='0 0 24 24'><path fill='")
 			+ color->c.name().toLatin1()
-			+ "' d='" + kLogoPath + "'/></svg>";
+			+ "' d='" + kServices[_index].logo + "'/></svg>";
 		auto renderer = QSvgRenderer(svg);
 		renderer.render(&p, QRectF(
 			(width() - size) / 2.,
@@ -84,13 +198,17 @@ protected:
 			size,
 			size));
 	}
+
+private:
+	int _index = 0;
 };
 
 class Section final : public Window::SectionWidget {
 public:
 	Section(
 		QWidget *parent,
-		not_null<Window::SessionController*> controller);
+		not_null<Window::SessionController*> controller,
+		const Service &service);
 	~Section() override;
 
 	bool showInternal(
@@ -133,10 +251,11 @@ private:
 
 Section::Section(
 	QWidget *parent,
-	not_null<Window::SessionController*> controller)
+	not_null<Window::SessionController*> controller,
+	const Service &service)
 : SectionWidget(parent, controller)
 , _title(Ui::CreateChild<Ui::FlatLabel>(
-	this, QString::fromLatin1(kTitle), st::infoTopBarTitle))
+	this, ServiceTitle(service), st::infoTopBarTitle))
 , _close(Ui::CreateChild<Ui::IconButton>(this, st::infoTopBarClose))
 , _error(Ui::CreateChild<Ui::FlatLabel>(
 	this, tr::lng_bot_webview_failed(tr::now), st::defaultFlatLabel)) {
@@ -152,12 +271,10 @@ Section::Section(
 	if (_webview->widget()) {
 		_failed = false;
 		_error->hide();
-		_webview->setNavigationPolicyHandler([](QString address, bool popup) {
-			const auto url = QUrl(address);
-			const auto host = url.host();
-			return !popup
-				&& url.scheme() == u"https"_q
-				&& (host == u"tiktok.com"_q || host.endsWith(u".tiktok.com"_q));
+		_webview->setNavigationPolicyHandler([service](
+				QString address,
+				bool popup) {
+			return AllowsNavigation(service, QUrl(address), popup);
 		});
 		_webview->setNavigationDoneHandler([=](bool success) {
 			if (!_loaded) {
@@ -166,8 +283,10 @@ Section::Section(
 				showFinishedHook();
 			}
 		});
-		_webview->init(QByteArray(kFitPage));
-		_webview->navigate(QString::fromLatin1(kUrl));
+		if (service.domain == u"tiktok.com") {
+			_webview->init(QByteArray(kFitPage));
+		}
+		_webview->navigate(QString::fromLatin1(service.url));
 	}
 }
 
@@ -233,7 +352,8 @@ public:
 		if (column != Window::Column::Third) {
 			return nullptr;
 		}
-		auto result = object_ptr<Section>(parent, controller);
+		const auto &service = kServices[Settings::Int(ServiceKey())];
+		auto result = object_ptr<Section>(parent, controller, service);
 		result->setGeometry(geometry);
 		return result;
 	}
@@ -253,6 +373,10 @@ void SetColumnWidth(QWidget &window, int width) {
 
 Ui::IconButton *MakeButton(QWidget *parent) {
 	return Ui::CreateChild<Button>(parent);
+}
+
+rpl::producer<> ServiceChanges() {
+	return Settings::IntValue(ServiceKey()) | rpl::skip(1) | rpl::to_empty;
 }
 
 std::shared_ptr<Window::SectionMemento> MakeSection() {
