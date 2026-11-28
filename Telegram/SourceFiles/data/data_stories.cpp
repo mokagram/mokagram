@@ -27,6 +27,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
+#include "storage/storage_account.h"
 #include "mokagram/ghost/mokagram_ghost.h"
 #include "ui/layers/show.h"
 #include "ui/text/text_utilities.h"
