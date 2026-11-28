@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/history_item_components.h"
 
+#include "api/api_bot.h"
 #include "mokagram/scam/mokagram_scam.h"
 
 #include "api/api_text_entities.h"
