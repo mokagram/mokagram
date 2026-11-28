@@ -55,6 +55,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/components/factchecks.h"
 #include "data/components/sponsored_messages.h"
 #include "data/data_channel.h"
+#include "data/data_chat.h"
 #include "mokagram/history/mokagram_history.h"
 #include "data/data_forum_topic.h"
 #include "data/data_message_reactions.h"
