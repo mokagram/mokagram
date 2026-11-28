@@ -6,7 +6,6 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/history_widget.h"
-#include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/inline/mokagram_inline_ui.h"
 #include "mokagram/effects/mokagram_effects.h"
 #include "mokagram/effects/mokagram_black_hole.h"
@@ -86,14 +85,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_histories.h"
 #include "data/data_message_reactions.h"
 #include "data/data_peer_values.h" // Data::AmPremiumValue.
+#include "data/data_session.h"
 #include "data/data_photo.h"
 #include "data/data_photo_media.h"
 #include "data/data_poll.h"
 #include "data/data_premium_limits.h" // Data::PremiumLimits.
+#include "data/data_todo_list.h"
+#include "data/data_user.h"
+#include "data/data_web_page.h"
 #include "data/stickers/data_stickers.h"
 #include "data/stickers/data_custom_emoji.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "dialogs/dialogs_key.h"
 #include "mokagram/history/mokagram_history.h"
 #include "mokagram/saveinator/mokagram_saveinator.h"
 #include "mokagram/commands/mokagram_commands.h"
@@ -284,7 +288,7 @@ constexpr auto kMokaComposerButton = "moka-composer-button";
 
 // Mokagram: панель ввода парит баббло́м, отступ от краёв окна.
 [[nodiscard]] int MokaBubbleSkip() {
-	return Mokagram::Appearance::UseMaterial3() ? style::ConvertScale(10) : 0;
+	return style::ConvertScale(10);
 }
 
 constexpr auto kMokaComposeOverlay = "moka-compose-overlay";
@@ -307,6 +311,25 @@ constexpr auto kMokaComposeOverlay = "moka-compose-overlay";
 
 [[nodiscard]] int MokaBubbleRadius(int height) {
 	return std::min(style::ConvertScale(22), height / 2);
+}
+
+[[nodiscard]] const style::InputField &MokaComposerFieldStyle() {
+	static const auto result = [] {
+		auto field = st::historyComposeField;
+		field.textBg = st::transparent;
+		field.textBgActive = st::transparent;
+		return field;
+	}();
+	return result;
+}
+
+[[nodiscard]] const style::EmojiButton &MokaComposerEmojiStyle() {
+	static const auto result = [] {
+		auto style = st::historyAttachEmoji;
+		style.bg = st::transparent;
+		return style;
+	}();
+	return result;
 }
 
 // Mokagram: плашки вместо поля (JOIN, UNMUTE, START, UNBLOCK) тоже баббл.
@@ -363,9 +386,6 @@ private:
 		QWidget *parent,
 		const QString &text,
 		const style::FlatButton &st) {
-	if (!Mokagram::Appearance::UseMaterial3()) {
-		return object_ptr<Ui::FlatButton>(parent, text, st);
-	}
 	return object_ptr<Ui::FlatButton>::fromRaw(
 		new MokaBubbleButton(parent, text, st));
 }
@@ -487,7 +507,7 @@ HistoryWidget::HistoryWidget(
 	QString(),
 	st::historyComposeButton))
 , _attachToggle(this, st::historyAttach)
-, _tabbedSelectorToggle(this, st::historyAttachEmoji)
+, _tabbedSelectorToggle(this, MokaComposerEmojiStyle())
 , _botKeyboardShow(this, st::historyBotKeyboardShow)
 , _botKeyboardHide(this, st::historyBotKeyboardHide)
 , _botCommandStart(this, st::historyBotCommandStart)
@@ -499,7 +519,7 @@ HistoryWidget::HistoryWidget(
 , _forwardPanel(std::make_unique<ForwardPanel>([=] { updateField(); }))
 , _field(
 	this,
-	st::historyComposeField,
+	MokaComposerFieldStyle(),
 	Ui::InputField::Mode::MultiLine,
 	tr::lng_message_ph())
 , _richDraftPreview(std::make_unique<HistoryView::Controls::RichDraftPreview>(
@@ -545,9 +565,7 @@ HistoryWidget::HistoryWidget(
 	setAcceptDrops(true);
 	setVisualTabOrder(true);
 	// Mokagram: expose the adjoining strip surface to the chat header.
-	if (Mokagram::Appearance::UseMaterial3()) {
-		_topBars->setProperty("moka-strip-stack", true);
-	}
+	_topBars->setProperty("moka-strip-stack", true);
 
 	// Mokagram: панель ввода рисуется слоем поверх ленты, чтобы
 	// переписка была видна под скруглёнными углами и по бокам баббла.
@@ -910,13 +928,11 @@ HistoryWidget::HistoryWidget(
 	});
 	InitMessageFieldFade(_field, st::historyComposeField.textBg);
 	// Mokagram: плейсхолдер и текст по центру пилюли (шрифт садил их ниже на 3px).
-	if (Mokagram::Appearance::UseMaterial3()) {
-		_field->setAdditionalMargins(QMargins(
-			0,
-			-style::ConvertScale(3),
-			0,
-			style::ConvertScale(3)));
-	}
+	_field->setAdditionalMargins(QMargins(
+		0,
+		-style::ConvertScale(3),
+		0,
+		style::ConvertScale(3)));
 
 	setupFastButtonMode();
 	initAiButton();
@@ -1034,7 +1050,7 @@ HistoryWidget::HistoryWidget(
 	_botCommandStart->addClickHandler([=] { startBotCommand(); });
 
 	_topShadow->hide();
-	if (Mokagram::Appearance::UseMaterial3()) {
+	{
 		// Mokagram: линия под шапкой не нужна, шапка скруглена.
 		const auto effect = new QGraphicsOpacityEffect(_topShadow);
 		effect->setOpacity(0.);
@@ -8226,6 +8242,7 @@ void HistoryWidget::updateFieldSize() {
 	const auto kbShowShown = _history && !_kbShown && _keyboard->hasMarkup();
 	auto fieldWidth = width()
 		- _attachToggle->width()
+		- style::ConvertScale(34)
 		- st::historySendRight
 		- 2 * MokaBubbleSkip()
 		- _send->width()
@@ -9230,8 +9247,7 @@ void HistoryWidget::updateHistoryGeometry(
 			|| isMuteUnmute()
 			|| isReportMessages());
 	const auto mokaField = (editingMessage() || _canSendMessages);
-	const auto mokaFloat = Mokagram::Appearance::UseMaterial3()
-		&& !isChoosingTheme()
+	const auto mokaFloat = !isChoosingTheme()
 		&& !isSearching()
 		&& !_kbShown
 		&& (mokaButtons || mokaField);
@@ -10344,9 +10360,7 @@ void HistoryWidget::setupTranslateBar() {
 		_translateBarHeight = height;
 		updateHistoryGeometry();
 		updateControlsGeometry();
-		if (Mokagram::Appearance::UseMaterial3()) {
-			_topBar->update(); // Redraw the seam when the strip opens or closes.
-		}
+		_topBar->update(); // Mokagram: redraw the seam when the strip opens or closes.
 		_topDelta = 0;
 	}, _translateBar->lifetime());
 
@@ -12160,8 +12174,8 @@ void HistoryWidget::drawField(Painter &p, const QRect &rect) {
 	}
 	p.setInactive(
 		controller()->isGifPausedAtLeastFor(Window::GifPauseReason::Any));
-	// Mokagram: верхние углы панели ввода скруглены.
-	if (Mokagram::Appearance::UseMaterial3()) {
+	// Mokagram: use separate surfaces for the composer actions.
+	{
 		auto hq = PainterHighQualityEnabler(p);
 		p.setPen(Qt::NoPen);
 		p.setBrush(st::historyReplyBg);
@@ -12169,12 +12183,50 @@ void HistoryWidget::drawField(Painter &p, const QRect &rect) {
 		const auto radius = std::min(
 			style::ConvertScale(22),
 			backh / 2);
-		p.drawRoundedRect(
-			myrtlrect(skip, backy, width() - 2 * skip, backh),
-			radius,
-			radius);
-	} else {
-		p.fillRect(myrtlrect(0, backy, width(), backh), st::historyReplyBg);
+		auto bubble = myrtlrect(skip, backy, width() - 2 * skip, backh);
+		if (!_attachToggle->isHidden() && !_botMenu
+			&& (!_replaceMedia || _replaceMedia->isHidden())
+			&& !_editMsgId && !_replyTo && !hasForward && !_kbReplyTo
+			&& !_previewDrawPreview
+			&& !_suggestOptions) {
+			const auto attach = _attachToggle->geometry();
+			const auto send = _send->geometry();
+			const auto emoji = _tabbedSelectorToggle->isHidden()
+				? QRect()
+				: _tabbedSelectorToggle->geometry();
+			const auto gap = style::ConvertScale(6);
+			auto actionLeft = send.left();
+			auto actionRight = send.right();
+			if (!emoji.isEmpty()) {
+				actionLeft = std::min(actionLeft, emoji.left());
+				actionRight = std::max(actionRight, emoji.right());
+			}
+			const auto left = rtl()
+				? actionRight + gap + 1
+				: attach.right() + gap + 1;
+			const auto right = rtl()
+				? attach.left() - gap - 1
+				: actionLeft - gap - 1;
+			if (right > left) {
+				const auto paintButton = [&](QRect button) {
+					if (button.isEmpty()) {
+						return;
+					}
+					const auto side = std::min(
+						{ style::ConvertScale(40), button.width(), button.height() });
+					p.drawEllipse(QRectF(
+						button.center().x() - side / 2.,
+						button.center().y() - side / 2.,
+						side,
+						side));
+				};
+				paintButton(attach);
+				paintButton(emoji);
+				paintButton(send);
+				bubble = QRect(left, bubble.top(), right - left, bubble.height());
+			}
+		}
+		p.drawRoundedRect(bubble, radius, radius);
 	}
 	// всё содержимое панели (ответ, правка, превью) сдвинуто внутрь баббла
 	p.save();
