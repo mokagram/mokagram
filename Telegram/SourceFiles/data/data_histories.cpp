@@ -33,6 +33,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history_item_components.h"
 #include "history/history_item_helpers.h"
 #include "iv/iv_rich_page.h"
+#include "main/main_session.h"
+#include "window/notifications_manager.h"
 #include "core/application.h"
 #include "apiwrap.h"
 #include "mokagram/ghost/mokagram_ghost.h"
