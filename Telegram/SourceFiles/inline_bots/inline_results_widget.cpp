@@ -14,6 +14,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "ui/image/image_prepare.h"
 #include "ui/painter.h"
+#include "ui/widgets/scroll_area.h"
+#include "ui/widgets/shadow.h"
+#include "ui/cached_round_corners.h"
 #include "ui/ui_utility.h"
 #include "window/window_session_controller.h"
 
