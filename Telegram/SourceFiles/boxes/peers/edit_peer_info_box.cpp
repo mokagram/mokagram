@@ -64,6 +64,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/channel_statistics/earn/earn_icons.h"
 #include "info/channel_statistics/earn/info_channel_earn_widget.h"
 #include "info/profile/info_profile_values.h"
+#include "main/main_session.h"
+#include "mtproto/sender.h"
 #include "info/info_memento.h"
 #include "lang/lang_hardcoded.h"
 #include "lang/lang_keys.h"
