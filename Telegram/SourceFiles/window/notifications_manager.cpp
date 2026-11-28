@@ -6,6 +6,10 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/notifications_manager.h"
+#include "ui/text/text_utilities.h"
+#include "window/notifications_manager_default.h"
+#include "window/window_controller.h"
+#include "window/window_session_controller.h"
 
 #include "api/api_reactions_notify_settings.h"
 #include "api/api_updates.h"
