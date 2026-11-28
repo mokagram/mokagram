@@ -78,6 +78,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_tag.h"
 #include "layout/layout_selection.h"
 #include "main/main_session.h"
+#include "mainwidget.h"
+#include "mainwindow.h"
 #include "mokagram/ghost/mokagram_ghost.h"
 #include "mokagram/settings/mokagram_settings.h"
 #include "media/player/media_player_instance.h"
