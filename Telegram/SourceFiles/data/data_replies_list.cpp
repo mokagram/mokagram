@@ -21,6 +21,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history_item.h"
 #include "history/history_item_helpers.h"
 #include "lang/lang_keys.h"
+#include "main/main_session.h"
+#include "window/notifications_manager.h"
 #include "apiwrap.h"
 #include "mokagram/ghost/mokagram_ghost.h"
 
