@@ -18,6 +18,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_domain.h"
 #include "main/main_session.h"
 #include "ui/controls/ton_common.h"
+#include "ui/layers/layer_widget.h"
+#include "ui/ui_utility.h"
 #include "ui/widgets/menu/menu_add_action_callback.h"
 #include "ui/widgets/separate_panel.h"
 #include "wallet/wallet_address.h"
@@ -34,8 +36,52 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "styles/style_wallet.h"
 
+#include <QtCore/QPointer>
+
 namespace Wallet {
 namespace {
+
+// Mokagram: host the wallet's existing panel inside the client's layer stack.
+class WalletLayer final : public Ui::LayerWidget {
+public:
+	explicit WalletLayer(not_null<Main::Session*> session)
+	: _session(base::make_weak(session)) {
+	}
+	~WalletLayer() override {
+		closeHook();
+	}
+	void attach(not_null<Ui::SeparatePanel*> panel) {
+		_panel = panel;
+		panel->setParent(this, Qt::Widget);
+		resize(panel->size());
+		QObject::connect(panel, &QObject::destroyed, this, [=] {
+			Ui::PostponeCall(this, [=] { closeLayer(); });
+		});
+	}
+	void parentResized() override {
+		if (const auto parent = parentWidget()) {
+			move((parent->width() - width()) / 2, (parent->height() - height()) / 2);
+		}
+	}
+protected:
+	void closeHook() override {
+		if (_panel) {
+			if (const auto session = _session.get()) {
+				if (session->wallet().panel() == _panel) {
+					session->wallet().setPanel(nullptr);
+				}
+			}
+		}
+	}
+	void doSetInnerFocus() override {
+		if (_panel) {
+			_panel->setFocus();
+		}
+	}
+private:
+	base::weak_ptr<Main::Session> _session;
+	QPointer<Ui::SeparatePanel> _panel;
+};
 
 [[nodiscard]] Ui::SeparatePanel *ActivePanel() {
 	for (const auto &[index, account] : Core::App().domain().accounts()) {
@@ -43,7 +89,7 @@ namespace {
 			continue;
 		}
 		const auto panel = account->session().wallet().panel();
-		if (panel && panel->isActiveWindow()) {
+		if (panel && panel->isVisible() && panel->isActiveWindow()) {
 			return panel;
 		}
 	}
@@ -72,21 +118,29 @@ not_null<Ui::SeparatePanel*> ShowWallet(not_null<Main::Session*> session) {
 	wallet.tonConnect().refreshSessions();
 	RefreshOwnCard(session);
 	if (const auto exists = wallet.panel()) {
-		const auto state = exists->windowState();
-		if (state & Qt::WindowMinimized) {
-			exists->setWindowState(state & ~Qt::WindowMinimized);
+		if (exists->isWindow()) {
+			const auto state = exists->windowState();
+			if (state & Qt::WindowMinimized) {
+				exists->setWindowState(state & ~Qt::WindowMinimized);
+			}
+			Core::App().registerWindowActivation(exists);
 		}
 		exists->showAndActivate();
-		Core::App().registerWindowActivation(exists);
 		return exists;
 	}
+	const auto controller = session->tryResolveWindow();
+	auto layer = controller ? std::make_unique<WalletLayer>(session) : nullptr;
+	const auto host = layer.get();
 	auto owned = std::make_unique<Ui::SeparatePanel>();
 	const auto panel = owned.get();
 	const auto palette = UseWindowPalette(panel);
 	const auto show = Main::MakeSessionShow(panel->uiShow(), session);
 	panel->setWindowFlag(Qt::WindowStaysOnTopHint, false);
-	Shortcuts::Listen(panel); // Main window may be hidden to tray.
+	Shortcuts::Listen(panel);
 	panel->setInnerSize(st::walletPanelSize);
+	if (host) {
+		host->attach(panel);
+	}
 	rpl::single(rpl::empty) | rpl::then(
 		WindowPaletteChanged(panel)
 	) | rpl::on_next([=] {
@@ -113,7 +167,11 @@ not_null<Ui::SeparatePanel*> ShowWallet(not_null<Main::Session*> session) {
 
 	panel->closeRequests(
 	) | rpl::on_next([=] {
-		panel->hideGetDuration();
+		if (host) {
+			host->closeLayer();
+		} else {
+			panel->hideGetDuration();
+		}
 	}, panel->lifetime());
 
 	panel->closeEvents(
@@ -123,7 +181,12 @@ not_null<Ui::SeparatePanel*> ShowWallet(not_null<Main::Session*> session) {
 
 	wallet.setPanel(std::move(owned));
 	panel->showInner(CreateContent(panel, show, palette));
-	Core::App().registerWindowActivation(panel);
+	if (host) {
+		controller->window().activate();
+		controller->uiShow()->showLayer(std::move(layer));
+	} else {
+		Core::App().registerWindowActivation(panel);
+	}
 	return panel;
 }
 
@@ -141,7 +204,7 @@ bool CloseActiveWindow() {
 
 bool MinimizeActiveWindow() {
 	if (const auto panel = ActivePanel()) {
-		panel->setWindowState(panel->windowState() | Qt::WindowMinimized);
+		panel->window()->showMinimized();
 		return true;
 	}
 	return false;
@@ -302,7 +365,7 @@ std::shared_ptr<Main::SessionShow> TonConnectBoxShowNoActivate(
 std::shared_ptr<Main::SessionShow> ActiveWindowShow(
 		not_null<Main::Session*> session) {
 	const auto panel = session->wallet().panel();
-	return (panel && panel->isActiveWindow())
+	return (panel && panel->isVisible() && panel->isActiveWindow())
 		? Main::MakeSessionShow(panel->uiShow(), session)
 		: nullptr;
 }
