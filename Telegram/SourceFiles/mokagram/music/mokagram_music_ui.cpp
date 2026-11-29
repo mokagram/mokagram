@@ -13176,8 +13176,13 @@ private:
 	int _tabTransitionDirection = 0;
 	PlayerSpring _homeEntrance{ [this] {
 		if (_homeEntrance.animating()) {
-			static_cast<QGraphicsOpacityEffect*>(_tabScroll->graphicsEffect())
-				->setOpacity(_homeEntrance.unitValue(1.));
+			if (const auto effect = qobject_cast<QGraphicsOpacityEffect*>(
+					_tabScroll->graphicsEffect())) {
+				effect->setOpacity(_homeEntrance.unitValue(1.));
+			} else {
+				// Mokagram: navigation can replace the effect before a queued frame.
+				_homeEntrance.stop();
+			}
 		} else {
 			_tabScroll->setGraphicsEffect(nullptr);
 		}
