@@ -81,10 +81,8 @@ void SetupFlexibleRegularScroll(
 
 	const auto applyTop = [=](int top) {
 		const auto max = pinnedToTop->maximumHeight();
-		const auto progress = std::min(top, max - min);
-		const auto height = pinnedToTop->property("mokaExpandOnScroll").toBool()
-			? min + progress
-			: std::clamp(max - top, min, max);
+		// The inner reserve scrolls away at the same rate as the cover shrinks.
+		const auto height = std::clamp(max - top, min, max);
 		if (pinnedToTop->height() != height) {
 			pinnedToTop->resize(pinnedToTop->width(), height);
 		}
@@ -404,9 +402,9 @@ void FlexibleScrollHelper::scrollToY(int scrollCurrent) {
 void FlexibleScrollHelper::applyScrollToPinnedLayout(int scrollCurrent) {
 	const auto top = std::min(scrollCurrent, _scroll->scrollTopMax());
 	const auto minimumHeight = _pinnedToTop->minimumHeight();
-	const auto current = _pinnedToTop->property("mokaExpandOnScroll").toBool()
-		? std::min(top, _pinnedToTop->maximumHeight() - minimumHeight)
-		: _pinnedToTop->maximumHeight() - minimumHeight - top;
+	const auto current = _pinnedToTop->maximumHeight()
+		- minimumHeight
+		- top;
 	_inner->moveToLeft(0, std::min(0, current));
 	_pinnedToTop->resize(
 		_pinnedToTop->width(),
