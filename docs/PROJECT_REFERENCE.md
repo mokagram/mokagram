@@ -46,3 +46,12 @@
 - Шапка профиля: `info/info_top_bar.cpp`, `TopBar::updateDefaultControlsGeometry` и `TopBar::paintEvent`. Состояние прокрутки и карточек нужно проследить также в соседних классах профиля; одной шапки недостаточно для описания эффекта поглощения.
 - Локальный файл `mokagram/profile/mokagram_profile_banner.cpp` содержит `Preview`, `Player::Impl`, `fetchProfile`, `startReader`, `paint` и `ShowPicker`. Это пока незакоммиченный файл рабочего дерева; документ CDN может отставать от этой версии, сетевое поведение проверять по реализации перед изменением.
 - Музыкальный `mokagram_music_ui.cpp` объединяет управление очередью, загрузку и множество виджетов Home, включая `HomeCarouselArrow`, `HomeAlbumCard`, `HomeArtistCard` и `HomeShelfHeader`. При исправлении падений учитывать жизненный цикл асинхронных запросов и виджетов, а не ограничиваться геометрией.
+
+## Контракты музыки и профиля по заголовкам
+
+- `music/mokagram_music_ui.h`: `ShowMusicBox`, `ShowFullscreenPlayer`, `ShowFullscreenPlayerHome` и `ShowPlayerBox` открывают разные поверхности. `OwnsTrack`, `UsesQueue`, `Step`, `QueueChanges` связывают очередь mokaGram с нативным плеером; обычный аудиотрек Telegram не всегда является треком собственной очереди. `ToggleLyricsPanel` и `SyncLyricsPanel` работают с якорным виджетом панели.
+- `music/mokagram_music_library.h`: лайки, плейлисты и история предоставляют отдельные уведомления. При неполном ответе SoundCloud `MergeRemoteLikes(..., complete=false)` не удаляет отсутствующие локальные лайки; подборки исключают Telegram ID. Это важно при изменении загрузки Home.
+- `music/mokagram_music_canvas.h`: `CanvasPlayer` содержит сеть, отдельный объект запросов, проигрыватель и lifetime воспроизведения; учитывает видимость и playing. При правке переходов проверять срок жизни и отмену запросов.
+- `music/mokagram_motion.h`: `FetchMotion` возвращает функцию отмены, `MotionProtocol` содержит разбор HLS и сопоставление треков. Владелец запроса должен корректно использовать отмену, прежде чем уничтожить состояние.
+- `profile/mokagram_profile_banner.h` в текущем локальном дереве: `Player` рисует баннер для accountId, `ShowPicker` принимает размер шапки, `Clear`, `CanPublish` и `Exists` описывают операции над ним. Для сетевого контракта необходимо прочитать cpp: заголовок его не определяет.
+- [PROJECT_INTEGRATIONS.md](PROJECT_INTEGRATIONS.md) перечисляет прямые подключения модулей к исходникам Telegram. Граф не включает все вызовы и косвенные зависимости.
