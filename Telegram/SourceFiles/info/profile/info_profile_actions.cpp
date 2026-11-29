@@ -3566,7 +3566,6 @@ BlockPart DetailsFiller::makeCommunityLink(not_null<PeerData*> peer) {
 		: _window(window)
 		, _community(community)
 		, _open(std::move(open)) {
-			setStyleOverrides(&st::peerListSingleRow);
 		}
 
 		Main::Session &session() const override {
@@ -3640,9 +3639,23 @@ BlockPart DetailsFiller::makeCommunityLink(not_null<PeerData*> peer) {
 		window,
 		community,
 		[=] { window->showPeerInfo(community); });
+	const auto material = Mokagram::Appearance::UseMaterial3();
+	if (material) {
+		// Mokagram: match the surrounding profile card, including cached rows.
+		static const auto cardList = [] {
+			auto result = st::peerListSingleRow;
+			result.item.button.textBg = st::windowBgOver;
+			result.item.button.textBgOver = st::windowBg;
+			return result;
+		}();
+		controller->setStyleOverrides(&cardList);
+	} else {
+		controller->setStyleOverrides(&st::peerListSingleRow);
+	}
 	const auto content = container->add(object_ptr<PeerListContent>(
 		container,
 		controller));
+	content->setRoundedRows(material);
 	delegate->setContent(content);
 	controller->setDelegate(delegate);
 
