@@ -43,6 +43,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/channel_statistics/boosts/giveaway/boost_badge.h" // InfiniteRadialAnimationWidget.
 #include "info/channel_statistics/earn/earn_icons.h"
 #include "info/profile/info_profile_values.h"
+#include "info/profile/info_profile_share_theme.h"
 #include "inline_bots/bot_attach_web_view.h"
 #include "lang/lang_hardcoded.h"
 #include "lang/lang_keys.h"
@@ -64,6 +65,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/controls/feature_list.h"
 #include "ui/controls/table_rows.h"
 #include "ui/controls/ton_common.h"
+#include "ui/effects/peer_qr_colors_panel.h"
 #include "ui/effects/peer_qr_panel.h"
 #include "ui/effects/peer_qr_surface.h"
 #include "ui/effects/ripple_animation.h"
@@ -81,7 +83,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/menu/menu_add_action_callback.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
-#include "ui/widgets/color_editor.h"
 #include "ui/widgets/continuous_sliders.h"
 #include "ui/widgets/discrete_sliders.h"
 #include "ui/widgets/glare_tooltip.h"
@@ -164,6 +165,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <array>
 
 #include "styles/style_boxes.h"
+#include "styles/style_edit_peer_members.h"
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_giveaway.h"
@@ -16906,23 +16908,40 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 			backgroundControls,
 			rpl::single(CardEditorText("Сбросить фон карты")),
 			Mokagram::BoxParts::PillAttention());
+		const auto contrastControls = Ui::CreateChild<Ui::RpWidget>(content);
+		const auto contrastTitle = Ui::CreateChild<Ui::FlatLabel>(
+			contrastControls,
+			CardEditorText("Контрастность"),
+			st::peerQrTitle);
+		const auto contrastValue = Ui::CreateChild<Ui::FlatLabel>(
+			contrastControls,
+			st::defaultFlatLabel);
+		contrastValue->setTextColorOverride(st::windowSubTextFg->c);
 		const auto slider = Ui::CreateChild<Ui::MediaSlider>(
-			content,
-			st::defaultContinuousSlider);
+			contrastControls,
+			st::localStorageLimitSlider);
 		slider->setAlwaysDisplayMarker(true);
 		slider->setAccessibleName(CardEditorText("Контрастность"));
-		const auto colorScroll = Ui::CreateChild<Ui::ScrollArea>(
-			content,
-			st::peerQrPanelScroll);
-		// ColorEditor ignores its constructor parent. ScrollArea reparents it
-		// into its viewport before it can be shown.
-		const auto picker = colorScroll->setOwnedWidget(object_ptr<ColorEditor>(
-			nullptr,
-			ColorEditor::Mode::RGBA,
-			QColor(36, 36, 38)));
+		const auto placeValue = [=] {
+			contrastValue->resizeToNaturalWidth();
+			contrastValue->moveToRight(style::ConvertScale(16),
+				style::ConvertScale(12) + (contrastTitle->height() - contrastValue->height()) / 2);
+		};
+		const auto colorsPanel = Ui::CreateChild<Ui::PeerQrPanel>(surface);
+		const auto colors = Ui::CreateChild<Ui::PeerQrColorsPanel>(colorsPanel);
+		colorsPanel->setContent(colors, Ui::PeerQrPanelContent::Animated);
+		const auto swatches = surface->lifetime().make_state<std::vector<Ui::PeerQrSwatch>>();
+		Info::Profile::QrThemeSwatchesValue(&show->session()
+		) | rpl::on_next([=](std::vector<Ui::PeerQrSwatch> value) {
+			*swatches = std::move(value);
+			colors->setSwatches(*swatches);
+		}, colors->lifetime());
 		enum class Panel { Background, Contrast, Color };
 		const auto mode = surface->lifetime().make_state<Panel>(Panel::Background);
 		const auto progress = surface->lifetime().make_state<float64>(0.);
+		const auto activePanel = [=] {
+			return (*mode == Panel::Color) ? colorsPanel : panel;
+		};
 		const auto relayout = [=] {
 			const auto width = surface->width();
 			const auto skip = st::peerQrButtonSkip;
@@ -16938,20 +16957,21 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 			const auto cardTop = skip + header + st::peerQrCardSkip;
 			card->setGeometry((width - cardWidth) / 2, cardTop,
 				cardWidth, st::walletCardHeight);
+			const auto panelWidth = std::max(width - 2 * skip, 0);
 			const auto panelHeight = (*mode == Panel::Color)
-				? style::ConvertScale(220)
+				? Ui::PeerQrColorsPanel::HeightForWidth(panelWidth)
 				: (*mode == Panel::Background)
 				? style::ConvertScale(106)
-				: style::ConvertScale(66);
+				: style::ConvertScale(82);
 			const auto closedRowTop = cardTop + st::walletCardHeight + st::peerQrCardSkip;
 			const auto expanded = std::max(panelHeight - header, 0);
 			const auto rowTop = closedRowTop + qRound(expanded * (*progress));
 			const auto toolbarWidth = 3 * st::peerQrColors.width;
 			toolbar->setGeometry(
 				(width - toolbarWidth) / 2, closedRowTop, toolbarWidth, header);
-			const auto panelWidth = std::max(width - 2 * skip, 0);
-			panel->setIslandRect(toolbar->geometry());
-			panel->setGeometry(skip, closedRowTop, panelWidth, panelHeight);
+			const auto active = activePanel();
+			active->setIslandRect(toolbar->geometry());
+			active->setGeometry(skip, closedRowTop, panelWidth, panelHeight);
 			surface->resize(width, rowTop + header + skip);
 		};
 		content->sizeValue() | rpl::on_next([=](QSize size) {
@@ -16963,45 +16983,55 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 			imageButton->move(0, 0);
 			resetButton->resizeToWidth(width);
 			resetButton->move(0, imageButton->height() + style::ConvertScale(4));
-			slider->setGeometry(pad, (size.height() - style::ConvertScale(24)) / 2,
-				width, style::ConvertScale(24));
-			colorScroll->setGeometry(content->rect().marginsRemoved(
-				{ st::lineWidth, pad, st::lineWidth, pad }));
-			picker->resize(std::max(colorScroll->width(), 0), picker->height());
+			contrastControls->setGeometry(content->rect());
+			const auto inset = style::ConvertScale(16);
+			contrastTitle->resizeToNaturalWidth();
+			contrastTitle->move(inset, style::ConvertScale(12));
+			placeValue();
+			slider->setGeometry(inset, style::ConvertScale(39),
+				std::max(size.width() - 2 * inset, 0), style::ConvertScale(30));
 		}, content->lifetime());
 		const auto dismiss = [=] {
-			if (panel->toggled()) {
-				panel->toggle(false, anim::type::normal);
+			const auto active = activePanel();
+			if (active->toggled()) {
+				active->toggle(false, anim::type::normal);
 			}
 		};
 		const auto select = [=](Panel next) {
-			if (panel->toggled()) {
+			if (activePanel()->toggled()) {
 				dismiss();
 				return;
 			}
 			*mode = next;
 			backgroundControls->setVisible(next == Panel::Background);
-			slider->setVisible(next == Panel::Contrast);
-			colorScroll->setVisible(next == Panel::Color);
+			contrastControls->setVisible(next == Panel::Contrast);
 			relayout();
 			box->setCloseByEscape(false);
 			toolbar->hide();
-			panel->raise();
-			panel->toggle(true, anim::type::normal);
+			const auto active = activePanel();
+			active->raise();
+			active->toggle(true, anim::type::normal);
 		};
-		panel->progressValue() | rpl::on_next([=](float64 value) {
+		const auto panelProgress = [=](float64 value) {
 			*progress = value;
 			relayout();
-			if (value == 0. && !panel->toggled()) {
+			if (value == 0. && !activePanel()->toggled()) {
 				toolbar->show();
 				Ui::PostponeCall(box, [=] {
-					if (!panel->toggled()) {
+					if (!activePanel()->toggled()) {
 						box->setCloseByEscape(true);
 					}
 				});
 			}
-		}, surface->lifetime());
-		panel->outsidePresses() | rpl::on_next(dismiss, surface->lifetime());
+		};
+		for (const auto entry : { panel, colorsPanel }) {
+			entry->progressValue() | rpl::on_next([=](float64 value) {
+				if (entry == activePanel()) {
+					panelProgress(value);
+				}
+			}, surface->lifetime());
+			entry->outsidePresses() | rpl::on_next(dismiss, surface->lifetime());
+		}
 		rpl::merge(
 			surface->events() | rpl::filter([](not_null<QEvent*> e) {
 				return e->type() == QEvent::MouseButtonPress;
@@ -17011,10 +17041,16 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 					&& static_cast<QKeyEvent*>(e.get())->key() == Qt::Key_Escape;
 			}) | rpl::to_empty
 		) | rpl::on_next(dismiss, surface->lifetime());
-		surface->setCovered([=] { return panel->interiorRegion().translated(panel->pos()); });
+		surface->setCovered([=] {
+			const auto active = activePanel();
+			return active->interiorRegion().translated(active->pos());
+		});
 		surface->widthValue() | rpl::on_next(relayout, surface->lifetime());
 		contrast->value() | rpl::on_next([=](int value) {
-			slider->setValue(value / float64(kMaxCardContrast));
+			const auto level = value / float64(kMaxCardContrast);
+			slider->setValue(level);
+			contrastValue->setText(QString::number(qRound(level * 100)) + u"%"_q);
+			placeValue();
 		}, slider->lifetime());
 		const auto changeContrast = [=](float64 value) {
 			if (!artwork->current().isNull()) {
@@ -17034,19 +17070,28 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 		adjust->setClickedCallback([=] { select(Panel::Contrast); });
 		color->setClickedCallback([=] {
 			const auto &image = artwork->current();
-			if (image.size() == QSize(1, 1)) {
-				picker->setCurrent(image.pixelColor(0, 0));
-				picker->showColor(image.pixelColor(0, 0));
-			}
+			const auto current = image.size() == QSize(1, 1)
+				? image.pixelColor(0, 0)
+				: QColor();
+			const auto found = ranges::find_if(*swatches, [&](const auto &swatch) {
+				return swatch.appearance.center == current;
+			});
+			colors->setSelected((found != end(*swatches))
+				? std::make_optional(found->key)
+				: std::nullopt, anim::type::instant);
 			select(Panel::Color);
+			colors->scrollToSelected();
 		});
-		picker->colorValue() | rpl::skip(1) | rpl::on_next([=](QColor value) {
-			if (panel->toggled() && *mode == Panel::Color) {
-				auto image = QImage(1, 1, QImage::Format_RGB32);
-				image.fill(value);
-				apply(std::move(image));
+		colors->picks() | rpl::on_next([=](Ui::PeerQrThemeKey key) {
+			const auto found = ranges::find(*swatches, key, &Ui::PeerQrSwatch::key);
+			if (found == end(*swatches) || !found->appearance.center.isValid()) {
+				return;
 			}
-		}, picker->lifetime());
+			auto image = QImage(1, 1, QImage::Format_RGB32);
+			image.fill(found->appearance.center);
+			apply(std::move(image));
+			colors->setSelected(key, anim::type::normal);
+		}, colors->lifetime());
 		background->setClickedCallback([=] { select(Panel::Background); });
 		imageButton->setClickedCallback([=] {
 			FileDialog::GetOpenPath(
@@ -17099,7 +17144,8 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 			}
 		}, box->lifetime());
 		surface->colorsValue() | rpl::on_next([=](const Ui::PeerQrColors &colors) {
-			panel->setColors(colors.control, colors.glass);
+			panel->setColors(colors.control, st::windowBg->c);
+			colorsPanel->setColors(colors.control, colors.glass);
 			for (const auto icon : { close, background, adjust, color }) {
 				icon->setIconColorOverride(colors.foreground);
 			}
