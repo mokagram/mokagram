@@ -739,10 +739,14 @@ void Sandbox::checkForEmptyLoopNestingLevel() {
 		Assert(_postponedCallsDeferred
 			|| _postponedCalls.empty()
 			|| _postponedCalls.back().loopNestingLevel < _loopNestingLevel);
-		Assert(!_previousLoopNestingLevels.empty());
-
-		_loopNestingLevel = _previousLoopNestingLevels.back();
-		_previousLoopNestingLevels.pop_back();
+		if (_previousLoopNestingLevels.empty()) {
+			// Mokagram: recover when Qt unwinds an event without a saved loop frame.
+			DEBUG_LOG(("Mokagram: missing previous event-loop nesting level; resetting."));
+			_loopNestingLevel = 0;
+		} else {
+			_loopNestingLevel = _previousLoopNestingLevels.back();
+			_previousLoopNestingLevels.pop_back();
+		}
 	}
 }
 
@@ -765,8 +769,14 @@ void Sandbox::decrementEventNestingLevel() {
 	Expects(_eventNestingLevel >= _loopNestingLevel);
 
 	if (_eventNestingLevel == _loopNestingLevel) {
-		_loopNestingLevel = _previousLoopNestingLevels.back();
-		_previousLoopNestingLevels.pop_back();
+		if (_previousLoopNestingLevels.empty()) {
+			// Mokagram: recover from an unmatched nested event-loop unwind.
+			DEBUG_LOG(("Mokagram: missing previous event-loop nesting level; resetting."));
+			_loopNestingLevel = 0;
+		} else {
+			_loopNestingLevel = _previousLoopNestingLevels.back();
+			_previousLoopNestingLevels.pop_back();
+		}
 	}
 	const auto processTillLevel = _eventNestingLevel - 1;
 	processPostponedCalls(processTillLevel);
