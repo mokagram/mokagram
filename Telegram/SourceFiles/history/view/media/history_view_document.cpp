@@ -517,7 +517,9 @@ QSize Document::countOptimalSize() {
 		const auto history = _realParent->history();
 		const auto session = &history->session();
 		// Mokagram: локальная расшифровка на устройстве, текст под ГС, без сервера.
-		const auto localAsr = Mokagram::Asr::Engine::Instance().result(_realParent->fullId());
+		const auto localAsr = Mokagram::Asr::Engine::Instance().result(
+			session,
+			_realParent->fullId());
 		const auto localAsrText = localAsr && !localAsr->failed && !localAsr->text.isEmpty()
 			? localAsr->text
 			: QString();
@@ -542,7 +544,9 @@ QSize Document::countOptimalSize() {
 					skipBlockWidth,
 					_parent->skipBlockHeight());
 			}
-			Mokagram::Asr::Engine::Instance().markShown(_realParent->fullId());
+			Mokagram::Asr::Engine::Instance().markShown(
+				session,
+				_realParent->fullId());
 		} else if ((media && media->ttlSeconds())
 			|| IsHostedInstantViewMedia(_parent)
 			|| _realParent->isScheduled()
