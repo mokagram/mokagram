@@ -16923,7 +16923,7 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 		slider->setAlwaysDisplayMarker(true);
 		slider->setAccessibleName(CardEditorText("Контрастность"));
 		const auto placeValue = [=] {
-			contrastValue->resizeToNaturalWidth();
+			contrastValue->resizeToNaturalWidth(std::max(contrastControls->width(), 0));
 			contrastValue->moveToRight(style::ConvertScale(16),
 				style::ConvertScale(12) + (contrastTitle->height() - contrastValue->height()) / 2);
 		};
@@ -16985,7 +16985,7 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 			resetButton->move(0, imageButton->height() + style::ConvertScale(4));
 			contrastControls->setGeometry(content->rect());
 			const auto inset = style::ConvertScale(16);
-			contrastTitle->resizeToNaturalWidth();
+			contrastTitle->resizeToNaturalWidth(width);
 			contrastTitle->move(inset, style::ConvertScale(12));
 			placeValue();
 			slider->setGeometry(inset, style::ConvertScale(39),

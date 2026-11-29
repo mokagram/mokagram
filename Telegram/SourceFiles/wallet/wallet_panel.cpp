@@ -37,6 +37,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_wallet.h"
 
 #include <QtCore/QPointer>
+#include <QtGui/QMouseEvent>
 
 namespace Wallet {
 namespace {
@@ -53,6 +54,7 @@ public:
 	void attach(not_null<Ui::SeparatePanel*> panel) {
 		_panel = panel;
 		panel->setParent(this, Qt::Widget);
+		panel->installEventFilter(this);
 		resize(panel->size());
 		QObject::connect(panel, &QObject::destroyed, this, [=] {
 			Ui::PostponeCall(this, [=] { closeLayer(); });
@@ -64,6 +66,18 @@ public:
 		}
 	}
 protected:
+	bool eventFilter(QObject *object, QEvent *event) override {
+		if (object == _panel
+			&& (event->type() == QEvent::MouseButtonPress
+				|| event->type() == QEvent::MouseButtonDblClick)) {
+			const auto mouse = static_cast<QMouseEvent*>(event);
+			if (mouse->button() == Qt::LeftButton
+				&& mouse->position().y() < _panel->innerGeometry().top()) {
+				return true;
+			}
+		}
+		return Ui::LayerWidget::eventFilter(object, event);
+	}
 	void closeHook() override {
 		if (_panel) {
 			if (const auto session = _session.get()) {
@@ -168,7 +182,7 @@ not_null<Ui::SeparatePanel*> ShowWallet(not_null<Main::Session*> session) {
 	panel->closeRequests(
 	) | rpl::on_next([=] {
 		if (host) {
-			host->closeLayer();
+			Ui::PostponeCall(host, [=] { host->closeLayer(); });
 		} else {
 			panel->hideGetDuration();
 		}
