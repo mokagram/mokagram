@@ -16935,23 +16935,23 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 			closePlate->setGeometry(width - skip - close->width(), skip,
 				close->width(), header);
 			const auto cardWidth = std::clamp(width - 2 * skip, 0, PanelCardWidth());
-			const auto openTop = skip + header + st::peerQrCardSkip;
-			const auto rowTop = openTop + st::walletCardHeight
-				+ style::ConvertScale(196);
-			const auto closedTop = openTop + style::ConvertScale(42);
-			const auto cardTop = qRound(closedTop + (openTop - closedTop) * (*progress));
+			const auto cardTop = skip + header + st::peerQrCardSkip;
 			card->setGeometry((width - cardWidth) / 2, cardTop,
 				cardWidth, st::walletCardHeight);
-			const auto toolbarWidth = 3 * st::peerQrColors.width;
-			toolbar->setGeometry((width - toolbarWidth) / 2, rowTop, toolbarWidth, header);
 			const auto panelHeight = (*mode == Panel::Color)
 				? style::ConvertScale(220)
 				: (*mode == Panel::Background)
 				? style::ConvertScale(106)
 				: style::ConvertScale(66);
+			const auto closedRowTop = cardTop + st::walletCardHeight + st::peerQrCardSkip;
+			const auto expanded = std::max(panelHeight - header, 0);
+			const auto rowTop = closedRowTop + qRound(expanded * (*progress));
+			const auto toolbarWidth = 3 * st::peerQrColors.width;
+			toolbar->setGeometry(
+				(width - toolbarWidth) / 2, closedRowTop, toolbarWidth, header);
 			const auto panelWidth = std::max(width - 2 * skip, 0);
 			panel->setIslandRect(toolbar->geometry());
-			panel->setGeometry(skip, rowTop + header - panelHeight, panelWidth, panelHeight);
+			panel->setGeometry(skip, closedRowTop, panelWidth, panelHeight);
 			surface->resize(width, rowTop + header + skip);
 		};
 		content->sizeValue() | rpl::on_next([=](QSize size) {
