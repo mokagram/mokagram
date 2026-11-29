@@ -53,6 +53,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "mtproto/mtproto_response.h"
 #include "mokagram/lang/mokagram_lang.h"
+#include "mokagram/settings/mokagram_settings_box.h"
 #include "qr/qr_generate.h"
 #include "settings/cloud_password/settings_cloud_password_common.h"
 #include "settings/sections/settings_credits.h"
@@ -75,9 +76,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
 #include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/menu/menu.h"
 #include "ui/widgets/menu/menu_add_action_callback.h"
+#include "ui/widgets/menu/menu_item_base.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
+#include "ui/widgets/continuous_sliders.h"
 #include "ui/widgets/discrete_sliders.h"
 #include "ui/widgets/glare_tooltip.h"
 #include "ui/widgets/labels.h"
@@ -145,7 +149,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QSaveFile>
 #include <QtCore/QUrl>
 #include <QtCore/QtMath>
+#include <QtGui/QAction>
 #include <QtGui/QClipboard>
+#include <QtGui/QLinearGradient>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QImageReader>
 #include <QtGui/QKeyEvent>
@@ -426,6 +432,14 @@ private:
 // Mokagram: optional card artwork, independent of Telegram's card stickers.
 constexpr auto kPublicCardOwner = uint64(6612638154);
 constexpr auto kCardImageBytes = 4 * 1024 * 1024;
+constexpr auto kDefaultCardContrast = 53;
+constexpr auto kMaxCardContrast = 75;
+
+[[nodiscard]] int ArtworkContrast(const QImage &image) {
+	auto valid = false;
+	const auto value = image.text(u"MokagramContrast"_q).toInt(&valid);
+	return valid ? std::clamp(value, 0, kMaxCardContrast) : kDefaultCardContrast;
+}
 
 [[nodiscard]] QString CardAppearancePath(uint64 user) {
 	return cWorkingDir() + u"tdata/moka-card-"_q + QString::number(user)
@@ -454,8 +468,8 @@ rpl::event_stream<uint64> &CardAppearanceChanges() {
 	return image;
 }
 
-[[nodiscard]] QImage ReadCardArtwork(uint64 user) {
-	auto file = QFile(CardAppearancePath(user));
+[[nodiscard]] QImage ReadCardArtwork(const QString &path) {
+	auto file = QFile(path);
 	return (file.open(QIODevice::ReadOnly) && file.size() <= kCardImageBytes)
 		? ReadCardArtwork(file)
 		: QImage();
@@ -517,6 +531,30 @@ void RequestPublicCardArtwork(QObject *context, Fn<void(QImage)> done) {
 	});
 }
 
+[[nodiscard]] rpl::variable<QImage> &PublicCardArtwork() {
+	static const auto path = cWorkingDir() + u"tdata/moka-card-public.png"_q;
+	static auto cached = rpl::variable<QImage>(ReadCardArtwork(path));
+	static auto nextRequest = crl::time(0);
+	const auto now = crl::now();
+	if (now >= nextRequest) {
+		nextRequest = now + 10000;
+		RequestPublicCardArtwork(QCoreApplication::instance(), [](QImage image) {
+			if (image.isNull()) {
+				return;
+			}
+			nextRequest = crl::now() + 5 * 60 * 1000;
+			if (image != cached.current()) {
+				auto file = QSaveFile(path);
+				if (file.open(QIODevice::WriteOnly) && image.save(&file, "PNG")) {
+					file.commit();
+				}
+				cached = std::move(image);
+			}
+		});
+	}
+	return cached;
+}
+
 class Card final : public Ui::RpWidget {
 public:
 	Card(
@@ -534,6 +572,8 @@ public:
 	void liftForeground();
 	void setupArtwork(uint64 user, bool local, Fn<void()> changed = {});
 	void setPreviewArtwork(QImage image);
+	void setPreviewContrast(int value);
+	[[nodiscard]] bool hasArtwork() const;
 	void paintForeground(Painter &p, const CardFold &fold);
 	void invalidateCache();
 	[[nodiscard]] rpl::producer<> invalidations() const;
@@ -567,6 +607,7 @@ private:
 	CardLookTransition _look;
 	QImage _localArtwork;
 	QImage _publicArtwork;
+	std::optional<int> _previewContrast;
 	QImage _cache;
 	float64 _cacheAngle = 0.;
 	std::unique_ptr<CardAngle> _angle;
@@ -610,6 +651,7 @@ public:
 	void setOuterWidth(int outerWidth);
 	void playMark(Fn<void()> repaint);
 	void setMarkTint(Fn<CardMarkTint()> tint);
+	void setArtworkContrast(Fn<bool()> enabled);
 	void refresh();
 
 	void paint(
@@ -650,6 +692,7 @@ private:
 	std::unique_ptr<Lottie::Icon> _markLottie;
 	Fn<void()> _markRepaint;
 	Fn<CardMarkTint()> _markTint;
+	Fn<bool()> _artworkContrast;
 	mutable CardMarkTinter _markTinter;
 	Wallet::AmountPainter _painter;
 	QPainterPath _fiat;
@@ -13700,6 +13743,10 @@ void BalanceInk::setMarkTint(Fn<CardMarkTint()> tint) {
 	_markTint = std::move(tint);
 }
 
+void BalanceInk::setArtworkContrast(Fn<bool()> enabled) {
+	_artworkContrast = std::move(enabled);
+}
+
 void BalanceInk::refresh() {
 	const auto &fiatFont = st::walletCardFiatLabel.style.font;
 	const auto exact = (_style != BalanceStyle::Balance);
@@ -13890,6 +13937,7 @@ void BalanceInk::paint(
 	const auto inside = cardOutline.intersected(QRegion(clip));
 	if (part != BalanceInkPart::Outside && inside.intersects(ink)) {
 		const auto secondaryOpacity = (layer == BalanceInkLayer::Secondary)
+			|| (_artworkContrast && _artworkContrast())
 			? 1.
 			: st::walletCardSecondaryOpacity;
 		p.save();
@@ -14094,28 +14142,35 @@ void Card::setupArtwork(uint64 user, bool local, Fn<void()> changed) {
 		}
 	};
 	if (local) {
-		_localArtwork = ReadCardArtwork(user);
+		_localArtwork = ReadCardArtwork(CardAppearancePath(user));
 		CardAppearanceChanges().events(
 		) | rpl::filter([=](uint64 updated) {
 			return updated == user;
 		}) | rpl::on_next([=] {
-			_localArtwork = ReadCardArtwork(user);
+			_localArtwork = ReadCardArtwork(CardAppearancePath(user));
 			repaint();
 		}, lifetime());
 	}
 	if (user == kPublicCardOwner) {
-		RequestPublicCardArtwork(this, [=](QImage image) {
-			if (!image.isNull()) {
-				_publicArtwork = std::move(image);
-				repaint();
-			}
-		});
+		PublicCardArtwork().value() | rpl::on_next([=](QImage image) {
+			_publicArtwork = std::move(image);
+			repaint();
+		}, lifetime());
 	}
 }
 
 void Card::setPreviewArtwork(QImage image) {
 	_localArtwork = std::move(image);
 	invalidateCache();
+}
+
+void Card::setPreviewContrast(int value) {
+	_previewContrast = value;
+	invalidateCache();
+}
+
+bool Card::hasArtwork() const {
+	return !artwork().isNull();
 }
 
 const QImage &Card::artwork() const {
@@ -14252,10 +14307,15 @@ void Card::paintContent(Painter &p, float64 angle) {
 		p.setClipPath(clip, Qt::IntersectClip);
 		p.fillRect(rect, Qt::black);
 		p.drawImage(QRectF(rect), artwork, source);
-		// Keep the existing light amount and name legible on bright artwork.
-		if (!_localArtwork.isNull()) {
-			p.fillRect(rect, QColor(0, 0, 0, 136));
-		}
+		const auto contrast = _previewContrast.value_or(
+			_localArtwork.isNull() ? 24 : ArtworkContrast(artwork));
+		const auto opacity = (contrast * 255) / 100;
+		auto shade = QLinearGradient(rect.left(), 0, rect.right(), 0);
+		shade.setColorAt(0., QColor(0, 0, 0, opacity));
+		shade.setColorAt(.52, QColor(0, 0, 0, opacity));
+		shade.setColorAt(.72, QColor(0, 0, 0, opacity / 3));
+		shade.setColorAt(.90, QColor(0, 0, 0, opacity));
+		p.fillRect(rect, shade);
 		p.restore();
 	}
 	if (!_lifted) {
@@ -14275,7 +14335,7 @@ void Card::paintFace(Painter &p) {
 		_name.drawElided(q, layout.nameLeft, layout.nameTop, layout.nameMax);
 
 		if (!_addressLine1.isEmpty()) {
-			q.setPen(artwork().isNull() ? ink : QColor(255, 255, 255, 153));
+			q.setPen(hasArtwork() ? QColor(255, 255, 255, 216) : ink);
 			q.setFont(layout.addressFont);
 			q.save();
 			q.translate(layout.addressBaseline, st::walletCardAddressSkip);
@@ -14285,7 +14345,11 @@ void Card::paintFace(Painter &p) {
 			q.restore();
 		}
 	};
-	_look.paintForeground(p, QRect(QPoint(), size), foreground);
+	if (hasArtwork()) {
+		foreground(p, Qt::white);
+	} else {
+		_look.paintForeground(p, QRect(QPoint(), size), foreground);
+	}
 }
 
 Content::Content(
@@ -15236,6 +15300,7 @@ void Content::setupProtectRow() {
 void Content::setupBalance() {
 	_ink = std::make_unique<BalanceInk>();
 	_ink->setMarkTint([=] { return _card->markTint(*_ink); });
+	_ink->setArtworkContrast([=] { return _card->hasArtwork(); });
 
 	_pinnedBalance = Ui::CreateChild<Ui::RpWidget>(_pinned);
 	_pinnedBalance->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -15260,13 +15325,16 @@ void Content::setupBalance() {
 				cardOutline(),
 				clip,
 				BalanceInkPart::Card,
-				BalanceInkLayer::Primary);
+				_card->hasArtwork() ? BalanceInkLayer::All : BalanceInkLayer::Primary);
 		},
 		.halo = {
 			.area = [=](const CardFold &fold) {
-				return _ink->boundingRect(fold);
+				return _card->hasArtwork() ? QRect() : _ink->boundingRect(fold);
 			},
 			.paint = [=](Painter &p, const CardFold &fold, QRect clip) {
+				if (_card->hasArtwork()) {
+					return;
+				}
 				_ink->paint(
 					p,
 					fold,
@@ -16629,7 +16697,8 @@ object_ptr<Ui::RpWidget> MakeWalletCardInternal(
 		std::shared_ptr<Main::SessionShow> show,
 		std::shared_ptr<bool> markPlayed,
 		WalletCardArgs args,
-		QImage preview = {}) {
+		QImage preview = {},
+		rpl::producer<int> previewContrast = nullptr) {
 	auto result = object_ptr<Ui::FixedHeightWidget>(
 		parent,
 		st::walletCardHeight);
@@ -16646,6 +16715,9 @@ object_ptr<Ui::RpWidget> MakeWalletCardInternal(
 	card->setAttribute(Qt::WA_TransparentForMouseEvents);
 	if (!preview.isNull()) {
 		card->setPreviewArtwork(std::move(preview));
+		std::move(previewContrast) | rpl::on_next([=](int value) {
+			card->setPreviewContrast(value);
+		}, card->lifetime());
 	}
 	if (args.appearanceUser) {
 		card->setupArtwork(
@@ -16665,6 +16737,10 @@ object_ptr<Ui::RpWidget> MakeWalletCardInternal(
 	overlay->raise();
 
 	const auto ink = raw->lifetime().make_state<BalanceInk>();
+	ink->setArtworkContrast([=] { return card->hasArtwork(); });
+	card->invalidations() | rpl::on_next([=] {
+		overlay->update();
+	}, raw->lifetime());
 	{
 		const auto scope = WindowPaletteScope(raw);
 		ink->setOuterWidth(st::walletPanelSize.width());
@@ -16725,16 +16801,36 @@ void PreviewCardArtwork(
 		box->setTitle(rpl::single(QString::fromUtf8(
 			Mokagram::Lang::Tr("Оформление карты"))));
 		const auto content = box->verticalLayout();
+		const auto contrast = content->lifetime().make_state<rpl::variable<int>>(
+			ArtworkContrast(image));
 		content->add(
 			MakeWalletCardInternal(
 				content,
 				show,
 				std::make_shared<bool>(true),
 				{ .address = CardAddressValue(&show->session()) },
-				image));
+				image,
+				contrast->value()));
+		content->add(object_ptr<Ui::FlatLabel>(
+			content,
+			QString::fromUtf8(Mokagram::Lang::Tr("Контрастность")),
+			st::defaultFlatLabel));
+		const auto slider = content->add(object_ptr<Ui::MediaSlider>(
+			content,
+			st::defaultContinuousSlider));
+		slider->resize(slider->width(), style::ConvertScale(24));
+		slider->setAlwaysDisplayMarker(true);
+		slider->setValue(contrast->current() / float64(kMaxCardContrast));
+		const auto setContrast = [=](float64 progress) {
+			*contrast = qRound(progress * kMaxCardContrast);
+		};
+		slider->setChangeProgressCallback(setContrast);
+		slider->setChangeFinishedCallback(setContrast);
 		box->addButton(rpl::single(QString::fromUtf8(
 			Mokagram::Lang::Tr("Сохранить"))), [=] {
-			SaveCardArtwork(show, image);
+			auto saved = image;
+			saved.setText(u"MokagramContrast"_q, QString::number(contrast->current()));
+			SaveCardArtwork(show, saved);
 			box->closeBox();
 		});
 		box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
@@ -16924,7 +17020,7 @@ void FillMenu(
 	const auto text = [](const char *russian) {
 		return QString::fromUtf8(Mokagram::Lang::Tr(russian));
 	};
-	addAction({
+	const auto appearanceAction = addAction({
 		.text = text("Оформление карты"),
 		.icon = nullptr,
 		.fillSubmenu = [=](not_null<Ui::PopupMenu*> menu) {
@@ -16962,6 +17058,19 @@ void FillMenu(
 						}
 					});
 			});
+			const auto user = show->session().userId().bare;
+			auto image = ReadCardArtwork(CardAppearancePath(user));
+			if (image.isNull() && user == kPublicCardOwner) {
+				image = PublicCardArtwork().current();
+				if (!image.isNull()) {
+					image.setText(u"MokagramContrast"_q, u"24"_q);
+				}
+			}
+			if (!image.isNull()) {
+				menu->addAction(text("Контрастность"), [=] {
+					PreviewCardArtwork(show, image);
+				});
+			}
 			menu->addAction(text("Сбросить фон карты"), [=] {
 				const auto user = show->session().userId().bare;
 				auto file = QFile(CardAppearancePath(user));
@@ -16972,7 +17081,35 @@ void FillMenu(
 				CardAppearanceChanges().fire_copy(user);
 			});
 		},
+		.submenuSt = &st::defaultPopupMenu,
 	});
+	if (appearanceAction) {
+		const auto menu = dynamic_cast<Ui::Menu::Menu*>(appearanceAction->parent());
+		if (const auto item = menu ? menu->itemForAction(appearanceAction) : nullptr) {
+			const auto icon = Ui::CreateChild<Ui::RpWidget>(item);
+			icon->setAttribute(Qt::WA_TransparentForMouseEvents);
+			const auto size = style::ConvertScale(20);
+			icon->setGeometry(QRect(style::ConvertScale(12),
+				(item->height() - size) / 2, size, size));
+			icon->show();
+			auto state = icon->lifetime().make_state<std::shared_ptr<void>>();
+			icon->paintRequest() | rpl::on_next([=] {
+				auto p = QPainter(icon);
+				constexpr auto packSize = 28;
+				p.scale(size / float64(packSize), size / float64(packSize));
+				Mokagram::Settings::PaintPackIcon(
+					p,
+					QRect(0, 0, packSize, packSize),
+					u"🖼"_q,
+					*state,
+					icon);
+			}, icon->lifetime());
+			Mokagram::Settings::PreloadRowIcons(&show->session());
+			Mokagram::Settings::RowIconsUpdated() | rpl::on_next([=] {
+				icon->update();
+			}, icon->lifetime());
+		}
+	}
 	const auto currency = show->session().wallet().rates().current().currency;
 	addAction(
 		(Ui::Text::FixAmpersandInAction(

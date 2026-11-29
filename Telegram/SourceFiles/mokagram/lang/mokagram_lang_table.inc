@@ -1693,3 +1693,4 @@
 	{ "Не удалось сохранить фон карты", "Could not save card background" },
 	{ "Не удалось сбросить фон карты", "Could not reset card background" },
 	{ "Не удалось открыть фон карты", "Could not open card background" },
+	{ "Контрастность", "Contrast" },
