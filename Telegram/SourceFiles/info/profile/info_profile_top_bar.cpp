@@ -78,7 +78,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/lang/mokagram_lang.h"
 #include "mokagram/misc/mokagram_misc.h"
-#include "mokagram/profile/mokagram_profile_banner.h"
 #include <QtCore/QCache>
 #include <QtCore/QPointer>
 #include "mokagram/ui/mokagram_box_parts.h"
@@ -777,15 +776,6 @@ TopBar::TopBar(
 	_boostsApi = lifetime().make_state<Api::Boosts>(_peer);
 	setupUniqueBadgeTooltip();
 	setupButtons(controller, descriptor.source);
-	if (const auto user = _peer->asUser(); user && !_savedMessages
-		&& !user->isBot() && !user->isServiceUser()
-		&& (_source == Source::Profile
-			|| (_source == Source::Stories && user->isSelf()))) {
-		_profileBanner = Mokagram::ProfileBanner::Create(
-			this,
-			peerToUser(_peer->id).bare,
-			user->isSelf());
-	}
 	setupSwipeBack(controller);
 	auto chooseProfilePhoto = setupUserpicButton(controller);
 	if (_hasActions && _source == Source::Stories) {
@@ -3497,9 +3487,6 @@ void TopBar::paintEvent(QPaintEvent *e) {
 			p.drawImage(x, y, _cachedGradient);
 		}
 	}
-	// Mokagram: the local animated cover is account-scoped and painted beneath
-	// the profile's existing status, avatar, buttons and collectible pattern.
-	Mokagram::ProfileBanner::Paint(_profileBanner.get(), p, rect());
 	if (_patternEmoji && _patternEmoji->ready()) {
 		paintAnimatedPattern(p, clipBounds, geometry);
 	}
@@ -3730,52 +3717,6 @@ void TopBar::fillTopBarMenu(
 	if (!peer && !topic) {
 		return;
 	}
-	const auto isOwnProfile = peer
-		&& peer->isSelf()
-		&& (_source == Source::Profile || _source == Source::Stories);
-	if (isOwnProfile && !_profileBanner) {
-		_profileBanner = Mokagram::ProfileBanner::Create(
-			this,
-			peerToUser(peer->id).bare,
-			true);
-	}
-	if (isOwnProfile && _profileBanner) {
-		const auto accountId = peerToUser(peer->id).bare;
-		addAction(
-			QString::fromUtf8(Mokagram::Lang::Tr("Выбрать анимированный фон профиля")),
-			[=, weak = QPointer<TopBar>(this)] {
-				Mokagram::ProfileBanner::ShowPicker(
-					controller,
-					accountId,
-					weak
-						? QSize(weak->width(), weak->maximumHeight())
-						: QSize(),
-					[weak] {
-						if (weak && weak->_profileBanner) {
-							Mokagram::ProfileBanner::Reload(weak->_profileBanner.get());
-							weak->updateLabelsPosition();
-							weak->update();
-						}
-					});
-			},
-			&st::menuIconPhotoSuggest);
-		if (Mokagram::ProfileBanner::Exists(accountId)
-			|| Mokagram::ProfileBanner::CanPublish(accountId)) {
-			addAction(
-				QString::fromUtf8(Mokagram::Lang::Tr("Убрать фон профиля")),
-				[=, weak = QPointer<TopBar>(this)] {
-					Mokagram::ProfileBanner::Clear(accountId, [weak] {
-						if (weak && weak->_profileBanner) {
-							Mokagram::ProfileBanner::Reload(weak->_profileBanner.get());
-							weak->updateLabelsPosition();
-							weak->update();
-						}
-					});
-				},
-				&st::menuIconDelete);
-		}
-	}
-
 	// Mokagram: match the outline icons in the profile menu.
 	if (const auto user = peer ? peer->asUser() : nullptr; user && !user->isBot()) {
 		addAction(

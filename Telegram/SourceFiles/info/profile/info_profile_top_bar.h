@@ -39,10 +39,6 @@ class Animation;
 class MultiPlayer;
 } // namespace Lottie
 
-namespace Mokagram::ProfileBanner {
-class Player;
-} // namespace Mokagram::ProfileBanner
-
 namespace Ui {
 class UploadProgressOverlay;
 class VideoUserpicPlayer;
@@ -370,7 +366,6 @@ private:
 	bool _communityEffect = false;
 	QImage _monoforumMask;
 	std::unique_ptr<Ui::VideoUserpicPlayer> _videoUserpicPlayer;
-	std::unique_ptr<Mokagram::ProfileBanner::Player> _profileBanner;
 	std::unique_ptr<TopicIconView> _topicIconView;
 	std::unique_ptr<Ui::UploadProgressOverlay> _uploadOverlay;
 	rpl::lifetime _uploadLifetime;
