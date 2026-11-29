@@ -16882,6 +16882,8 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 			},
 			artwork->value(),
 			contrast->value()).release();
+		const auto progress = surface->lifetime().make_state<float64>(0.);
+		const auto closingPanel = surface->lifetime().make_state<bool>(false);
 		const auto toolbar = Ui::CreateChild<Ui::RpWidget>(surface);
 		const auto button = [=](int index, QString text) {
 			const auto result = Ui::CreateChild<Ui::AbstractButton>(toolbar);
@@ -16900,10 +16902,12 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 		toolbar->paintOn([=](QPainter &p) {
 			auto hq = PainterHighQualityEnabler(p);
 			const auto &colors = surface->colors();
-			p.fillPath(CardEditorPill(toolbar->rect()), colors.control);
+			if (*progress == 0.) {
+				p.fillPath(CardEditorPill(toolbar->rect()), colors.control);
+			}
 			const auto draw = [&](Ui::AbstractButton *button, const style::icon &icon) {
 				p.save();
-				p.setOpacity(button->isDisabled() ? .45 : 1.);
+				p.setOpacity((button->isDisabled() ? .45 : 1.) * (1. - *progress));
 				icon.paintInCenter(p, button->geometry(), colors.foreground);
 				p.restore();
 			};
@@ -16954,7 +16958,6 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 		}, colors->lifetime());
 		enum class Panel { Background, Contrast, Color };
 		const auto mode = surface->lifetime().make_state<Panel>(Panel::Background);
-		const auto progress = surface->lifetime().make_state<float64>(0.);
 		const auto activePanel = [=] {
 			return (*mode == Panel::Color) ? colorsPanel : panel;
 		};
@@ -17010,6 +17013,10 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 		const auto dismiss = [=] {
 			const auto active = activePanel();
 			if (active->toggled()) {
+				*closingPanel = true;
+				toolbar->setAttribute(Qt::WA_TransparentForMouseEvents);
+				toolbar->show();
+				toolbar->raise();
 				active->toggle(false, anim::type::normal);
 			}
 		};
@@ -17023,6 +17030,7 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 			contrastControls->setVisible(next == Panel::Contrast);
 			relayout();
 			box->setCloseByEscape(false);
+			*closingPanel = false;
 			toolbar->hide();
 			const auto active = activePanel();
 			active->raise();
@@ -17031,7 +17039,12 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 		const auto panelProgress = [=](float64 value) {
 			*progress = value;
 			relayout();
+			if (*closingPanel) {
+				toolbar->update();
+			}
 			if (value == 0. && !activePanel()->toggled()) {
+				*closingPanel = false;
+				toolbar->setAttribute(Qt::WA_TransparentForMouseEvents, false);
 				toolbar->show();
 				toolbar->raise();
 				toolbar->update();
