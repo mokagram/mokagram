@@ -16883,18 +16883,34 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 			artwork->value(),
 			contrast->value()).release();
 		const auto toolbar = Ui::CreateChild<Ui::RpWidget>(surface);
-		PaintCardEditorPill(surface, toolbar);
-		const auto button = [=](int index, const style::icon &icon, QString text) {
-			const auto result = Ui::CreateChild<Ui::IconButton>(toolbar, st::peerQrColors);
-			result->setIconOverride(&icon, &icon);
-			result->move(index * st::peerQrColors.width, 0);
+		const auto button = [=](int index, QString text) {
+			const auto result = Ui::CreateChild<Ui::AbstractButton>(toolbar);
+			result->setGeometry(index * st::peerQrColors.width, 0,
+				st::peerQrColors.width, st::peerQrColors.height);
 			result->setAccessibleName(text);
 			result->setToolTip(text);
+			result->show();
 			return result;
 		};
-		const auto background = button(0, st::menuIconPhoto, CardEditorText("Фон"));
-		const auto adjust = button(1, st::menuIconSettings, CardEditorText("Контрастность"));
-		const auto color = button(2, st::menuIconChangeColors, CardEditorText("Выбрать цвет"));
+		const auto background = button(0, CardEditorText("Фон"));
+		const auto adjust = button(1, CardEditorText("Контрастность"));
+		const auto color = button(2, CardEditorText("Выбрать цвет"));
+		surface->addControl(toolbar, [=] { return CardEditorPill(toolbar->rect()); });
+		// Mokagram: paint the capsule and its icons together in layer snapshots.
+		toolbar->paintOn([=](QPainter &p) {
+			auto hq = PainterHighQualityEnabler(p);
+			const auto &colors = surface->colors();
+			p.fillPath(CardEditorPill(toolbar->rect()), colors.control);
+			const auto draw = [&](Ui::AbstractButton *button, const style::icon &icon) {
+				p.save();
+				p.setOpacity(button->isDisabled() ? .45 : 1.);
+				icon.paintInCenter(p, button->geometry(), colors.foreground);
+				p.restore();
+			};
+			draw(background, st::menuIconPhoto);
+			draw(adjust, st::menuIconSettings);
+			draw(color, st::menuIconChangeColors);
+		});
 		// Mokagram: use the same masked, capsule-to-panel animation as Profile screenshot.
 		const auto panel = Ui::CreateChild<Ui::PeerQrPanel>(surface);
 		const auto content = Ui::CreateChild<Ui::RpWidget>(panel);
@@ -17017,6 +17033,8 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 			relayout();
 			if (value == 0. && !activePanel()->toggled()) {
 				toolbar->show();
+				toolbar->raise();
+				toolbar->update();
 				Ui::PostponeCall(box, [=] {
 					if (!activePanel()->toggled()) {
 						box->setCloseByEscape(true);
@@ -17063,6 +17081,7 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 		slider->setChangeFinishedCallback(changeContrast);
 		artwork->value() | rpl::on_next([=](const QImage &image) {
 			adjust->setDisabled(image.isNull());
+			toolbar->update();
 			if (image.isNull() && *mode == Panel::Contrast) {
 				dismiss();
 			}
@@ -17146,9 +17165,8 @@ void ShowCardAppearanceEditor(const std::shared_ptr<Main::SessionShow> &show) {
 		surface->colorsValue() | rpl::on_next([=](const Ui::PeerQrColors &colors) {
 			panel->setColors(colors.control, st::windowBg->c);
 			colorsPanel->setColors(colors.control, colors.glass);
-			for (const auto icon : { close, background, adjust, color }) {
-				icon->setIconColorOverride(colors.foreground);
-			}
+			close->setIconColorOverride(colors.foreground);
+			toolbar->update();
 		}, surface->lifetime());
 	}));
 }
