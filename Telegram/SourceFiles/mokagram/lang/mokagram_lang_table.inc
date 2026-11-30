@@ -645,6 +645,8 @@
 	{ "Настроить", "Set up" },
 	{ "Настроить формы аватарок", "Customize Avatar Shapes" },
 	{ "Выберите форму отдельно для людей, ботов, групп, каналов и форумов.", "Choose a shape for people, bots, groups, channels, and forums." },
+	{ "Иконки интерфейса", "Interface Icons" },
+	{ "Стиль значков в чатах, меню и настройках.", "Choose the icon pack for chats, menus, and settings." },
 	{ "Настройки mokaGram", "mokaGram settings" },
 	{ "Настройки применены", "Settings applied" },
 	{ "Настройки сохранены в файл", "Settings saved to a file" },

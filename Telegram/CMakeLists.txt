@@ -11,6 +11,7 @@ add_subdirectory(lib_rpl)
 add_subdirectory(lib_crl)
 add_subdirectory(lib_base)
 add_subdirectory(lib_ui)
+include(cmake/mokagram_icon_theme.cmake)
 add_subdirectory(lib_tl)
 add_subdirectory(lib_spellcheck)
 add_subdirectory(lib_storage)
@@ -142,6 +143,7 @@ PRIVATE
     mokagram/notes/mokagram_notes.cpp
     mokagram/notes/mokagram_notes.h
     mokagram/avatar/mokagram_avatar_shape.h
+    mokagram/ui/mokagram_icon_theme.h
     mokagram/scam/mokagram_scam.cpp
     mokagram/scam/mokagram_scam.h
     mokagram/quote/mokagram_quote.h
@@ -3042,6 +3044,7 @@ PRIVATE
     qrc/telegram/export_rich.qrc
     qrc/telegram/picker.qrc
     qrc/telegram/telegram.qrc
+    qrc/telegram/moka_icon_themes.qrc
     qrc/telegram/sounds.qrc
     qrc/telegram/asr.qrc
     qrc/telegram/tgw.qrc
