@@ -23,6 +23,7 @@
 #include "history/history_inner_widget.h"
 #include "history/history_widget.h"
 
+#include <QtWidgets/QGraphicsOpacityEffect>
 #include <QtWidgets/QApplication>
 
 #include "mokagram/settings/mokagram_settings.h"
@@ -1737,6 +1738,10 @@ void CustomizeBox(
 		return result;
 	}();
 	const auto pill = Ui::CreateChild<Ui::RpWidget>(header);
+	const auto searchOpacity = new QGraphicsOpacityEffect(pill);
+	searchOpacity->setOpacity(1.);
+	pill->setGraphicsEffect(searchOpacity);
+	const auto searchReveal = pill->lifetime().make_state<Ui::Animations::Simple>();
 	pill->paintOn([=](QPainter &p) {
 		auto hq = PainterHighQualityEnabler(p);
 		p.setPen(Qt::NoPen);
@@ -1745,11 +1750,10 @@ void CustomizeBox(
 		p.drawRoundedRect(pill->rect(), radius, radius);
 	});
 	const auto field = Ui::CreateChild<Ui::InputField>(
-		header,
+		pill,
 		fieldStyle,
 		rpl::single(U(Mokagram::Lang::Tr("Найти настройку"))));
 	pill->hide();
-	field->hide();
 	header->widthValue() | rpl::on_next([=](int width) {
 		close->move(0, (header->height() - close->height()) / 2);
 		searchButton->move(
@@ -1761,10 +1765,8 @@ void CustomizeBox(
 		const auto left = close->width() + 8;
 		const auto pillWidth = width - left - searchButton->width() - 8;
 		pill->setGeometry(left, (header->height() - 36) / 2, pillWidth, 36);
-		field->resizeToWidth(pillWidth - 28);
-		field->move(
-			left + 14,
-			(header->height() - field->height()) / 2);
+		field->resizeToWidth(std::max(1, pillWidth - 28));
+		field->move(14, (pill->height() - field->height()) / 2);
 	}, header->lifetime());
 
 	const auto chipsWrap = pinned->add(
@@ -2231,15 +2233,22 @@ void CustomizeBox(
 	searchButton->setClickedCallback([=] {
 		*searching = !*searching;
 		headerTitle->setVisible(!*searching);
-		pill->setVisible(*searching);
-		field->setVisible(*searching);
-		field->raise();
-		chipsWrap->toggle(showChips && !*searching, anim::type::normal);
+		searchReveal->stop();
 		if (*searching) {
+			const auto animated = !anim::Disabled();
+			searchOpacity->setOpacity(animated ? 0. : 1.);
+			pill->show();
 			field->setFocusFast();
+			if (animated) {
+				searchReveal->start([=](float64 value) {
+					searchOpacity->setOpacity(value);
+				}, 0., 1., 160, anim::easeOutCubic);
+			}
 		} else {
+			pill->hide();
 			field->setText(QString());
 		}
+		chipsWrap->toggle(showChips && !*searching, anim::type::normal);
 		applyFilter();
 	});
 
@@ -2248,8 +2257,6 @@ void CustomizeBox(
 		*searching = true;
 		headerTitle->hide();
 		pill->show();
-		field->show();
-		field->raise();
 		chipsWrap->toggle(false, anim::type::instant);
 		// Текст ставим уже после показа окна, иначе подсказка поля не гаснет.
 		crl::on_main(box, [=] {
