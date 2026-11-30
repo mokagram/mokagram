@@ -610,10 +610,9 @@ base::unique_qptr<Ui::SideBarButton> FiltersMenu::prepareButton(
 		bool locked,
 		bool toBeginning,
 		const Ui::FilterTitleIcon *titleIcon) {
-	const auto isStatic = title.isStatic;
-	const auto paused = [=] {
-		return On(PowerSaving::kEmojiChat)
-			|| _session->isGifPausedAtLeastFor(Window::GifPauseReason::Any);
+	// Mokagram: folder titles only pause when chat emoji are disabled explicitly.
+	const auto paused = [] {
+		return bool(PowerSaving::Current() & PowerSaving::kEmojiChat);
 	};
 	// A real folder (id >= 0), locked or not, is a selectable list item; only
 	// the "Edit" button (id < 0) stays a plain button. Establish this before
@@ -632,7 +631,6 @@ base::unique_qptr<Ui::SideBarButton> FiltersMenu::prepareButton(
 		buttonStyle(),
 		Core::TextContext({
 			.session = &_session->session(),
-			.customEmojiLoopLimit = isStatic ? -1 : 0,
 		}),
 		paused);
 	prepared->setLocked(locked);
@@ -644,6 +642,9 @@ base::unique_qptr<Ui::SideBarButton> FiltersMenu::prepareButton(
 		: container->add(std::move(prepared));
 	auto button = base::unique_qptr<Ui::SideBarButton>(std::move(added));
 	const auto raw = button.get();
+	PowerSaving::Changes() | rpl::on_next([=] {
+		raw->update();
+	}, raw->lifetime());
 	const auto nameText = id
 		? title.text.text
 		: tr::lng_filters_all(tr::now);
@@ -656,7 +657,7 @@ base::unique_qptr<Ui::SideBarButton> FiltersMenu::prepareButton(
 			Ui::MakeFilterEmojiIcon(
 				raw,
 				*titleIcon,
-				isStatic,
+				false,
 				paused));
 	}
 	if (id >= 0) {

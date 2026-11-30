@@ -187,7 +187,6 @@ void ShowFiltersListMenu(
 			const auto context = Core::TextContext({
 				.session = session,
 				.repaint = [raw = item.get()] { raw->update(); },
-				.customEmojiLoopLimit = title.isStatic ? -1 : 0,
 			});
 			item->setMarkedText(title.text, QString(), context);
 		}
@@ -236,6 +235,9 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 			trackActiveFilterAndUnreadAndReorder
 				? st::dialogsSearchTabs
 				: st::chatsFiltersTabs));
+	PowerSaving::Changes() | rpl::on_next([=] {
+		slider->update();
+	}, slider->lifetime());
 	const auto state = wrap->lifetime().make_state<State>();
 	const auto reassignUnreadValue = [=] {
 		state->reorderLifetime.destroy();
@@ -389,7 +391,11 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 			return;
 		}
 		const auto context = Core::TextContext({ .session = session });
+		// Mokagram: only an explicit emoji preference pauses the main folder bar.
 		const auto paused = [=] {
+			if (trackActiveFilterAndUnreadAndReorder) {
+				return bool(PowerSaving::Current() & PowerSaving::kEmojiChat);
+			}
 			return On(PowerSaving::kEmojiChat)
 				|| controller->isGifPausedAtLeastFor(pauseLevel);
 		};
@@ -405,7 +411,6 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 			state->titleIconResolved.fire({});
 		};
 		const auto allChats = tr::lng_filters_all_short(tr::now);
-		using Data::ForceCustomEmojiStatic;
 		for (const auto &filter : list) {
 			auto title = filter.title();
 			const auto titleIcon = (withIcons && filter.id())
@@ -422,8 +427,8 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 				: FilterTitleWithoutIcon(
 					std::move(title.text),
 					titleIcon);
-			titles.push_back(title.isStatic
-				? ForceCustomEmojiStatic(std::move(label))
+			titles.push_back(!trackActiveFilterAndUnreadAndReorder && title.isStatic
+				? Data::ForceCustomEmojiStatic(std::move(label))
 				: std::move(label));
 			const auto fallback = LookupFilterIcon(filter.id()
 				? ComputeFilterIcon(filter)
@@ -433,7 +438,7 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 				MakeFilterEmojiIcon(
 					slider,
 					titleIcon,
-					title.isStatic,
+					!trackActiveFilterAndUnreadAndReorder && title.isStatic,
 					paused),
 			});
 		}
