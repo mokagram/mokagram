@@ -430,12 +430,22 @@ void Application::run() {
 			crl::now() - started));
 	});
 
-	// Mokagram: Material 3 uses the packaged Adwaita Sans for UI text.
-	style::SetCustomFont(
-		Mokagram::Appearance::UseMaterial3() && LoadMokagramUiFont()
-			? u"Adwaita Sans"_q
-			: settings().customFontFamily());
+	// Mokagram: the selected family overrides the default in either UI style.
+	const auto defaultFamily = Mokagram::Appearance::UseMaterial3()
+		&& LoadMokagramUiFont()
+		? u"Adwaita Sans"_q
+		: QString();
+	const auto chosenFamily = settings().customFontFamily();
+	const auto useChosenFamily = !chosenFamily.isEmpty()
+		&& (chosenFamily == style::SystemFontTag()
+			|| QFontDatabase::hasFamily(chosenFamily));
+	style::SetCustomFont(useChosenFamily ? chosenFamily : defaultFamily);
 	style::internal::StartFonts();
+	if (useChosenFamily && chosenFamily != style::SystemFontTag()) {
+		auto font = QGuiApplication::font();
+		font.setFamily(chosenFamily);
+		QGuiApplication::setFont(font);
+	}
 	perfStage("fonts");
 
 	if (!Test::ApplyStartupOverrides()) {
