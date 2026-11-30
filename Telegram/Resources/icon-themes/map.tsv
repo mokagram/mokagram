@@ -92,6 +92,7 @@ stock/Resources/icons/photo_editor/widget_music.png	sharp/music_note.svg	rounded
 stock/Resources/icons/info/info_media_audio.png	sharp/music_note.svg	rounded/audio-lines.svg
 stock/Resources/icons/menu/order_price.png	sharp/payments.svg	rounded/banknote.svg
 stock/Resources/icons/menu/earn.png	sharp/payments.svg	rounded/banknote.svg
+stock/Resources/icons/menu/wallet.svg	sharp/account_balance_wallet.svg	rounded/wallet.svg
 stock/Resources/icons/menu/premium.png	sharp/diamond.svg	rounded/gem.svg
 stock/Resources/icons/menu/unique.png	sharp/diamond.svg	rounded/gem.svg
 stock/Resources/icons/folders/svg/folders_money.svg	sharp/diamond.svg	rounded/gem.svg

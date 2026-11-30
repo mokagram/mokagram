@@ -89,7 +89,9 @@
     <file alias="rounded/video.svg">../../icon-themes/rounded/video.svg</file>
     <file alias="rounded/volume-2.svg">../../icon-themes/rounded/volume-2.svg</file>
     <file alias="rounded/volume-x.svg">../../icon-themes/rounded/volume-x.svg</file>
+    <file alias="rounded/wallet.svg">../../icon-themes/rounded/wallet.svg</file>
     <file alias="rounded/x.svg">../../icon-themes/rounded/x.svg</file>
+    <file alias="sharp/account_balance_wallet.svg">../../icon-themes/sharp/account_balance_wallet.svg</file>
     <file alias="sharp/add.svg">../../icon-themes/sharp/add.svg</file>
     <file alias="sharp/add_circle.svg">../../icon-themes/sharp/add_circle.svg</file>
     <file alias="sharp/archive.svg">../../icon-themes/sharp/archive.svg</file>
@@ -338,6 +340,7 @@
     <file alias="stock/Resources/icons/menu/unmute.png">../../icons/menu/unmute.png</file>
     <file alias="stock/Resources/icons/menu/video_chat.png">../../icons/menu/video_chat.png</file>
     <file alias="stock/Resources/icons/menu/view_replies.png">../../icons/menu/view_replies.png</file>
+    <file alias="stock/Resources/icons/menu/wallet.svg">../../icons/menu/wallet.svg</file>
     <file alias="stock/Resources/icons/notification_send.png">../../icons/notification_send.png</file>
     <file alias="stock/Resources/icons/payments/payment_address.png">../../icons/payments/payment_address.png</file>
     <file alias="stock/Resources/icons/photo_editor/widget_music.png">../../icons/photo_editor/widget_music.png</file>
