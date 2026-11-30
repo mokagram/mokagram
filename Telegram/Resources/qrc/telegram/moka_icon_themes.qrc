@@ -77,6 +77,7 @@
     <file alias="rounded/shield-check.svg">../../icon-themes/rounded/shield-check.svg</file>
     <file alias="rounded/shopping-bag.svg">../../icon-themes/rounded/shopping-bag.svg</file>
     <file alias="rounded/sliders-horizontal.svg">../../icon-themes/rounded/sliders-horizontal.svg</file>
+    <file alias="rounded/smile.svg">../../icon-themes/rounded/smile.svg</file>
     <file alias="rounded/star.svg">../../icon-themes/rounded/star.svg</file>
     <file alias="rounded/sun.svg">../../icon-themes/rounded/sun.svg</file>
     <file alias="rounded/terminal.svg">../../icon-themes/rounded/terminal.svg</file>
@@ -139,6 +140,7 @@
     <file alias="sharp/logout.svg">../../icon-themes/sharp/logout.svg</file>
     <file alias="sharp/mail.svg">../../icon-themes/sharp/mail.svg</file>
     <file alias="sharp/mic.svg">../../icon-themes/sharp/mic.svg</file>
+    <file alias="sharp/mood.svg">../../icon-themes/sharp/mood.svg</file>
     <file alias="sharp/more_horiz.svg">../../icon-themes/sharp/more_horiz.svg</file>
     <file alias="sharp/music_note.svg">../../icon-themes/sharp/music_note.svg</file>
     <file alias="sharp/notifications_off.svg">../../icon-themes/sharp/notifications_off.svg</file>
@@ -185,6 +187,7 @@
     <file alias="stock/Resources/icons/chat/input_record_filled.png">../../icons/chat/input_record_filled.png</file>
     <file alias="stock/Resources/icons/chat/input_send.png">../../icons/chat/input_send.png</file>
     <file alias="stock/Resources/icons/chat/input_send_round.png">../../icons/chat/input_send_round.png</file>
+    <file alias="stock/Resources/icons/chat/input_smile_face.png">../../icons/chat/input_smile_face.png</file>
     <file alias="stock/Resources/icons/chat/mini_ton_bold.svg">../../icons/chat/mini_ton_bold.svg</file>
     <file alias="stock/Resources/icons/dialogs/dialogs_cancel_search.png">../../icons/dialogs/dialogs_cancel_search.png</file>
     <file alias="stock/Resources/icons/dialogs/dialogs_search_from.png">../../icons/dialogs/dialogs_search_from.png</file>
@@ -241,6 +244,7 @@
     <file alias="stock/Resources/icons/menu/download.png">../../icons/menu/download.png</file>
     <file alias="stock/Resources/icons/menu/earn.png">../../icons/menu/earn.png</file>
     <file alias="stock/Resources/icons/menu/edit.png">../../icons/menu/edit.png</file>
+    <file alias="stock/Resources/icons/menu/emoji.png">../../icons/menu/emoji.png</file>
     <file alias="stock/Resources/icons/menu/expand.png">../../icons/menu/expand.png</file>
     <file alias="stock/Resources/icons/menu/experimental.png">../../icons/menu/experimental.png</file>
     <file alias="stock/Resources/icons/menu/export.png">../../icons/menu/export.png</file>

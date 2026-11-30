@@ -149,6 +149,8 @@ stock/Resources/icons/chat/input_record.png	sharp/mic.svg	rounded/mic.svg
 stock/Resources/icons/chat/input_record_filled.png	sharp/mic.svg	rounded/mic.svg
 stock/Resources/icons/info/info_media_gif.png	sharp/gif_box.svg	rounded/film.svg
 stock/Resources/icons/menu/gif.png	sharp/gif_box.svg	rounded/film.svg
+stock/Resources/icons/chat/input_smile_face.png	sharp/mood.svg	rounded/smile.svg
+stock/Resources/icons/menu/emoji.png	sharp/mood.svg	rounded/smile.svg
 stock/Resources/icons/top_bar_profile.png	sharp/view_sidebar.svg	rounded/panels-right-bottom.svg
 stock/Resources/icons/menu/info_notifications.png	sharp/notifications_off.svg	rounded/bell-off.svg
 stock/Resources/icons/menu/night_mode.png	sharp/dark_mode.svg	rounded/moon.svg
