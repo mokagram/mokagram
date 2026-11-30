@@ -643,6 +643,8 @@
 	{ "Напиши текст после языка или ответь на сообщение", "Write text after the language or reply to a message" },
 	{ "Настоящее значение", "Real value" },
 	{ "Настроить", "Set up" },
+	{ "Настроить формы аватарок", "Customize Avatar Shapes" },
+	{ "Выберите форму отдельно для людей, ботов, групп, каналов и форумов.", "Choose a shape for people, bots, groups, channels, and forums." },
 	{ "Настройки mokaGram", "mokaGram settings" },
 	{ "Настройки применены", "Settings applied" },
 	{ "Настройки сохранены в файл", "Settings saved to a file" },
