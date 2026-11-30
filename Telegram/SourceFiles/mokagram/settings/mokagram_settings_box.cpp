@@ -1794,11 +1794,11 @@ void CustomizeBox(
 		std::vector<RowInfo> rows;
 		std::vector<Chip> chips;
 		QString query;
+		QString highlightedQuery;
 		bool built = false;
 		Fn<void()> apply;
 		Ui::SlideWrap<Ui::FlatLabel> *empty = nullptr;
 		Ui::Animations::Simple scroll;
-		Ui::Animations::Simple fade;
 		// WHY: нажатый чип держим активным до ручной прокрутки:
 		// нижние разделы не доезжают до верха, и по позиции выбрался бы другой.
 		int forcedChip = -1;
@@ -1916,15 +1916,10 @@ void CustomizeBox(
 	state->empty->toggle(false, anim::type::instant);
 
 	// Нижний раздел: экспорт, импорт и сброс всего.
-	const auto actionsWrap = content->add(
-		object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
-			content,
+	if (page == u"system"_q) {
+		const auto inner = content->add(
 			object_ptr<Ui::VerticalLayout>(content),
-			QMargins(kOuterSide, 0, kOuterSide, 0)));
-	// Экспорт, импорт и сброс живут на странице «Система».
-	actionsWrap->toggle(page == u"system"_q, anim::type::instant);
-	{
-		const auto inner = actionsWrap->entity();
+			QMargins(kOuterSide, 0, kOuterSide, 0));
 		const auto head = inner->add(
 			object_ptr<Ui::FlatLabel>(
 				inner,
@@ -2055,6 +2050,8 @@ void CustomizeBox(
 	// Показ и скрытие строк и разделов по поиску, зависимостям и сбросам.
 	state->apply = [=] {
 		const auto query = state->query;
+		const auto updateHighlight = (state->highlightedQuery != query);
+		state->highlightedQuery = query;
 		const auto kindOfAnim = state->built
 			? anim::type::normal
 			: anim::type::instant;
@@ -2078,7 +2075,9 @@ void CustomizeBox(
 			if (match) {
 				shown[row.section] = true;
 			}
-			row.highlight(query);
+			if (updateHighlight) {
+				row.highlight(query);
+			}
 		}
 		for (auto s = 0; s != int(state->sections.size()); ++s) {
 			auto &section = state->sections[s];
@@ -2118,7 +2117,7 @@ void CustomizeBox(
 	const auto chipInset = style::ConvertScale(8);
 	const auto chipGap = style::ConvertScale(4);
 	auto seen = std::vector<QString>();
-	for (auto s = 0; s != int(state->sections.size()); ++s) {
+	for (auto s = 0; showChips && s != int(state->sections.size()); ++s) {
 		const auto &category = state->sections[s].category;
 		if (ranges::contains(seen, category)) {
 			continue;
@@ -2297,31 +2296,6 @@ void CustomizeBox(
 			applyFilter();
 		});
 	}
-
-	// Плавное появление окна: закрывающая плёнка постепенно тает.
-	const auto cover = Ui::CreateChild<Ui::RpWidget>(box.get());
-	MakeTransparent(cover);
-	cover->paintOn([=](QPainter &p) {
-		const auto t = state->fade.value(0.);
-		if (t <= 0.001) {
-			return;
-		}
-		auto hq = PainterHighQualityEnabler(p);
-		p.setOpacity(t);
-		p.setPen(Qt::NoPen);
-		p.setBrush(st::boxBg);
-		p.drawRoundedRect(cover->rect(), 28, 28);
-	});
-	box->sizeValue() | rpl::on_next([=](QSize size) {
-		cover->setGeometry(QRect(QPoint(), size));
-		cover->raise();
-	}, cover->lifetime());
-	state->fade.start([=] {
-		cover->update();
-		if (state->fade.value(0.) <= 0.001) {
-			cover->hide();
-		}
-	}, 1., 0., 380, anim::easeOutCubic);
 }
 
 
