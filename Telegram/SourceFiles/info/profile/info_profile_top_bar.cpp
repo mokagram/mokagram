@@ -76,6 +76,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/stories/media_stories_post.h"
 #include "menu/menu_mute.h"
 #include "mokagram/appearance/mokagram_appearance.h"
+#include "mokagram/avatar/mokagram_avatar_shape.h"
+#include "mokagram/settings/mokagram_settings.h"
 #include "mokagram/lang/mokagram_lang.h"
 #include "mokagram/misc/mokagram_misc.h"
 #include <QtCore/QCache>
@@ -778,6 +780,11 @@ TopBar::TopBar(
 	setupButtons(controller, descriptor.source);
 	setupSwipeBack(controller);
 	auto chooseProfilePhoto = setupUserpicButton(controller);
+	Mokagram::Settings::Changed() | rpl::on_next([=](const QString &key) {
+		if (key.startsWith(u"avatar.shape."_q)) {
+			update(userpicGeometry());
+		}
+	}, lifetime());
 	if (_hasActions && _source == Source::Stories) {
 		setupMyProfileActions(
 			controller,
@@ -3338,15 +3345,24 @@ void TopBar::paintUserpic(QPainter &p, const QRect &geometry) {
 		p.drawImage(geometry, _cachedUserpic);
 		return;
 	}
+	// Mokagram: this header builds its own userpic rather than painting the chat-list cache.
+	const auto shape = _peer->monoforumBroadcast()
+		? 0
+		: Mokagram::Avatar::ShapeFor(_peer);
 	if (_videoUserpicPlayer && _videoUserpicPlayer->ready()) {
 		const auto size = st::infoProfileTopBarPhotoSize;
 		const auto paused = _gifPausedChecker();
-		const auto frame = _videoUserpicPlayer->frame(
+		auto frame = _videoUserpicPlayer->frame(
 			Size(size),
 			_peer,
-			paused);
+			paused,
+			shape != 0);
 		if (!frame.isNull()) {
 			auto hq = PainterHighQualityEnabler(p);
+			if (shape) {
+				frame.setDevicePixelRatio(1.);
+				frame = Mokagram::Avatar::ApplyShape(frame, shape);
+			}
 			p.drawImage(geometry, frame);
 			return;
 		}
@@ -3355,9 +3371,11 @@ void TopBar::paintUserpic(QPainter &p, const QRect &geometry) {
 	const auto overlayActive = _uploadOverlay && _uploadOverlay->shown();
 	const auto awaitingCloud = _waitingUserpicCloudLoad
 		&& !_peer->userpicCloudImage(_userpicView);
-	if (!overlayActive && !awaitingCloud && _userpicUniqueKey != key) {
+	if (!overlayActive && !awaitingCloud
+		&& (_userpicUniqueKey != key || _cachedUserpicShape != shape)) {
 		_waitingUserpicCloudLoad = false;
 		_userpicUniqueKey = key;
+		_cachedUserpicShape = shape;
 		const auto fullSize = st::infoProfileTopBarPhotoSize;
 		const auto scaled = fullSize * style::DevicePixelRatio();
 		auto image = QImage();
@@ -3380,6 +3398,10 @@ void TopBar::paintUserpic(QPainter &p, const QRect &geometry) {
 				Rect(image.size() / image.devicePixelRatio()),
 				_monoforumMask);
 			q.end();
+		} else if (shape) {
+			image = Mokagram::Avatar::ApplyShape(
+				PeerData::GenerateUserpicImage(_peer, _userpicView, scaled, 0),
+				shape);
 		} else {
 			const auto radius = (_source == Source::Community)
 				? std::optional<int>(
