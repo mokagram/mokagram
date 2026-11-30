@@ -4,7 +4,7 @@
 // mokagram-id: 277d403b
 // Mokagram: окно «Кастомизация», строится из реестра настроек.
 // Вид как у настроек iOS: разделы всегда раскрыты, над группой строк серая
-// заглавная надпись, под группой сноска. Сверху чипы быстрого перехода.
+// заглавная надпись. Чипы в шапке фильтруют группы по категории.
 #include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/pet/mokagram_pet.h"
 #include "mokagram/plugins/mokagram_plugin_store.h"
@@ -230,7 +230,7 @@ struct Category {
 
 [[nodiscard]] QString CategoryOf(const Entry &entry) {
 	if (!entry.category.isEmpty()) {
-		return entry.category;
+		return QLatin1String(Categories()[CategoryIndex(entry.category)].id);
 	}
 	return entry.key.startsWith(u"plugin."_q)
 		? u"plugins"_q
@@ -959,9 +959,12 @@ struct Group {
 			continue;
 		}
 		const auto name = SectionOf(entry);
-		auto i = ranges::find(result, name, &Group::name);
+		const auto category = CategoryOf(entry);
+		auto i = ranges::find_if(result, [&](const Group &group) {
+			return group.name == name && group.category == category;
+		});
 		if (i == result.end()) {
-			result.push_back({ .name = name, .category = CategoryOf(entry) });
+			result.push_back({ .name = name, .category = category });
 			i = result.end() - 1;
 		}
 		if (i->note.isEmpty()) {
@@ -1777,32 +1780,54 @@ void CustomizeBox(
 	const auto showChips = (page == u"look"_q);
 	chipsWrap->toggle(showChips, anim::type::instant);
 
-	struct ChipState {
-		Ui::Animations::Simple animation;
-		bool active = false;
+	class CategoryButton final : public Ui::AbstractButton {
+	public:
+		using Ui::AbstractButton::AbstractButton;
+
+		void setSelected(bool selected, anim::type animated) {
+			if (_selected == selected) {
+				return;
+			}
+			const auto from = progress();
+			_selected = selected;
+			if (animated == anim::type::normal) {
+				_animation.start([this] { update(); }, from, selected ? 1. : 0., 220);
+			} else {
+				_animation.stop();
+				update();
+			}
+			accessibilityStateChanged({ .selected = true });
+		}
+
+		[[nodiscard]] float64 progress() const {
+			return _animation.value(_selected ? 1. : 0.);
+		}
+
+		[[nodiscard]] Ui::AccessibilityState accessibilityState() const override {
+			auto state = Ui::AbstractButton::accessibilityState();
+			state.selectable = true;
+			state.selected = _selected;
+			return state;
+		}
+
+	private:
+		Ui::Animations::Simple _animation;
+		bool _selected = false;
 	};
 	struct Chip {
-		not_null<Ui::AbstractButton*> button;
-		ChipState *state = nullptr;
+		not_null<CategoryButton*> button;
 		QString text;
-		int section = 0;
+		QString category;
 	};
 	struct State {
 		std::vector<SectionInfo> sections;
 		std::vector<RowInfo> rows;
 		std::vector<Chip> chips;
 		QString query;
-		bool built = false;
-		Fn<void()> apply;
+		QString category = u"look"_q;
+		Fn<void(anim::type)> apply;
 		Ui::SlideWrap<Ui::FlatLabel> *empty = nullptr;
-		Ui::Animations::Simple scroll;
 		Ui::Animations::Simple fade;
-		// WHY: нажатый чип держим активным до ручной прокрутки:
-		// нижние разделы не доезжают до верха, и по позиции выбрался бы другой.
-		int forcedChip = -1;
-		int forcedTop = 0;
-		bool chipScrolling = false;
-		Fn<void()> syncChips;
 	};
 	const auto state = box->lifetime().make_state<State>();
 
@@ -1825,6 +1850,7 @@ void CustomizeBox(
 	for (auto s = 0; s != int(groups.size()); ++s) {
 		const auto &group = groups[s];
 		const auto name = group.name;
+		const auto category = group.category;
 		const auto color = Categories()[CategoryIndex(group.category)].color;
 		const auto wrap = content->add(
 			object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
@@ -1850,7 +1876,9 @@ void CustomizeBox(
 			[=] {
 				auto restart = false;
 				for (const auto &entry : Entries()) {
-					if (SectionOf(entry) == name && IsChanged(entry.key)) {
+					if (SectionOf(entry) == name
+						&& CategoryOf(entry) == category
+						&& IsChanged(entry.key)) {
 						restart = restart || entry.requiresRestart;
 						Reset(entry.key);
 					}
@@ -2051,11 +2079,8 @@ void CustomizeBox(
 	Ui::AddSkip(content, 22);
 
 	// Показ и скрытие строк и разделов по поиску, зависимостям и сбросам.
-	state->apply = [=] {
+	state->apply = [=](anim::type kindOfAnim) {
 		const auto query = state->query;
-		const auto kindOfAnim = state->built
-			? anim::type::normal
-			: anim::type::instant;
 		auto any = false;
 		auto shown = std::vector<bool>(state->sections.size(), false);
 		auto firstDone = std::vector<bool>(state->sections.size(), false);
@@ -2080,14 +2105,16 @@ void CustomizeBox(
 		}
 		for (auto s = 0; s != int(state->sections.size()); ++s) {
 			auto &section = state->sections[s];
-			const auto show = query.isEmpty() || shown[s];
+			const auto show = query.isEmpty()
+				? (!showChips || section.category == state->category)
+				: shown[s];
 			any = any || show;
 			section.wrap->toggle(show, kindOfAnim);
 			auto changed = false;
 			for (const auto index : section.items) {
 				changed = changed || IsChanged(state->rows[index].key);
 			}
-			section.reset.set(changed, !state->built);
+			section.reset.set(changed, kindOfAnim == anim::type::instant);
 		}
 		state->empty->entity()->setText(query.isEmpty()
 			? U(Mokagram::Lang::Tr("Ничего не найдено"))
@@ -2097,12 +2124,10 @@ void CustomizeBox(
 			kindOfAnim);
 	};
 	Changed() | rpl::on_next([=](const QString &) {
-		state->apply();
+		state->apply(anim::type::normal);
 	}, box->lifetime());
-	state->apply();
-	state->built = true;
 
-	// Чипы: быстрый переход к разделам с прокруткой.
+	// Чипы переключают категории без прокрутки между карточками.
 	auto seen = std::vector<QString>();
 	for (auto s = 0; s != int(state->sections.size()); ++s) {
 		const auto &category = state->sections[s].category;
@@ -2110,17 +2135,18 @@ void CustomizeBox(
 			continue;
 		}
 		seen.push_back(category);
-		const auto text = U(Categories()[CategoryIndex(category)].title);
-		const auto index = int(state->chips.size());
-		const auto button = Ui::CreateChild<Ui::AbstractButton>(chips);
-		const auto chip = button->lifetime().make_state<ChipState>();
+		const auto categoryIndex = CategoryIndex(category);
+		const auto text = U(Categories()[categoryIndex].title);
+		const auto button = Ui::CreateChild<CategoryButton>(chips);
 		button->setPointerCursor(true);
+		button->setIsPageTab(true);
+		button->setAccessibleName(text);
 		button->resize(40, kChipHeight);
 		button->paintRequest(
 		) | rpl::on_next([=] {
 			auto p = QPainter(button);
 			auto hq = PainterHighQualityEnabler(p);
-			const auto t = chip->animation.value(chip->active ? 1. : 0.);
+			const auto t = button->progress();
 			p.setPen(Qt::NoPen);
 			p.setBrush(anim::color(st::windowBg->c, st::windowBgActive->c, t));
 			const auto radius = Appearance::UseMaterial3()
@@ -2132,29 +2158,31 @@ void CustomizeBox(
 			p.drawText(button->rect(), Qt::AlignCenter, text);
 		}, button->lifetime());
 		button->setClickedCallback([=] {
-			if (!state->query.isEmpty()) {
+			if (state->category == category) {
 				return;
 			}
-			const auto top = std::max(
-				state->sections[s].wrap->y() + 4,
-				0);
-			state->forcedChip = index;
-			state->forcedTop = box->scrollTop();
-			state->syncChips();
-			state->scroll.start([=](float64 value) {
-				state->chipScrolling = true;
-				box->scrollToY(int(base::SafeRound(value)));
-				state->chipScrolling = false;
-				state->forcedTop = box->scrollTop();
-			}, box->scrollTop(), top, 340, anim::easeOutCubic);
+			state->category = category;
+			for (const auto &item : state->chips) {
+				item.button->setSelected(item.category == category, anim::type::normal);
+			}
+			state->apply(anim::type::instant);
+			box->scrollToY(0);
 		});
 		state->chips.push_back({
 			.button = button,
-			.state = chip,
 			.text = text,
-			.section = s,
+			.category = category,
 		});
 	}
+	if (!state->chips.empty()) {
+		const auto chosen = ranges::find(state->chips, state->category, &Chip::category);
+		const auto &initial = (chosen != end(state->chips))
+			? *chosen
+			: state->chips.front();
+		state->category = initial.category;
+		initial.button->setSelected(true, anim::type::instant);
+	}
+	state->apply(anim::type::instant);
 	chips->widthValue() | rpl::on_next([=](int width) {
 		if (state->chips.empty()) {
 			return;
@@ -2173,51 +2201,6 @@ void CustomizeBox(
 			x += w + 6;
 		}
 	}, chips->lifetime());
-	state->syncChips = [=] {
-		if (state->chips.empty()) {
-			return;
-		}
-		if (state->forcedChip >= 0
-			&& !state->chipScrolling
-			&& box->scrollTop() != state->forcedTop) {
-			state->forcedChip = -1;
-		}
-		const auto top = box->scrollTop() + 24;
-		auto current = 0;
-		for (auto i = 0; i != int(state->chips.size()); ++i) {
-			if (state->sections[state->chips[i].section].wrap->y() <= top) {
-				current = i;
-			}
-		}
-		if (box->scrollTop() + box->scrollHeight()
-			>= content->height() - 2) {
-			current = int(state->chips.size()) - 1;
-		}
-		if (state->forcedChip >= 0) {
-			current = state->forcedChip;
-		}
-		for (auto i = 0; i != int(state->chips.size()); ++i) {
-			const auto chip = state->chips[i].state;
-			const auto active = (i == current);
-			if (chip->active != active) {
-				chip->active = active;
-				chip->animation.start(
-					[button = state->chips[i].button] { button->update(); },
-					active ? 0. : 1.,
-					active ? 1. : 0.,
-					220);
-			}
-		}
-	};
-	if (!state->chips.empty()) {
-		state->chips.front().state->active = true;
-	}
-	box->scrolls() | rpl::on_next([=] {
-		state->syncChips();
-	}, box->lifetime());
-	content->heightValue() | rpl::on_next([=] {
-		state->syncChips();
-	}, box->lifetime());
 
 	// Поиск: поле вместо заголовка, чипы прячутся.
 	const auto searching = std::make_shared<bool>(false);
@@ -2225,7 +2208,7 @@ void CustomizeBox(
 		state->query = *searching
 			? field->getLastText().trimmed().toLower()
 			: QString();
-		state->apply();
+		state->apply(anim::type::normal);
 	};
 	field->changes() | rpl::on_next(applyFilter, field->lifetime());
 	searchButton->setClickedCallback([=] {
