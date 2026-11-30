@@ -2103,6 +2103,18 @@ void CustomizeBox(
 	state->built = true;
 
 	// Чипы: быстрый переход к разделам с прокруткой.
+	const auto chipIcons = std::array{
+		&st::menuIconLock,
+		&st::menuIconChatBubble,
+		&st::menuIconPersonal,
+		&st::menuIconPalette,
+		&st::menuIconExperimental,
+		&st::menuIconSettings,
+	};
+	const auto chipIconSize = style::ConvertScale(14);
+	const auto chipIconGap = style::ConvertScale(4);
+	const auto chipInset = style::ConvertScale(8);
+	const auto chipGap = style::ConvertScale(4);
 	auto seen = std::vector<QString>();
 	for (auto s = 0; s != int(state->sections.size()); ++s) {
 		const auto &category = state->sections[s].category;
@@ -2110,11 +2122,14 @@ void CustomizeBox(
 			continue;
 		}
 		seen.push_back(category);
-		const auto text = U(Categories()[CategoryIndex(category)].title);
+		const auto categoryIndex = CategoryIndex(category);
+		const auto text = U(Categories()[categoryIndex].title);
+		const auto icon = chipIcons[categoryIndex];
 		const auto index = int(state->chips.size());
 		const auto button = Ui::CreateChild<Ui::AbstractButton>(chips);
 		const auto chip = button->lifetime().make_state<ChipState>();
 		button->setPointerCursor(true);
+		button->setAccessibleName(text);
 		button->resize(40, kChipHeight);
 		button->paintRequest(
 		) | rpl::on_next([=] {
@@ -2127,9 +2142,18 @@ void CustomizeBox(
 				? kChipHeight / 2.
 				: 0.;
 			p.drawRoundedRect(button->rect(), radius, radius);
+			const auto ink = anim::color(st::windowFg->c, st::windowFgActive->c, t);
+			const auto label = st::normalFont->elided(text, std::max(
+				0, button->width() - chipIconSize - chipIconGap - 2 * chipInset));
+			const auto width = st::normalFont->width(label);
+			const auto left = (button->width() - chipIconSize - chipIconGap - width) / 2;
+			const auto mark = button->myrtlrect(
+				left, (button->height() - chipIconSize) / 2, chipIconSize, chipIconSize);
+			p.drawImage(mark, icon->instance(ink));
 			p.setFont(st::normalFont);
-			p.setPen(anim::color(st::windowFg->c, st::windowFgActive->c, t));
-			p.drawText(button->rect(), Qt::AlignCenter, text);
+			p.setPen(ink);
+			p.drawText(button->myrtlrect(left + chipIconSize + chipIconGap,
+				0, width, button->height()), Qt::AlignCenter, label);
 		}, button->lifetime());
 		button->setClickedCallback([=] {
 			if (!state->query.isEmpty()) {
@@ -2160,17 +2184,25 @@ void CustomizeBox(
 			return;
 		}
 		const auto count = int(state->chips.size());
+		const auto available = std::max(0, width - chipGap * (count - 1));
+		const auto desired = [=](const Chip &chip) {
+			return st::normalFont->width(chip.text)
+				+ chipIconSize + chipIconGap + 2 * chipInset;
+		};
 		auto sum = 0;
 		for (const auto &chip : state->chips) {
-			sum += st::normalFont->width(chip.text);
+			sum += desired(chip);
 		}
-		const auto gaps = 6 * (count - 1);
-		const auto pad = std::clamp((width - gaps - sum) / (2 * count), 4, 14);
 		auto x = 0;
+		auto used = 0;
 		for (const auto &chip : state->chips) {
-			const auto w = st::normalFont->width(chip.text) + 2 * pad;
-			chip.button->setGeometry(x, 0, w, kChipHeight);
-			x += w + 6;
+			const auto from = used;
+			used += desired(chip);
+			const auto w = (sum <= available)
+				? (used - from)
+				: (used * available / sum - from * available / sum);
+			chip.button->setGeometryToLeft(x, 0, w, kChipHeight, width);
+			x += w + chipGap;
 		}
 	}, chips->lifetime());
 	state->syncChips = [=] {
