@@ -1349,10 +1349,7 @@ void PluginsBox(
 	};
 
 	// Шапка: закрыть слева, поиск справа.
-	const auto header = content->add(
-		object_ptr<Ui::RpWidget>(content),
-		QMargins(10, 10, 10, 0));
-	header->resize(header->width(), 40);
+	const auto header = BoxParts::AddHeaderRow(content);
 	const auto close = MakeRoundButton(
 		header,
 		true,
@@ -1416,7 +1413,11 @@ void PluginsBox(
 		EngineEnabled());
 	const auto engine = content->add(
 		object_ptr<Ui::RpWidget>(content),
-		QMargins(14, 8, 14, 4));
+		QMargins(
+			style::ConvertScale(14),
+			0,
+			style::ConvertScale(14),
+			style::ConvertScale(4)));
 	engine->resize(engine->width(), 56);
 	const auto engineLabel = Ui::CreateChild<Ui::FlatLabel>(
 		engine,

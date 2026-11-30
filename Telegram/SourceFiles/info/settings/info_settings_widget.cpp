@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "info/info_memento.h"
 #include "menu/menu_send.h"
+#include "mokagram/appearance/mokagram_appearance.h"
 #include "settings/sections/settings_information.h"
 #include "settings/sections/settings_main.h"
 #include "settings/settings_common_session.h"
@@ -84,6 +85,15 @@ Widget::Widget(
 		}) | ranges::to_vector;
 		controller->removeFromStack(sections);
 	}, _inner->lifetime());
+
+	// Mokagram: fixed settings subpages need a gap below the header.
+	if (Mokagram::Appearance::UseMaterial3()
+		&& !_type->hasCustomTopBar()
+		&& !_inner->hasFlexibleTopBar()
+		&& _type != ::Settings::MainId()
+		&& _type != ::Settings::InformationId()) {
+		setInnerTopReserve(style::ConvertScale(12));
+	}
 
 	if (_pinnedToTop) {
 		_inner->widthValue(
@@ -212,6 +222,11 @@ const Ui::RoundRect *Widget::bottomSkipRounding() const {
 }
 
 rpl::producer<bool> Widget::desiredShadowVisibility() const {
+	if (Mokagram::Appearance::UseMaterial3()
+		&& !_type->hasCustomTopBar()
+		&& !_inner->hasFlexibleTopBar()) {
+		return scrollTopValue() | rpl::map([](int top) { return top > 0; });
+	}
 	return (_type == ::Settings::MainId()
 		|| _type == ::Settings::InformationId())
 		? ContentWidget::desiredShadowVisibility()

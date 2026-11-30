@@ -1709,10 +1709,7 @@ void CustomizeBox(
 	// Закреплённая шапка: закрыть, название, поиск и ниже чипы разделов.
 	const auto pinned = box->setPinnedToTopContent(
 		object_ptr<Ui::VerticalLayout>(box));
-	const auto header = pinned->add(
-		object_ptr<Ui::RpWidget>(pinned),
-		QMargins(10, 10, 10, 0));
-	header->resize(header->width(), 40);
+	const auto header = BoxParts::AddHeaderRow(pinned);
 	const auto close = MakeRoundButton(
 		header,
 		true,
@@ -1773,7 +1770,11 @@ void CustomizeBox(
 		object_ptr<Ui::SlideWrap<Ui::RpWidget>>(
 			pinned,
 			object_ptr<Ui::RpWidget>(pinned),
-			QMargins(10, 8, 10, 8)));
+			QMargins(
+				style::ConvertScale(10),
+				0,
+				style::ConvertScale(10),
+				style::ConvertScale(8))));
 	const auto chips = chipsWrap->entity();
 	chips->resize(chips->width(), kChipHeight);
 	const auto showChips = (page == u"look"_q);
@@ -2362,10 +2363,7 @@ void ShowSettingsSearch(Window::SessionController *controller) {
 
 		const auto pinned = box->setPinnedToTopContent(
 			object_ptr<Ui::VerticalLayout>(box));
-		const auto header = pinned->add(
-			object_ptr<Ui::RpWidget>(pinned),
-			QMargins(10, 10, 10, 0));
-		header->resize(header->width(), 40);
+		const auto header = BoxParts::AddHeaderRow(pinned);
 		const auto close = MakeRoundButton(
 			header,
 			true,
@@ -2384,7 +2382,7 @@ void ShowSettingsSearch(Window::SessionController *controller) {
 		// Поле в карточке, как в остальных окнах клиента.
 		const auto fieldCard = pinned->add(
 			object_ptr<Ui::VerticalLayout>(pinned),
-			QMargins(s(14), s(10), s(14), s(8)));
+			QMargins(s(14), 0, s(14), s(8)));
 		fieldCard->paintOn([=](QPainter &p) {
 			BoxParts::PaintCard(p, fieldCard->rect());
 		});
@@ -2508,10 +2506,7 @@ void CommandsPage(
 
 	const auto pinned = box->setPinnedToTopContent(
 		object_ptr<Ui::VerticalLayout>(box));
-	const auto header = pinned->add(
-		object_ptr<Ui::RpWidget>(pinned),
-		QMargins(10, 10, 10, 8));
-	header->resize(header->width(), 40);
+	const auto header = BoxParts::AddHeaderRow(pinned);
 	const auto close = MakeRoundButton(
 		header,
 		true,

@@ -254,6 +254,7 @@ jobs:
           if (-not (Test-Path $source)) { throw "Missing executable: $source" }
           New-Item -ItemType Directory -Path artifact | Out-Null
           Copy-Item $source artifact\mokaGram.exe
+          Copy-Item -LiteralPath "$out\tinyasr.dll" -Destination artifact\ -ErrorAction Stop
           Copy-Item "$out\modules","$out\fonts" artifact -Recurse
           Copy-Item "$env:TBUILD\$env:REPO_NAME\LICENSE" artifact\LICENSE
           Copy-Item "$env:TBUILD\$env:REPO_NAME\MOKAGRAM_NOTICE.md" artifact\MOKAGRAM_NOTICE.md

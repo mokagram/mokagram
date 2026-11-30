@@ -207,7 +207,7 @@ jobs:
         run: |
           $out = "$env:TBUILD\$env:REPO_NAME\out\Debug"
           New-Item -ItemType Directory -Force artifact | Out-Null
-          Move-Item "$out\Telegram.exe" artifact\
+          Move-Item -LiteralPath "$out\Telegram.exe","$out\tinyasr.dll" -Destination artifact\ -ErrorAction Stop
           Move-Item "$out\Updater.exe" artifact\
           Move-Item "$out\modules" artifact\
           Move-Item "$out\fonts" artifact\

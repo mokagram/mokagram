@@ -474,7 +474,7 @@ jobs:
         run: |
           $out = "$env:TBUILD\$env:REPO_NAME\out\Release"
           New-Item -ItemType Directory -Force dist, stage | Out-Null
-          Copy-Item "$out\Telegram.exe","$out\Updater.exe" stage
+          Copy-Item -LiteralPath "$out\Telegram.exe","$out\Updater.exe","$out\tinyasr.dll" -Destination stage -ErrorAction Stop
           Copy-Item "$out\modules","$out\fonts" stage -Recurse
           # Telegram.exe динамически зависит от pythonNNN.dll (плагины на Python): кладём рядом
           # embeddable-сборку той же версии, иначе exe не запускается («не найден python312.dll»).

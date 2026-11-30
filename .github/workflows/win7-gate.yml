@@ -202,8 +202,22 @@ jobs:
           echo Windows x64 Release build succeeded.
 
       - name: Win7 import gate.
+        shell: pwsh
         run: |
-          python %TBUILD%\Libraries\win64\qt6_windows7\win7_gate\check_imports.py check %TBUILD%\%REPO_NAME%\out\Release\Telegram.exe %TBUILD%\Libraries\win64\qt6_windows7\win7_gate\win7sp1_exports.txt
+          $out = "$env:TBUILD\$env:REPO_NAME\out\Release"
+          $gate = "$env:LibrariesPath\qt6_windows7\win7_gate\check_imports.py"
+          $systemExports = "$env:LibrariesPath\qt6_windows7\win7_gate\win7sp1_exports.txt"
+          $dll = "$out\tinyasr.dll"
+          python $gate check $dll $systemExports
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $dllExports = python $gate exports $dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $packageExports = "$out\win7sp1_package_exports.txt"
+          Get-Content -LiteralPath $systemExports | Set-Content -LiteralPath $packageExports -Encoding utf8
+          $dllExports | Add-Content -LiteralPath $packageExports -Encoding utf8
+          python $gate check "$out\Telegram.exe" $packageExports
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Record dependency revisions.
         shell: bash
@@ -229,5 +243,6 @@ jobs:
           name: windows-release-nodelay
           path: |
             ${{ env.TBUILD }}/${{ env.REPO_NAME }}/out/Release/Telegram.exe
+            ${{ env.TBUILD }}/${{ env.REPO_NAME }}/out/Release/tinyasr.dll
             ${{ env.TBUILD }}/${{ env.REPO_NAME }}/out/Release/dep_revisions.txt
           if-no-files-found: ignore

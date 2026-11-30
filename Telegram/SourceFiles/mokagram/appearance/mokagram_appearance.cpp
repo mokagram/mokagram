@@ -10,6 +10,7 @@
 #include "mokagram/music/mokagram_motion.h"
 #include "mokagram/music/mokagram_music_presence.h"
 #include "ui/mokagram_style.h"
+#include "ui/widgets/chat_filters_tabs_slider.h"
 #include "ui/style/style_core.h"
 #include "ui/style/style_core_palette.h"
 #include "styles/palette.h"
@@ -135,6 +136,19 @@ bool UseMaterial3() {
 }
 
 void RegisterSettings() {
+	auto folderHighlights = QStringList();
+	for (const auto style : Ui::kChatsFiltersHighlights) {
+		folderHighlights.push_back(Ui::ChatsFiltersHighlightLabel(style));
+	}
+	S::Register({
+		.key = Ui::kChatsFiltersHighlightKey,
+		.title = QString::fromUtf8(Lang::Tr("Выделение папок сверху")),
+		.kind = S::Kind::Choice,
+		.defaultValue = int(Ui::ChatsFiltersHighlight::Underline),
+		.choices = std::move(folderHighlights),
+		.hidden = true,
+	});
+
 	S::Register({
 		.key = kInterfaceStyle,
 		.section = QString::fromUtf8(Lang::Tr("Оформление")),
