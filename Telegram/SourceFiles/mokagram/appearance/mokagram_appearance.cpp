@@ -7,6 +7,7 @@
 #include "mokagram/lang/mokagram_lang.h"
 
 #include "mokagram/settings/mokagram_settings.h"
+#include "mokagram/ui/mokagram_icon_theme.h"
 #include "mokagram/music/mokagram_motion.h"
 #include "mokagram/music/mokagram_music_presence.h"
 #include "ui/mokagram_style.h"
@@ -135,6 +136,25 @@ bool UseMaterial3() {
 }
 
 void RegisterSettings() {
+	const auto iconThemeKey = u"look.icon_theme"_q;
+	S::Register({
+		.key = iconThemeKey,
+		.section = QString::fromUtf8(Lang::Tr("Оформление")),
+		.title = QString::fromUtf8(Lang::Tr("Иконки интерфейса")),
+		.description = QString::fromUtf8(Lang::Tr("Стиль значков в чатах, меню и настройках.")),
+		.kind = S::Kind::Choice,
+		.defaultValue = int(IconTheme::IosTelegram),
+		.choices = {
+			u"iOSTelegram"_q,
+			u"Material Symbols Sharp"_q,
+			u"Lucide Rounded"_q,
+		},
+		.requiresRestart = true,
+		.category = u"look"_q,
+		.sectionIcon = u"palette"_q,
+	});
+	qputenv("MOKAGRAM_ICON_THEME", QByteArray::number(S::Int(iconThemeKey)));
+
 	S::Register({
 		.key = kInterfaceStyle,
 		.section = QString::fromUtf8(Lang::Tr("Оформление")),

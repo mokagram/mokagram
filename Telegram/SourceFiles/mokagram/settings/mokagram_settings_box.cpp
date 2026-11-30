@@ -11,6 +11,7 @@
 #include "mokagram/plugins/mokagram_plugin_install.h"
 #include "mokagram/settings/mokagram_settings_box.h"
 #include "mokagram/ui/mokagram_box_parts.h"
+#include "mokagram/ui/mokagram_icon_theme.h"
 #include "mokagram/misc/mokagram_misc.h"
 #include "ui/widgets/menu/menu_action.h"
 #include "ui/widgets/menu/menu_common.h"
@@ -135,15 +136,17 @@ namespace {
 }
 
 // Строка выбора иконки приложения: слева круглая миниатюра варианта.
-class AppIconMenuItem final : public Ui::Menu::Action {
+class ChoicePreviewMenuItem final : public Ui::Menu::Action {
 public:
-	AppIconMenuItem(
+	ChoicePreviewMenuItem(
 		not_null<Ui::Menu::Menu*> menu,
 		const style::Menu &st,
 		not_null<QAction*> action,
-		QImage image)
+		QImage image,
+		bool round = true)
 	: Action(menu, st, action, nullptr, nullptr)
-	, _image(std::move(image)) {
+	, _image(std::move(image))
+	, _round(round) {
 	}
 
 private:
@@ -160,10 +163,12 @@ private:
 			(height() - size) / 2,
 			size,
 			size);
-		auto path = QPainterPath();
-		path.addEllipse(thumb);
 		p.save();
-		p.setClipPath(path);
+		if (_round) {
+			auto path = QPainterPath();
+			path.addEllipse(thumb);
+			p.setClipPath(path);
+		}
 		p.drawImage(thumb, _image);
 		p.restore();
 		p.setFont(menu.itemStyle.font);
@@ -176,10 +181,30 @@ private:
 	}
 
 	QImage _image;
+	bool _round = true;
 
 };
 
-
+[[nodiscard]] QImage IconPackPreview(int index) {
+	if (index == IconTheme::IosTelegram) {
+		return QImage(u":/gui/art/logo_telegram_userpic.png"_q);
+	}
+	const auto ratio = style::DevicePixelRatio();
+	const auto side = style::ConvertScale(26) * ratio;
+	const auto mask = IconTheme::Render(
+		(index == IconTheme::Sharp)
+			? u":/moka-icons/sharp/settings.svg"_q
+			: u":/moka-icons/rounded/settings.svg"_q,
+		QSize(side, side),
+		ratio,
+		style::ConvertScale(18) * ratio);
+	if (mask.isNull()) {
+		return {};
+	}
+	auto result = QImage(mask.size(), QImage::Format_ARGB32_Premultiplied);
+	style::colorizeImage(mask, st::windowFg->c, &result);
+	return result;
+}
 
 QString PendingQuery;
 
@@ -666,6 +691,9 @@ public:
 		}).fail([=] {
 			_ownRequestId = 0;
 		}).send();
+		if (IconTheme::Active() != IconTheme::IosTelegram) {
+			return;
+		}
 		_requestId = session->api().request(MTPmessages_GetStickerSet(
 			MTP_inputStickerSetShortName(MTP_string(u"iOSTelegram"_q)),
 			MTP_int(0)
@@ -702,7 +730,7 @@ public:
 	[[nodiscard]] std::unique_ptr<Ui::Text::CustomEmoji> makeOwn(
 			Fn<void()> repaint,
 			int size) {
-		if (!_session || !_own) {
+		if (IconTheme::Active() != IconTheme::IosTelegram || !_session || !_own) {
 			return nullptr;
 		}
 		return _session->data().customEmojiManager().create(
@@ -728,7 +756,7 @@ public:
 			Fn<void()> repaint,
 			int size) {
 		const auto i = _docs.find(Normalize(alt));
-		if (!_session || i == _docs.end()) {
+		if (IconTheme::Active() != IconTheme::IosTelegram || !_session || i == _docs.end()) {
 			return nullptr;
 		}
 		return _session->data().customEmojiManager().create(
@@ -809,6 +837,12 @@ void PaintPlate(
 		PackIcon &pack,
 		not_null<Ui::RpWidget*> widget,
 		bool plate = true) {
+	if (IconTheme::Active() != IconTheme::IosTelegram) {
+		if (plate) {
+			icon.paintInCenter(p, rect, st::windowFg->c);
+		}
+		return;
+	}
 	if (!pack.emoji && !pack.tried) {
 		pack.emoji = !alt.isEmpty()
 			? PackIcons::Instance().makeAlt(
@@ -1170,10 +1204,11 @@ void ShowColorBox(const QString &title, const QString &key) {
 		const auto menu = row->lifetime().make_state<
 			base::unique_qptr<Ui::PopupMenu>>();
 		row->setClickedCallback([=] {
-			// Без значков слева нет пустого места под них: обычный стиль меню.
+			const auto appIcons = (key == u"look.app_icon"_q);
+			const auto iconPacks = (key == u"look.icon_theme"_q);
 			*menu = base::make_unique_q<Ui::PopupMenu>(
 				row,
-				(key == u"look.app_icon"_q)
+				(appIcons || iconPacks)
 					? st::popupMenuWithIcons
 					: CompactChoiceMenuStyle());
 			for (auto i = 0; i != int(entry.choices.size()); ++i) {
@@ -1184,13 +1219,14 @@ void ShowColorBox(const QString &title, const QString &key) {
 					SetInt(key, i);
 					afterChange();
 				};
-				if (key == u"look.app_icon"_q) {
+				if (appIcons || iconPacks) {
 					const auto raw = (*menu)->menu();
-					(*menu)->addAction(base::make_unique_q<AppIconMenuItem>(
+					(*menu)->addAction(base::make_unique_q<ChoicePreviewMenuItem>(
 						raw,
 						raw->st(),
 						Ui::Menu::CreateAction(raw, entry.choices[i], Fn<void()>(choose)),
-						Mokagram::Misc::AppIconImage(i)));
+						appIcons ? Mokagram::Misc::AppIconImage(i) : IconPackPreview(i),
+						appIcons));
 					continue;
 				}
 				(*menu)->addAction(entry.choices[i], choose);
@@ -3530,6 +3566,9 @@ namespace {
 } // namespace
 
 bool HasRowIcon(const void *icon) {
+	if (IconTheme::Active() != IconTheme::IosTelegram) {
+		return false;
+	}
 	// Ждём набор только первые секунды после запуска: нет сети, значит рисуем старые.
 	static const auto started = crl::now();
 	return (RowIconMap().contains(icon) || icon == &OwnRowIcon())

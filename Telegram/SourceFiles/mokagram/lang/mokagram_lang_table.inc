@@ -643,6 +643,8 @@
 	{ "Напиши текст после языка или ответь на сообщение", "Write text after the language or reply to a message" },
 	{ "Настоящее значение", "Real value" },
 	{ "Настроить", "Set up" },
+	{ "Иконки интерфейса", "Interface Icons" },
+	{ "Стиль значков в чатах, меню и настройках.", "Choose the icon pack for chats, menus, and settings." },
 	{ "Настройки mokaGram", "mokaGram settings" },
 	{ "Настройки применены", "Settings applied" },
 	{ "Настройки сохранены в файл", "Settings saved to a file" },
