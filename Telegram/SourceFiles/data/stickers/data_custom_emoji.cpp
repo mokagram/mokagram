@@ -78,6 +78,7 @@ private:
 	case SizeTag::Large: return LottieSize::EmojiInteractionReserved1;
 	case SizeTag::Isolated: return LottieSize::EmojiInteractionReserved2;
 	case SizeTag::SetIcon: return LottieSize::EmojiInteractionReserved3;
+	case SizeTag::SettingsIcon: return LottieSize::EmojiInteractionReserved4;
 	}
 	Unexpected("SizeTag value in CustomEmojiManager-LottieSizeFromTag.");
 }
@@ -89,6 +90,8 @@ private:
 	case SizeTag::Isolated:
 		return (st::largeEmojiSize + 2 * st::largeEmojiOutline)
 			* style::DevicePixelRatio();
+	case SizeTag::SettingsIcon:
+		return style::ConvertScale(56) * style::DevicePixelRatio();
 	case SizeTag::SetIcon:
 		return int(style::ConvertScale(18 * 7 / 6., style::Scale()))
 			* style::DevicePixelRatio();
@@ -559,11 +562,12 @@ Ui::CustomEmoji::Preview CustomEmojiManager::prepareNonExactPreview(
 		SizeTag tag,
 		int sizeOverride) const {
 	// Mokagram: exports must not pick up an enlarged frame from the chat cache.
-	if (Ui::CustomEmoji::ShotScale() > 1) {
+	if (Ui::CustomEmoji::ShotScale() > 1 || tag == SizeTag::SettingsIcon) {
 		return {};
 	}
 	for (auto i = _instances.size(); i != 0;) {
-		if (SizeIndex(tag) == --i) {
+		--i;
+		if (SizeIndex(tag) == i || SizeIndex(SizeTag::SettingsIcon) == i) {
 			continue;
 		}
 		const auto &other = _instances[i];

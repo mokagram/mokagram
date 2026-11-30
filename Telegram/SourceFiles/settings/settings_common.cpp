@@ -484,8 +484,11 @@ void AddButtonIcon(
 		}
 		return true;
 	}();
-	const auto own = (icon->icon.source()
-		== &Mokagram::Settings::OwnRowIcon());
+	const auto packSide = std::min({
+		style::ConvertScale(24),
+		icon->icon.width(),
+		icon->icon.height(),
+	});
 	if (packable) {
 		const auto raw = icon;
 		const auto source = icon->icon.source();
@@ -494,7 +497,7 @@ void AddButtonIcon(
 				raw->pack = Mokagram::Settings::RowIconEmoji(
 					source,
 					[=] { raw->widget.update(); },
-					24);
+					packSide);
 				raw->widget.update();
 			}
 		};
@@ -521,13 +524,12 @@ void AddButtonIcon(
 		auto p = QPainter(&icon->widget);
 		if (icon->pack) {
 			const auto size = icon->widget.size();
-			const auto side = own ? size.width() : 24;
 			icon->pack->paint(p, {
 				.textColor = st::windowFg->c,
 				.now = crl::now(),
 				.position = QPoint(
-					(size.width() - side) / 2,
-					(size.height() - side) / 2),
+					(size.width() - packSide) / 2,
+					(size.height() - packSide) / 2),
 			});
 			return;
 		}
@@ -931,7 +933,8 @@ void AddPremiumStar(
 		return image;
 	}();
 	ministarsContainer->hide();
-	badge->resize(24, 24);
+	const auto badgeSide = style::ConvertScale(24);
+	badge->resize(badgeSide, badgeSide);
 	const auto packState = badge->lifetime().make_state<
 		std::unique_ptr<Ui::Text::CustomEmoji>>();
 	const auto alt = QString::fromUtf8(credits ? "⭐️" : "👑");
@@ -940,7 +943,7 @@ void AddPremiumStar(
 			*packState = Mokagram::Settings::AltIconEmoji(
 				alt,
 				[=] { badge->update(); },
-				24);
+				badgeSide);
 			badge->update();
 		}
 	};
