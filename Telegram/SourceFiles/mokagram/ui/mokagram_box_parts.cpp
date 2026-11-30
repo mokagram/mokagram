@@ -12,6 +12,7 @@
 #include "ui/layers/generic_box.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
+#include "ui/wrap/vertical_layout.h"
 #include "ui/painter.h"
 #include "styles/style_layers.h"
 #include "styles/style_info.h"
@@ -252,6 +253,17 @@ void MakePill(not_null<Ui::RpWidget*> widget, Fn<QColor()> pageBg) {
 	}, widget->lifetime());
 }
 
+
+not_null<Ui::RpWidget*> AddHeaderRow(not_null<Ui::VerticalLayout*> layout) {
+	const auto padding = style::ConvertScale(10);
+	const auto header = layout->add(
+		object_ptr<Ui::RpWidget>(layout),
+		QMargins(padding, padding, padding, padding));
+	header->resize(
+		header->width(),
+		std::max(style::ConvertScale(40), kRoundSize));
+	return header;
+}
 
 not_null<Ui::AbstractButton*> MakeRoundButton(
 		not_null<QWidget*> parent,

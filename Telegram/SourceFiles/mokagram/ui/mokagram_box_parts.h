@@ -10,6 +10,7 @@ class AbstractButton;
 class BoxContent;
 class GenericBox;
 class RpWidget;
+class VerticalLayout;
 } // namespace Ui
 
 namespace style {
@@ -31,6 +32,9 @@ enum class RoundIcon {
 	Menu,
 	Search,
 };
+
+[[nodiscard]] not_null<Ui::RpWidget*> AddHeaderRow(
+	not_null<Ui::VerticalLayout*> layout);
 
 [[nodiscard]] not_null<Ui::AbstractButton*> MakeRoundButton(
 	not_null<QWidget*> parent,

@@ -12,6 +12,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/filter_title_icon.h"
 #include "ui/unread_badge_paint.h"
 
+#include <array>
+
 namespace style {
 namespace internal {
 class Icon;
@@ -25,6 +27,26 @@ class RpWidget;
 class SettingsSlider;
 
 class ChatsFiltersTabsReorder;
+
+// Mokagram: these IDs are stored in settings. Keep existing values stable.
+enum class ChatsFiltersHighlight {
+	Underline = 0,
+	Fill = 1,
+	Outline = 2,
+	Dot = 3,
+	MaterialPrimary = 4,
+};
+
+inline constexpr auto kChatsFiltersHighlights = std::array{
+	ChatsFiltersHighlight::Underline,
+	ChatsFiltersHighlight::Fill,
+	ChatsFiltersHighlight::Outline,
+	ChatsFiltersHighlight::Dot,
+	ChatsFiltersHighlight::MaterialPrimary,
+};
+inline const auto kChatsFiltersHighlightKey = QStringLiteral("folders.highlight");
+
+[[nodiscard]] QString ChatsFiltersHighlightLabel(ChatsFiltersHighlight style);
 
 class ChatsFiltersTabs final : public Ui::SettingsSlider {
 public:
@@ -76,6 +98,7 @@ protected:
 	void mouseMoveEvent(QMouseEvent *e) override;
 	void mouseReleaseEvent(QMouseEvent *e) override;
 	void contextMenuEvent(QContextMenuEvent *e) override;
+	QImage prepareRippleMask(int sectionIndex, const Section &section) override;
 
 	std::vector<ShiftedSection> _sections;
 
@@ -101,6 +124,7 @@ private:
 	const int _unreadSkip;
 	const int _iconSkip;
 	ChatsFiltersTabsMode _tabsMode = ChatsFiltersTabsMode::TextOnly;
+	ChatsFiltersHighlight _highlight = ChatsFiltersHighlight::Underline;
 	std::vector<SectionIcon> _sectionIcons;
 	std::vector<int> _cachedBadgeWidths;
 	int _cachedBadgeHeight = 0;

@@ -24,6 +24,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "lottie/lottie_icon.h"
 #include "main/main_session.h"
+#include "mokagram/lang/mokagram_lang.h"
+#include "mokagram/settings/mokagram_settings.h"
+#include "mokagram/ui/mokagram_box_parts.h"
 #include "settings/sections/settings_main.h"
 #include "settings/sections/settings_premium.h"
 #include "settings/settings_builder.h"
@@ -34,6 +37,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/box_content_divider.h"
 #include "ui/widgets/buttons.h"
+#include "ui/widgets/chat_filters_tabs_slider.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/labels.h"
 #include "ui/wrap/slide_wrap.h"
@@ -50,6 +54,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "styles/style_boxes.h"
 #include "styles/style_chat_helpers.h"
+#include "styles/style_dialogs.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
@@ -1128,6 +1133,27 @@ void BuildTagsSection(SectionBuilder &builder, not_null<FoldersState*> state) {
 	});
 }
 
+void BuildFolderHighlightSetting(SectionBuilder &builder) {
+	const auto controller = builder.controller();
+	builder.addButton({
+		.id = u"folders/highlight"_q,
+		.title = rpl::single(QString::fromUtf8(
+			Mokagram::Lang::Tr("Выделение папок сверху"))),
+		.icon = { &st::menuIconPalette },
+		.label = Mokagram::Settings::IntValue(Ui::kChatsFiltersHighlightKey)
+			| rpl::map([](int value) {
+				return Ui::ChatsFiltersHighlightLabel(
+					static_cast<Ui::ChatsFiltersHighlight>(value));
+			}),
+		.onClick = [=] {
+			if (controller) {
+				ShowFolderHighlightBox(controller);
+			}
+		},
+		.keywords = { u"highlight"_q, u"color"_q, u"tabs"_q },
+	});
+}
+
 void BuildViewSection(SectionBuilder &builder) {
 	builder.add([](const WidgetContext &ctx) {
 		const auto controller = ctx.controller;
@@ -1283,6 +1309,7 @@ void Folders::setupContent() {
 		BuildFoldersListSection(builder, state.get());
 		BuildTagsSection(builder, state.get());
 		BuildViewSection(builder);
+		BuildFolderHighlightSetting(builder);
 
 		std::move(showFinished) | rpl::on_next([=] {
 			for (const auto &[id, entry] : *highlights) {
@@ -1345,12 +1372,71 @@ const auto kMeta = BuildHelper({
 			.keywords = { u"view"_q, u"layout"_q, u"tabs"_q },
 		};
 	});
+	BuildFolderHighlightSetting(builder);
 });
 
 } // namespace
 
 Type FoldersId() {
 	return Folders::Id();
+}
+
+void ShowFolderHighlightBox(not_null<Window::SessionController*> controller) {
+	controller->show(Box([](not_null<Ui::GenericBox*> box) {
+		using Highlight = Ui::ChatsFiltersHighlight;
+		box->setTitle(rpl::single(QString::fromUtf8(
+			Mokagram::Lang::Tr("Выделение папок сверху"))));
+		const auto content = box->verticalLayout();
+		const auto inset = style::ConvertScale(8);
+		const auto side = style::ConvertScale(14);
+		const auto preview = content->add(
+			object_ptr<Ui::RpWidget>(content),
+			QMargins(side, inset, side, inset));
+		preview->resize(preview->width(), st::dialogsSearchTabs.height + 2 * inset);
+		preview->paintOn([=](QPainter &p) {
+			Mokagram::BoxParts::PaintCard(p, preview->rect());
+		});
+		const auto tabs = Ui::CreateChild<Ui::ChatsFiltersTabs>(
+			preview,
+			st::dialogsSearchTabs);
+		tabs->setSectionsAndCheckChanged({
+			tr::marked(tr::lng_filters_all_short(tr::now)),
+			tr::marked(QString::fromUtf8(Mokagram::Lang::Tr("Работа"))),
+			tr::marked(tr::lng_filters_include_groups(tr::now)),
+		}, {}, nullptr);
+		tabs->setUnreadCount(1, 3, false);
+		tabs->setUnreadCount(2, 8, true);
+		tabs->fitWidthToSections();
+		tabs->setActiveSectionFast(1);
+		preview->widthValue() | rpl::on_next([=](int width) {
+			tabs->moveToLeft(
+				std::max(0, (width - tabs->width()) / 2),
+				inset,
+				width);
+		}, tabs->lifetime());
+
+		const auto group = std::make_shared<Ui::RadioenumGroup<Highlight>>(
+			static_cast<Highlight>(Mokagram::Settings::Int(
+				Ui::kChatsFiltersHighlightKey)));
+		for (const auto style : Ui::kChatsFiltersHighlights) {
+			content->add(
+				object_ptr<Ui::Radioenum<Highlight>>(
+					content,
+					group,
+					style,
+					Ui::ChatsFiltersHighlightLabel(style),
+					st::settingsSendType),
+				st::settingsSendTypePadding);
+		}
+		group->setChangedCallback([](Highlight value) {
+			Mokagram::Settings::SetInt(Ui::kChatsFiltersHighlightKey, int(value));
+		});
+		Mokagram::Settings::IntValue(Ui::kChatsFiltersHighlightKey)
+		| rpl::on_next([=](int value) {
+			group->setValue(static_cast<Highlight>(value));
+		}, box->lifetime());
+		box->addButton(tr::lng_close(), [=] { box->closeBox(); });
+	}));
 }
 
 namespace Builder {

@@ -49,6 +49,10 @@ base::options::toggle OptionFreeType({
 	.id = kOptionFreeType,
 	.name = "FreeType font engine",
 	.description = "Use the font engine from Linux instead of the system one.",
+#ifdef Q_OS_WIN
+	// Mokagram: FreeType avoids colored edges from Windows subpixel smoothing.
+	.defaultValue = true,
+#endif // Q_OS_WIN
 	.scope = base::options::windows | base::options::macos,
 	.restartRequired = true,
 });

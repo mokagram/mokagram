@@ -1,10 +1,10 @@
-# Mokagram: локальное распознавание речи. Статическая библиотека tinyasr
-# (CLI C API, без зависимостей) строится из вендоренного исходника в дереве
-# сборки. Крейт собирается с --no-default-features: потоки и std из Rust не
-# нужны, распознавание идёт в собственном фоновом потоке клиента. Так в
-# бинарнике остаётся один Rust-рантайм: второй (wallet_engine) уже собран в
-# общий архив tdesktop_rust, а два staticlib с std дали бы дубли символов.
+# Mokagram: on Windows, link tinyasr as a DLL to keep its panic and allocation
+# handlers separate from the Rust runtime in tdesktop_rust.
 
+if (WIN32)
+    file(REAL_PATH "${CMAKE_SOURCE_DIR}/../ThirdParty/rust" tinyasr_rust)
+    find_program(MOKAGRAM_CARGO cargo PATHS "${tinyasr_rust}/cargo/bin" NO_DEFAULT_PATH)
+endif()
 find_program(MOKAGRAM_CARGO cargo)
 if (NOT MOKAGRAM_CARGO)
     message(FATAL_ERROR "cargo is required to build the bundled tinyasr library")
@@ -12,17 +12,37 @@ endif()
 
 set(tinyasr_source ${CMAKE_CURRENT_LIST_DIR}/../ThirdParty/tinyasr)
 set(tinyasr_build ${CMAKE_CURRENT_BINARY_DIR}/tinyasr)
+set(tinyasr_cargo ${MOKAGRAM_CARGO})
+set(tinyasr_mode build)
+set(tinyasr_library ${tinyasr_build}/release/libtinyasr.a)
 if (WIN32)
-    # Mokagram: cargo выдаёт staticlib в COFF-формате с расширением .lib.
-    set(tinyasr_archive ${tinyasr_build}/release/tinyasr.lib)
-else()
-    set(tinyasr_archive ${tinyasr_build}/release/libtinyasr.a)
+    if (build_winarm)
+        set(tinyasr_target aarch64-pc-windows-msvc)
+    elseif (build_win64)
+        set(tinyasr_target x86_64-win7-windows-msvc)
+    else()
+        set(tinyasr_target i686-win7-windows-msvc)
+    endif()
+    set(tinyasr_mode rustc --lib --crate-type cdylib --target ${tinyasr_target}
+        -Z build-std=core,alloc
+        --config "target.${tinyasr_target}.rustflags=['-C','target-feature=+crt-static']")
+    set(tinyasr_rust_env RUSTC_BOOTSTRAP=1)
+    get_filename_component(tinyasr_cargo_bin "${MOKAGRAM_CARGO}" DIRECTORY)
+    if (tinyasr_cargo_bin STREQUAL "${tinyasr_rust}/cargo/bin")
+        # The prepared rustup toolchain includes rust-src for rebuilding core and alloc.
+        list(APPEND tinyasr_rust_env
+            "RUSTUP_HOME=${tinyasr_rust}/rustup"
+            "CARGO_HOME=${tinyasr_rust}/cargo")
+    endif()
+    set(tinyasr_cargo ${CMAKE_COMMAND} -E env ${tinyasr_rust_env} ${MOKAGRAM_CARGO})
+    set(tinyasr_runtime ${tinyasr_build}/${tinyasr_target}/release/tinyasr.dll)
+    set(tinyasr_library ${tinyasr_runtime}.lib)
 endif()
 
 add_custom_command(
-OUTPUT ${tinyasr_archive}
+OUTPUT ${tinyasr_library} ${tinyasr_runtime}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${tinyasr_build}
-    COMMAND ${MOKAGRAM_CARGO} build --release --no-default-features --features c-api
+    COMMAND ${tinyasr_cargo} ${tinyasr_mode} --release --no-default-features --features c-api
         --manifest-path ${tinyasr_source}/Cargo.toml
         --target-dir ${tinyasr_build}
     DEPENDS
@@ -44,12 +64,27 @@ OUTPUT ${tinyasr_archive}
     COMMENT "Building bundled tinyasr"
 )
 
-add_custom_target(mokagram_tinyasr DEPENDS ${tinyasr_archive})
+add_custom_target(mokagram_tinyasr DEPENDS ${tinyasr_library} ${tinyasr_runtime})
 
-add_library(mokagram_tinyasr_lib STATIC IMPORTED GLOBAL)
-set_target_properties(mokagram_tinyasr_lib PROPERTIES
-    IMPORTED_LOCATION ${tinyasr_archive}
-)
+if (WIN32)
+    add_library(mokagram_tinyasr_lib SHARED IMPORTED GLOBAL)
+    set_target_properties(mokagram_tinyasr_lib PROPERTIES
+        IMPORTED_LOCATION ${tinyasr_runtime}
+        IMPORTED_IMPLIB ${tinyasr_library}
+    )
+    set_property(TARGET Telegram APPEND PROPERTY LINK_DEPENDS ${tinyasr_runtime})
+    add_custom_command(TARGET Telegram POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${tinyasr_runtime}
+            $<TARGET_FILE_DIR:Telegram>/tinyasr.dll
+        VERBATIM
+    )
+else()
+    add_library(mokagram_tinyasr_lib STATIC IMPORTED GLOBAL)
+    set_target_properties(mokagram_tinyasr_lib PROPERTIES
+        IMPORTED_LOCATION ${tinyasr_library}
+    )
+endif()
 add_dependencies(mokagram_tinyasr_lib mokagram_tinyasr)
 
 add_library(mokagram::tinyasr INTERFACE IMPORTED GLOBAL)

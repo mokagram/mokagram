@@ -39,7 +39,6 @@ namespace {
 
 // Mokagram: блок строк настроек как отдельная скруглённая карточка.
 constexpr auto kGroupRadius = 22;
-const auto kGroupMargins = style::margins(10, 5, 10, 5);
 constexpr auto kGroupInset = 4;
 
 [[nodiscard]] Ui::VerticalLayout *GroupOuter(
@@ -101,57 +100,100 @@ struct CornerKey {
 	if (!Mokagram::Appearance::UseMaterial3()) {
 		return outer->add(object_ptr<Ui::VerticalLayout>(outer));
 	}
+	const auto sideMargin = style::ConvertScale(10);
+	const auto verticalMargin = style::ConvertScale(5);
+	const auto groupMargins = QMargins(
+		sideMargin,
+		verticalMargin,
+		sideMargin,
+		verticalMargin);
+	const auto inset = style::ConvertScale(kGroupInset);
+	const auto radius = style::ConvertScale(kGroupRadius);
 	const auto pad = outer->add(
 		object_ptr<Ui::PaddingWrap<Ui::VerticalLayout>>(
 			outer,
 			object_ptr<Ui::VerticalLayout>(outer),
-			kGroupMargins + style::margins(
-				kGroupInset,
-				kGroupInset,
-				kGroupInset,
-				kGroupInset)));
+			groupMargins + QMargins(inset, inset, inset, inset)));
 	const auto inner = pad->entity();
 	inner->setProperty(
 		"moka-group-outer",
 		QVariant::fromValue<quintptr>(reinterpret_cast<quintptr>(outer.get())));
+	inner->setProperty("moka-group-inset", inset);
 
 	struct Segment {
 		int top = 0;
 		int bottom = 0;
 	};
-	// Карточка режется на куски заголовками и разделителями: между кусками
-	// виден фон страницы, как между карточками в «Кастомизации».
+	// Заголовки и разделители занимают промежутки между карточками.
 	const auto segments = [=] {
-		auto cuts = std::vector<std::pair<int, int>>();
-		for (const auto child : pad->findChildren<QWidget*>()) {
+		struct Cut {
+			int top;
+			int bottom;
+			int availableInset;
+		};
+		auto cuts = std::vector<Cut>();
+		auto spacers = std::vector<std::pair<int, int>>();
+		for (const auto child : inner->findChildren<QWidget*>()) {
 			const auto title = child->property("moka-title").toBool();
-			if (!title && !child->property("moka-break").toBool()) {
+			const auto spacer = child->property("moka-skip").toBool();
+			if (!title && !spacer && !child->property("moka-break").toBool()) {
 				continue;
 			}
 			if (!child->isVisibleTo(pad) || !child->height()) {
 				continue;
 			}
 			const auto top = child->mapTo(pad, QPoint()).y();
-			cuts.emplace_back(
-				top - (title ? 14 : 0),
-				top + child->height() + (title ? 6 : 0));
+			const auto bottom = top + child->height();
+			if (spacer) {
+				spacers.emplace_back(top, bottom);
+			} else {
+				const auto dividerInset = child->property("moka-cut-inset").toInt();
+				cuts.push_back({
+					top - (title ? style::ConvertScale(14) : dividerInset),
+					bottom + (title ? style::ConvertScale(6) : dividerInset),
+					title ? inset : dividerInset,
+				});
+			}
 		}
-		std::sort(cuts.begin(), cuts.end());
-		const auto card = pad->rect() - kGroupMargins;
+		std::ranges::sort(cuts, {}, &Cut::top);
+		std::sort(spacers.begin(), spacers.end());
+		const auto card = pad->rect() - groupMargins;
 		auto result = std::vector<Segment>();
-		auto from = card.y();
-		const auto flush = [&](int to) {
-			if (to - from >= 30) {
-				result.push_back({ from, to });
+		const auto contentBottom = card.y() + card.height() - inset;
+		auto from = card.y() + inset;
+		auto topInset = inset;
+		const auto flush = [&](int to, int bottomInset) {
+			// Spacers between rows stay inside the card. Edge spacers sit outside it.
+			auto first = from;
+			auto last = to;
+			for (const auto &[start, end] : spacers) {
+				if (start <= first && end > first) {
+					first = end;
+				}
+			}
+			for (auto i = spacers.rbegin(); i != spacers.rend(); ++i) {
+				if (i->first < last && i->second >= last) {
+					last = i->first;
+				}
+			}
+			if (last > first) {
+				result.push_back({
+					std::max(first - inset, from - topInset),
+					std::min(last + inset, to + bottomInset),
+				});
 			}
 		};
-		for (const auto &cut : cuts) {
-			if (cut.first > from) {
-				flush(std::min(cut.first, card.y() + card.height()));
+		for (const auto &[top, bottom, availableInset] : cuts) {
+			if (top >= contentBottom) {
+				break;
 			}
-			from = std::max(from, cut.second);
+			flush(top, availableInset);
+			if (bottom > from) {
+				from = bottom;
+				topInset = availableInset;
+			}
 		}
-		flush(card.y() + card.height());
+		flush(contentBottom, inset);
 		return result;
 	};
 
@@ -162,10 +204,10 @@ struct CornerKey {
 		auto hq = PainterHighQualityEnabler(p);
 		p.setPen(Qt::NoPen);
 		p.setBrush(st::windowBg);
-		const auto card = pad->rect() - kGroupMargins;
+		const auto card = pad->rect() - groupMargins;
 		for (const auto &seg : segments()) {
 			const auto height = seg.bottom - seg.top;
-			const auto r = std::min(kGroupRadius, height / 2);
+			const auto r = std::min(radius, height / 2);
 			p.drawRoundedRect(
 				QRect(card.x(), seg.top, card.width(), height),
 				r,
@@ -180,10 +222,10 @@ struct CornerKey {
 	) | rpl::on_next([=] {
 		auto p = QPainter(shape);
 		auto hq = PainterHighQualityEnabler(p);
-		const auto card = pad->rect() - kGroupMargins;
+		const auto card = pad->rect() - groupMargins;
 		for (const auto &seg : segments()) {
 			const auto height = seg.bottom - seg.top;
-			const auto r = std::min(kGroupRadius, height / 2);
+			const auto r = std::min(radius, height / 2);
 			if (r < 1) {
 				continue;
 			}
@@ -613,11 +655,7 @@ void SectionBuilder::addSkip() {
 			return;
 		}
 		if (InsideGroup(ctx.container)) {
-			const auto skip = ctx.container->add(
-				object_ptr<Ui::FixedHeightWidget>(
-					ctx.container,
-					st::defaultVerticalListSkip));
-			skip->setProperty("moka-skip", true);
+			Ui::AddSkip(ctx.container);
 		}
 	}, [](const SearchContext &) {
 	});
@@ -630,9 +668,7 @@ void SectionBuilder::addSkip(int height) {
 			return;
 		}
 		if (InsideGroup(ctx.container)) {
-			const auto skip = ctx.container->add(
-				object_ptr<Ui::FixedHeightWidget>(ctx.container, height));
-			skip->setProperty("moka-skip", true);
+			Ui::AddSkip(ctx.container, height);
 		}
 	}, [](const SearchContext &) {
 	});
