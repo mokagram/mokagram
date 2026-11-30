@@ -9,6 +9,8 @@
 #include "mokagram/settings/mokagram_settings.h"
 #include "mokagram/music/mokagram_motion.h"
 #include "mokagram/music/mokagram_music_presence.h"
+#include "core/application.h"
+#include "settings/sections/settings_chat.h"
 #include "ui/mokagram_style.h"
 #include "ui/style/style_core.h"
 #include "ui/style/style_core_palette.h"
@@ -135,6 +137,22 @@ bool UseMaterial3() {
 }
 
 void RegisterSettings() {
+	S::Register({
+		.key = u"look.interface_font"_q,
+		.section = QString::fromUtf8(Lang::Tr("Оформление")),
+		.title = QString::fromUtf8(Lang::Tr("Шрифт интерфейса")),
+		.description = QString::fromUtf8(Lang::Tr(
+			"Шрифт меню, настроек и текста чатов меняется после перезапуска.")),
+		.kind = S::Kind::String,
+		.defaultValue = QString(),
+		.category = u"look"_q,
+		.sectionIcon = u"palette"_q,
+		.action = [] {
+			if (const auto window = Core::App().activeWindow()) {
+				::Settings::ShowInterfaceFontBox(window);
+			}
+		},
+	});
 	S::Register({
 		.key = kInterfaceStyle,
 		.section = QString::fromUtf8(Lang::Tr("Оформление")),

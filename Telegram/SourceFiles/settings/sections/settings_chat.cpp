@@ -2510,10 +2510,7 @@ void SetupThemeSettings(
 		}
 	}
 
-	const auto family = container->lifetime().make_state<
-		rpl::variable<QString>
-	>(settings->customFontFamily());
-	auto label = family->value() | rpl::map([](QString family) {
+	auto label = rpl::single(settings->customFontFamily()) | rpl::map([](QString family) {
 		return family.isEmpty()
 			? tr::lng_font_default(tr::now)
 			: (family == style::SystemFontTag())
@@ -2526,22 +2523,24 @@ void SetupThemeSettings(
 		std::move(label),
 		st::settingsButton,
 		{ &st::menuIconFont });
-	const auto themeLifetime = container->lifetime().make_state<
-		rpl::lifetime
-	>();
 	fontButton->setClickedCallback([=] {
-		const auto save = [=](QString chosen) {
-			*family = chosen;
-			settings->setCustomFontFamily(chosen);
-			Local::writeSettings();
-			Core::Restart();
-		};
+		ShowInterfaceFontBox(&controller->window());
+	});
+	if (highlights) {
+		highlights->push_back({
+			u"chat/font"_q,
+			{ fontButton.get(), { .rippleShape = true } },
+		});
+	}
 
-		// Not container->lifetime(): that outlives the box, so every tap
-		// left another dead background subscription behind in it.
-		themeLifetime->destroy();
+	Ui::AddSkip(container, st::settingsCheckboxesSkip);
+}
+
+// Mokagram: keep the preview theme for the lifetime of the picker.
+void ShowInterfaceFontBox(not_null<Window::Controller*> window) {
+	window->show(Box([](not_null<Ui::GenericBox*> box) {
 		const auto theme = std::shared_ptr<Ui::ChatTheme>(
-			Window::Theme::DefaultChatThemeOn(*themeLifetime));
+			Window::Theme::DefaultChatThemeOn(box->lifetime()));
 		const auto generateBg = [=] {
 			const auto size = st::boxWidth;
 			const auto ratio = style::DevicePixelRatio();
@@ -2555,20 +2554,18 @@ void SetupThemeSettings(
 				QSize(size, size * 3),
 				QRect(0, 0, size, size));
 			p.end();
-
 			return result;
 		};
-		controller->show(
-			Box(Ui::ChooseFontBox, generateBg, family->current(), save));
-	});
-	if (highlights) {
-		highlights->push_back({
-			u"chat/font"_q,
-			{ fontButton.get(), { .rippleShape = true } },
-		});
-	}
-
-	Ui::AddSkip(container, st::settingsCheckboxesSkip);
+		Ui::ChooseFontBox(
+			box,
+			generateBg,
+			Core::App().settings().customFontFamily(),
+			[](QString chosen) {
+				Core::App().settings().setCustomFontFamily(chosen);
+				Local::writeSettings();
+				Core::Restart();
+			});
+	}));
 }
 
 Type ChatId() {
