@@ -633,6 +633,70 @@ void MakeTransparent(not_null<Ui::RpWidget*> widget) {
 }
 
 // Значки из набора эмодзи iOSTelegram: ищем документ по обычному эмодзи.
+constexpr auto kSettingsIconTag = Data::CustomEmojiSizeTag::SettingsIcon;
+
+[[nodiscard]] int PackFrameSize() {
+	return Data::FrameSizeFromTag(kSettingsIconTag) / style::DevicePixelRatio();
+}
+
+class PackIconEmoji final : public Ui::Text::CustomEmoji {
+public:
+	PackIconEmoji(std::unique_ptr<CustomEmoji> emoji, int size)
+	: _emoji(std::move(emoji))
+	, _size(size) {
+	}
+
+	int width() override {
+		return _size;
+	}
+
+	QString entityData() override {
+		return _emoji->entityData();
+	}
+
+	void paint(QPainter &p, const Context &context) override {
+		const auto native = PackFrameSize();
+		const auto scale = _size / float64(native);
+		auto translated = context;
+		translated.position = QPoint();
+		translated.size = QSize(native, native);
+		p.save();
+		p.translate(context.position);
+		p.scale(scale, scale);
+		p.setRenderHint(QPainter::SmoothPixmapTransform);
+		_emoji->paint(p, translated);
+		p.restore();
+	}
+
+	void unload() override {
+		_emoji->unload();
+	}
+
+	bool ready() override {
+		return _emoji->ready();
+	}
+
+	bool readyInDefaultState() override {
+		return _emoji->readyInDefaultState();
+	}
+
+private:
+	const std::unique_ptr<CustomEmoji> _emoji;
+	const int _size;
+};
+
+[[nodiscard]] std::unique_ptr<Ui::Text::CustomEmoji> MakePackIconEmoji(
+		not_null<DocumentData*> document,
+		Fn<void()> repaint,
+		int size) {
+	return std::make_unique<PackIconEmoji>(
+		document->owner().customEmojiManager().create(
+			document,
+			std::move(repaint),
+			kSettingsIconTag),
+		size);
+}
+
 class PackIcons final {
 public:
 	static PackIcons &Instance() {
@@ -705,11 +769,7 @@ public:
 		if (!_session || !_own) {
 			return nullptr;
 		}
-		return _session->data().customEmojiManager().create(
-			_own,
-			std::move(repaint),
-			Data::CustomEmojiSizeTag::Normal,
-			size);
+		return MakePackIconEmoji(_own, std::move(repaint), size);
 	}
 	[[nodiscard]] std::unique_ptr<Ui::Text::CustomEmoji> makeOwnHeart(
 			Fn<void()> repaint,
@@ -731,12 +791,7 @@ public:
 		if (!_session || i == _docs.end()) {
 			return nullptr;
 		}
-		return _session->data().customEmojiManager().create(
-			i->second,
-			std::move(repaint),
-			// Isolated грузит кадры крупнее: значок остаётся чётким после обрезки.
-			Data::CustomEmojiSizeTag::Isolated,
-			size);
+		return MakePackIconEmoji(i->second, std::move(repaint), size);
 	}
 
 private:
@@ -788,13 +843,9 @@ private:
 
 };
 
-// Значок строки: эмодзи из набора, пока не загрузился, обычная плашка.
 struct PackIcon {
 	std::unique_ptr<Ui::Text::CustomEmoji> emoji;
-	// Готовая картинка: у эмодзи из пака разные поля вокруг фигуры, поэтому
-	// их обрезаем по видимой части и растягиваем до одного размера.
-	QImage normalized;
-	bool tried = false;
+	QImage cropped;
 };
 
 constexpr auto kPackEmojiSize = 28;
@@ -809,37 +860,27 @@ void PaintPlate(
 		PackIcon &pack,
 		not_null<Ui::RpWidget*> widget,
 		bool plate = true) {
-	if (!pack.emoji && !pack.tried) {
+	const auto frameSize = PackFrameSize();
+	if (!pack.emoji) {
+		const auto repaint = [=] { widget->update(); };
 		pack.emoji = !alt.isEmpty()
-			? PackIcons::Instance().makeAlt(
-				alt,
-				[=] { widget->update(); },
-				kPackEmojiSize)
-			: PackIcons::Instance().make(
-			name,
-			[=] { widget->update(); },
-			kPackEmojiSize);
-		pack.tried = (pack.emoji != nullptr);
+			? PackIcons::Instance().makeAlt(alt, repaint, frameSize)
+			: PackIcons::Instance().make(name, repaint, frameSize);
 	}
 	auto hq = PainterHighQualityEnabler(p);
-	if (pack.emoji && pack.normalized.isNull() && pack.emoji->ready()) {
+	if (pack.emoji && pack.cropped.isNull() && pack.emoji->ready()) {
+		// Crop the native frame and resample just once, when drawing to the screen.
 		const auto ratio = style::DevicePixelRatio();
-		// Холст с запасом: у некоторых эмодзи фигура выходит за свою клетку.
-		constexpr auto kMargin = 8;
-		const auto canvas = kPackEmojiSize + 2 * kMargin;
-		// Рисуем вдвое плотнее экрана, чтобы обрезка и сжатие не мылили картинку.
-		const auto scale = ratio * 2;
 		auto image = QImage(
-			QSize(canvas, canvas) * scale,
+			QSize(frameSize, frameSize) * ratio,
 			QImage::Format_ARGB32_Premultiplied);
-		image.setDevicePixelRatio(scale);
+		image.setDevicePixelRatio(ratio);
 		image.fill(Qt::transparent);
 		{
-			auto q = QPainter(&image);
-			pack.emoji->paint(q, {
+			auto framePainter = QPainter(&image);
+			pack.emoji->paint(framePainter, {
 				.textColor = QColor(Qt::white),
 				.now = crl::now(),
-				.position = QPoint(kMargin, kMargin),
 			});
 		}
 		auto bounds = QRect();
@@ -851,63 +892,18 @@ void PaintPlate(
 				}
 			}
 		}
-		if (qEnvironmentVariableIsSet("MOKAGRAM_DEBUG_CMD")) {
-			if (const auto path = Mokagram::Misc::DebugFilePath(
-					u"moka_icon_%1.png"_q.arg(
-						QString::fromLatin1(alt.toUtf8().toHex())));
-				!path.isEmpty()) {
-				image.save(path);
-			}
-		}
-		if (bounds.width() > 4 && bounds.height() > 4) {
-			// Плашки квадратные: если видимая часть заметно не квадрат, кадр
-			// неполный или эмодзи шире клетки, берём всю клетку 28x28.
-			const auto skewed = std::max(bounds.width(), bounds.height())
-				> std::min(bounds.width(), bounds.height()) * 1.12;
-			if (skewed) {
-				bounds = QRect(
-					kMargin * scale,
-					kMargin * scale,
-					kPackEmojiSize * scale,
-					kPackEmojiSize * scale);
-			}
-			const auto side = std::max(bounds.width(), bounds.height());
-			const auto square = QRect(
-				bounds.center().x() - side / 2,
-				bounds.center().y() - side / 2,
-				side,
-				side);
-			auto fitted = QImage(
-				QSize(kPackEmojiSize, kPackEmojiSize) * ratio,
-				image.format());
-			fitted.setDevicePixelRatio(ratio);
-			fitted.fill(Qt::transparent);
-			auto q = QPainter(&fitted);
-			q.setRenderHint(QPainter::SmoothPixmapTransform);
-			q.drawImage(
-				QRect(1, 1, kPackEmojiSize - 2, kPackEmojiSize - 2),
-				image,
-				square);
-			q.end();
-			pack.normalized = std::move(fitted);
+		if (!bounds.isEmpty()) {
+			const auto edges = QMargins(ratio, ratio, ratio, ratio);
+			pack.cropped = image.copy(bounds.marginsAdded(edges).intersected(image.rect()));
 		}
 	}
-	if (!pack.normalized.isNull()) {
-		p.drawImage(
-			QPoint(
-				rect.x() + (rect.width() - kPackEmojiSize) / 2,
-				rect.y() + (rect.height() - kPackEmojiSize) / 2),
-			pack.normalized);
-		return;
-	}
-	if (pack.emoji) {
-		pack.emoji->paint(p, {
-			.textColor = QColor(Qt::white),
-			.now = crl::now(),
-			.position = QPoint(
-				rect.x() + (rect.width() - kPackEmojiSize) / 2,
-				rect.y() + (rect.height() - kPackEmojiSize) / 2),
-		});
+	if (!pack.cropped.isNull()) {
+		const auto desired = style::ConvertScale(kPackEmojiSize);
+		const auto target = pack.cropped.size().scaled(
+			QSize(std::min(desired, rect.width()), std::min(desired, rect.height())),
+			Qt::KeepAspectRatio);
+		p.setRenderHint(QPainter::SmoothPixmapTransform);
+		p.drawImage(style::centerrect(rect, QRect(QPoint(), target)), pack.cropped);
 		return;
 	}
 	if (!plate) {
@@ -3590,7 +3586,7 @@ bool PaintPackIcon(
 	}
 	const auto pack = static_cast<PackIcon*>(state.get());
 	PaintPlate(p, rect, QColor(), st::menuIconSettings, QString(), alt, *pack, widget, false);
-	return pack->emoji || !pack->normalized.isNull();
+	return !pack->cropped.isNull();
 }
 
 void ShowSupportBox(Window::SessionController *controller) {

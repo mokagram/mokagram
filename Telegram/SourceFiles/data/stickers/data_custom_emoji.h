@@ -26,6 +26,7 @@ enum class CustomEmojiSizeTag : uchar {
 	Large,
 	Isolated,
 	SetIcon,
+	SettingsIcon,
 
 	kCount,
 };
