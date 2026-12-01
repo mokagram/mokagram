@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "dialogs/ui/dialogs_layout.h"
+#include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/notes/mokagram_notes.h"
 
 #include "base/options.h"
@@ -37,6 +38,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "storage/localstorage.h"
 #include "support/support_helper.h"
+#include "ui/effects/animations.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_options.h"
 #include "ui/text/text_utilities.h"
@@ -107,6 +109,35 @@ void PaintRowTopRight(
 		rectForName.left() + rectForName.width() + st::dialogsDateSkip,
 		rectForName.top() + st::semiboldFont->height - st::normalFont->descent,
 		text);
+}
+
+// Mokagram: the username uses only the space left by the name and badges.
+void PaintChatListUsername(
+		Painter &p,
+		const PeerData &peer,
+		QRect rect,
+		const QColor &background,
+		const PaintContext &context) {
+	const auto &font = st::dialogsTextFont;
+	if (rect.width() < style::ConvertScale(28)) {
+		return;
+	}
+	const auto username = Mokagram::Appearance::ChatListUsername(peer);
+	if (username.isEmpty()) {
+		return;
+	}
+	const auto text = font->elided(username, rect.width());
+	if (text.size() < 3) {
+		return;
+	}
+	const auto color = context.active
+		? st::dialogsDateFgActive
+		: context.selected
+		? st::dialogsDateFgOver
+		: st::dialogsDateFg;
+	p.setFont(font);
+	p.setPen(anim::color(background, color->c, context.active ? .9 : .72));
+	p.drawText(rect.left(), rect.top() + st::semiboldFont->ascent, text);
 }
 
 int PaintRightButtonImpl(QPainter &p, const PaintContext &context) {
@@ -978,19 +1009,18 @@ void PaintRow(
 			context.width,
 			text);
 	} else if (from) {
-		const auto drawMuteIcon = DialogsMuteIcon.value()
+		const auto muteIcon = (DialogsMuteIcon.value()
 			&& thread
-			&& thread->muted();
-		if (drawMuteIcon) {
-			const auto &muteIcon = ThreeStateIcon(
+			&& thread->muted())
+			? &ThreeStateIcon(
 				st::dialogsMuteIcon,
 				context.active,
-				context.selected);
-			rectForName.setWidth(
-				rectForName.width()
-					- muteIcon.width()
-					- st::dialogsMuteIconSkip);
-		}
+				context.selected)
+			: nullptr;
+		const auto muteWidth = muteIcon
+			? muteIcon->width() + st::dialogsMuteIconSkip
+			: 0;
+		rectForName.setWidth(rectForName.width() - muteWidth);
 		auto badgeWidth = 0;
 		if ((history || sublist) && !context.search) {
 			const auto widthBefore = rectForName.width();
@@ -1007,52 +1037,51 @@ void PaintRow(
 			.availableWidth = rectForName.width(),
 			.elisionLines = 1,
 		});
-		if (drawMuteIcon) {
-			const auto &muteIcon = ThreeStateIcon(
-				st::dialogsMuteIcon,
-				context.active,
-				context.selected);
-			const auto nameW = std::min(
-				rowName.maxWidth(),
-				rectForName.width());
-			const auto muteLeft = rectForName.left()
-				+ nameW
-				+ badgeWidth
-				+ st::dialogsMuteIconSkip;
+		const auto nameEnd = rectForName.left()
+			+ std::min(rowName.maxWidth(), rectForName.width())
+			+ badgeWidth;
+		if (muteIcon) {
 			const auto muteTop = rectForName.top()
-				+ (st::semiboldFont->height - muteIcon.height()) / 2;
-			muteIcon.paint(p, muteLeft, muteTop, context.width);
+				+ (st::semiboldFont->height - muteIcon->height()) / 2;
+			muteIcon->paint(
+				p,
+				nameEnd + st::dialogsMuteIconSkip,
+				muteTop,
+				context.width);
 		}
+		const auto extrasRight = rectForName.left()
+			+ rectForName.width()
+			+ badgeWidth
+			+ muteWidth;
+		const auto extrasStart = nameEnd + muteWidth;
+		auto usernameLeft = extrasStart + style::ConvertScale(4);
 		// Mokagram: личный тег стоит плашкой справа от имени.
 		if (const auto tag = Mokagram::Notes::Tag(from->id); !tag.isEmpty()) {
-			const auto nameW = std::min(
-				rowName.maxWidth(),
-				rectForName.width());
-			const auto muteExtra = drawMuteIcon
-				? ThreeStateIcon(
-					st::dialogsMuteIcon,
-					context.active,
-					context.selected).width() + st::dialogsMuteIconSkip
-				: 0;
-			const auto tagLeft = rectForName.left()
-				+ nameW
-				+ badgeWidth
-				+ muteExtra
-				+ 6;
-			// Правая граница: до даты, которую уже вычли из rectForName.
-			const auto tagRight = rectForName.left()
-				+ rectForName.width()
-				+ badgeWidth
-				+ muteExtra;
-			Mokagram::Notes::PaintTag(
+			const auto tagLeft = extrasStart + 6;
+			const auto tagWidth = Mokagram::Notes::PaintTag(
 				p,
 				tag,
 				tagLeft,
 				rectForName.top(),
-				tagRight,
+				extrasRight,
 				(context.active
 					? st::dialogsNameFgActive
 					: st::windowActiveTextFg)->c);
+			if (tagWidth) {
+				usernameLeft = tagLeft + tagWidth;
+			}
+		}
+		if (history && !fakeRow) {
+			PaintChatListUsername(
+				p,
+				*from,
+				QRect(
+					usernameLeft,
+					rectForName.top(),
+					extrasRight - usernameLeft,
+					rectForName.height()),
+				bg->color(),
+				context);
 		}
 	} else if (hiddenSenderInfo) {
 		p.setPen(context.active

@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "dialogs/dialogs_inner_widget.h"
 #include "base/call_delayed.h"
 
+#include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/lang/mokagram_lang.h"
 #include "mokagram/history/mokagram_history.h"
 
@@ -332,9 +333,13 @@ InnerWidget::InnerWidget(
 
 	_communityViewable.setRepaint([=] { update(); });
 
-	// Режим стримера: ник в результатах поиска рисуется без rpl.
-	Mokagram::Streamer::Changed(
+	// Mokagram: chat-list usernames and search results are painted directly.
+	rpl::merge(
+		Mokagram::Appearance::ChatListUsernameChanges(),
+		Mokagram::Streamer::Changed()
 	) | rpl::on_next([=] {
+		_rowsScrollCache.clear();
+		_cachedRows.clear();
 		update();
 	}, lifetime());
 
@@ -530,6 +535,7 @@ InnerWidget::InnerWidget(
 	using UpdateFlag = Data::PeerUpdate::Flag;
 	session().changes().peerUpdates(
 		UpdateFlag::Name
+		| UpdateFlag::Username
 		| UpdateFlag::Photo
 		| UpdateFlag::IsContact
 		| UpdateFlag::FullInfo
@@ -538,6 +544,7 @@ InnerWidget::InnerWidget(
 	) | rpl::on_next([=](const Data::PeerUpdate &update) {
 		if (update.flags
 			& (UpdateFlag::Name
+				| UpdateFlag::Username
 				| UpdateFlag::Photo
 				| UpdateFlag::FullInfo
 				| UpdateFlag::EmojiStatus
@@ -547,6 +554,10 @@ InnerWidget::InnerWidget(
 			}
 			const auto peer = update.peer;
 			const auto history = peer->owner().historyLoaded(peer);
+			// Mokagram: username changes also invalidate cached animated rows.
+			if (history && (update.flags & UpdateFlag::Username)) {
+				invalidateCachedRow(RowsCacheKey(history));
+			}
 			if (update.flags & UpdateFlag::BarSettings) {
 				if (history) {
 					invalidateCachedRow(RowsCacheKey(history));

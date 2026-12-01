@@ -282,7 +282,10 @@ struct Category {
 	if (name == u"username"_q) return st::menuIconUsername;
 	if (name == u"link"_q) return st::menuIconLinks;
 	if (name == u"id"_q) return st::menuIconInfo;
+	if (name == u"profile"_q) return st::menuIconProfile;
 	if (name == u"person"_q) return st::menuIconPersonal;
+	if (name == u"channel"_q) return st::menuIconChannel;
+	if (name == u"groups"_q) return st::menuIconGroups;
 	if (name == u"notify"_q) return st::menuIconNotifications;
 	if (name == u"copy"_q) return st::menuIconCopy;
 	if (name == u"read"_q) return st::menuIconMarkRead;
@@ -836,7 +839,10 @@ private:
 			{ u"username"_q, QString::fromUtf8("👤") },
 			{ u"link"_q, QString::fromUtf8("🔗") },
 			{ u"id"_q, QString::fromUtf8("#️⃣") },
+			{ u"profile"_q, QString::fromUtf8("👤") },
 			{ u"person"_q, QString::fromUtf8("👥") },
+			{ u"channel"_q, QString::fromUtf8("📢") },
+			{ u"groups"_q, QString::fromUtf8("👥") },
 			{ u"notify"_q, QString::fromUtf8("🔔") },
 			{ u"copy"_q, QString::fromUtf8("📋") },
 			{ u"read"_q, QString::fromUtf8("✅") },
