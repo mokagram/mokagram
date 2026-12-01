@@ -2429,7 +2429,8 @@ void Widget::changeOpenedSubsection(
 		FnMut<void()> change,
 		bool fromRight,
 		anim::type animated) {
-	if (isHidden()) {
+	// Mokagram: без анимации снимки обоих списков не нужны.
+	if (isHidden() || anim::Disabled()) {
 		animated = anim::type::instant;
 	}
 	_chatsFilterSlideCanvas = nullptr;
@@ -3162,11 +3163,15 @@ void Widget::startSlideAnimation(
 
 	_showAnimation = std::make_unique<Window::SlideAnimation>();
 	_showAnimation->setDirection(direction);
+	const auto slideHeight = std::max(
+		oldContentCache.deviceIndependentSize().height(),
+		newContentCache.deviceIndependentSize().height());
 	_showAnimation->setRepaintCallback([=] {
 		if (_shownProgressValue.current() < 1.) {
 			_shownProgressValue = _showAnimation->progress();
 		}
-		update();
+		// Mokagram: нижние панели находятся за границей снимка списка.
+		update(0, 0, width(), int(std::ceil(slideHeight)));
 	});
 	_showAnimation->setFinishedCallback([=] { slideFinished(); });
 	_showAnimation->setPixmaps(oldContentCache, newContentCache);
@@ -4287,9 +4292,12 @@ void Widget::openChildList(
 		const Window::SectionShow &params) {
 	auto slide = Window::SectionSlideParams();
 	const auto animated = !_childList
-		&& (params.animated == anim::type::normal);
-	if (animated) {
+		&& (params.animated == anim::type::normal)
+		&& !anim::Disabled();
+	if (!_childList) {
 		destroyChildListCanvas();
+	}
+	if (animated) {
 		slide.oldContentCache = Ui::GrabWidget(
 			this,
 			QRect(_narrowWidth, 0, width() - _narrowWidth, height()));
@@ -4349,6 +4357,9 @@ void Widget::openChildList(
 void Widget::closeChildList(anim::type animated) {
 	if (!_childList) {
 		return;
+	}
+	if (anim::Disabled()) {
+		animated = anim::type::instant;
 	}
 	const auto geometry = _childList->geometry();
 	const auto shown = _childListShown.current();
