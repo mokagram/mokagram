@@ -232,21 +232,28 @@ void RegisterSettings() {
 	Ui::MokagramStyle::SetMaterial3(S::Int(kInterfaceStyle) == 0);
 
 	const auto usernames = QString::fromUtf8(Lang::Tr("Юзернеймы в списке чатов"));
-	const auto usernameEntry = [&](const QString &key, const char *title) {
+	const auto usernameDescription = QString::fromUtf8(
+		Lang::Tr("@username справа от имени"));
+	const auto usernameEntry = [&](
+			const QString &key,
+			const char *title,
+			const QString &icon) {
 		S::Register({
 			.key = key,
 			.section = usernames,
 			.title = QString::fromUtf8(Lang::Tr(title)),
+			.description = usernameDescription,
 			.kind = S::Kind::Bool,
 			.defaultValue = true,
 			.category = u"look"_q,
 			.sectionIcon = u"username"_q,
+			.icon = icon,
 		});
 	};
-	usernameEntry(kChatUsernamePeople, "Люди");
-	usernameEntry(kChatUsernameBots, "Боты");
-	usernameEntry(kChatUsernameChannels, "Каналы");
-	usernameEntry(kChatUsernameGroups, "Группы и форумы");
+	usernameEntry(kChatUsernamePeople, "Люди", u"profile"_q);
+	usernameEntry(kChatUsernameBots, "Боты", u"bot"_q);
+	usernameEntry(kChatUsernameChannels, "Каналы", u"channel"_q);
+	usernameEntry(kChatUsernameGroups, "Группы и форумы", u"groups"_q);
 
 	const auto section = QString::fromUtf8(Mokagram::Lang::Tr("Пузыри сообщений"));
 	const auto add = [&](S::Entry entry) {

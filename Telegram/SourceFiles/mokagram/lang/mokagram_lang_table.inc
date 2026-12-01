@@ -1471,6 +1471,7 @@
 	{ "Кажется, ты ещё ничего не добавил.", "Looks like you haven't added anything yet." },
 	{ "Список чатов", "Chat list" },
 	{ "Юзернеймы в списке чатов", "Chat list usernames" },
+	{ "@username справа от имени", "@username to the right of the name" },
 	{ "Сразу", "Immediately" },
 	{ "Уже смотрю, подождите секунду.", "Already checking, wait a second." },
 	{ "Фото или видео для истории", "Photo or video for the story" },
