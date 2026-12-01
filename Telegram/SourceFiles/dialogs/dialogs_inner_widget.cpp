@@ -1197,6 +1197,7 @@ void InnerWidget::paintEvent(QPaintEvent *e) {
 		Window::GifPauseReason::Any);
 	auto fullWidth = width();
 	const auto r = e->rect();
+	const auto &paintRegion = e->region();
 	auto dialogsClip = r;
 	const auto ms = crl::now();
 	const auto childListShown = _childListShown.current();
@@ -1523,7 +1524,7 @@ void InnerWidget::paintEvent(QPaintEvent *e) {
 				&& !removedHeight
 				&& !archiveShift
 				&& !communityModeShown()
-				&& (e->region().rectCount() > 1);
+				&& (paintRegion.rectCount() > 1);
 			const auto removedTop = _removedRowSlide.top();
 			auto removedPainted = !removedHeight;
 			const auto paintRemoved = [&] {
@@ -1556,7 +1557,7 @@ void InnerWidget::paintEvent(QPaintEvent *e) {
 
 					// Skip currently dragged chat to paint it above others after.
 					if ((row->index() != promoted + _aboveIndex || _aboveIndex < 0)
-						&& (!sparseUpdate || e->region().intersects(
+						&& (!sparseUpdate || paintRegion.intersects(
 							QRect(0, top + skip, fullWidth, row->height())))) {
 						paintDialog(row);
 					}
