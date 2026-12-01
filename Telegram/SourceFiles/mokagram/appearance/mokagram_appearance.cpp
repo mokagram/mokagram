@@ -7,10 +7,12 @@
 #include "mokagram/lang/mokagram_lang.h"
 
 #include "mokagram/settings/mokagram_settings.h"
+#include "mokagram/streamer/mokagram_streamer.h"
 #include "mokagram/ui/mokagram_icon_theme.h"
 #include "mokagram/music/mokagram_motion.h"
 #include "mokagram/music/mokagram_music_presence.h"
 #include "core/application.h"
+#include "data/data_user.h"
 #include "settings/sections/settings_chat.h"
 #include "ui/mokagram_style.h"
 #include "ui/widgets/chat_filters_tabs_slider.h"
@@ -33,6 +35,11 @@ constexpr auto kInColor = "bubbles.in_color";
 constexpr auto kOutText = "bubbles.out_text";
 constexpr auto kInText = "bubbles.in_text";
 const auto kInterfaceStyle = u"look.interface_style"_q;
+const auto kChatUsernamePrefix = u"look.chat_username."_q;
+const auto kChatUsernamePeople = kChatUsernamePrefix + u"people";
+const auto kChatUsernameBots = kChatUsernamePrefix + u"bots";
+const auto kChatUsernameChannels = kChatUsernamePrefix + u"channels";
+const auto kChatUsernameGroups = kChatUsernamePrefix + u"groups";
 
 rpl::lifetime Lifetime;
 bool Applying = false;
@@ -138,6 +145,30 @@ bool UseMaterial3() {
 	return Ui::MokagramStyle::UseMaterial3();
 }
 
+QString ChatListUsername(const PeerData &peer) {
+	const auto username = peer.username();
+	if (username.isEmpty()
+		|| peer.isSelf()
+		|| peer.isRepliesChat()
+		|| peer.isVerifyCodes()
+		|| Streamer::Active(Streamer::Field::Username)) {
+		return {};
+	}
+	const auto user = peer.asUser();
+	const auto &key = user
+		? (user->isBot() ? kChatUsernameBots : kChatUsernamePeople)
+		: peer.isBroadcast()
+		? kChatUsernameChannels
+		: kChatUsernameGroups;
+	return S::Bool(key) ? u'@' + username : QString();
+}
+
+rpl::producer<> ChatListUsernameChanges() {
+	return S::Changed() | rpl::filter([](const QString &key) {
+		return key.startsWith(kChatUsernamePrefix);
+	}) | rpl::to_empty;
+}
+
 void RegisterSettings() {
 	auto folderHighlights = QStringList();
 	for (const auto style : Ui::kChatsFiltersHighlights) {
@@ -199,6 +230,23 @@ void RegisterSettings() {
 		.sectionIcon = u"hide"_q,
 	});
 	Ui::MokagramStyle::SetMaterial3(S::Int(kInterfaceStyle) == 0);
+
+	const auto usernames = QString::fromUtf8(Lang::Tr("Юзернеймы в списке чатов"));
+	const auto usernameEntry = [&](const QString &key, const char *title) {
+		S::Register({
+			.key = key,
+			.section = usernames,
+			.title = QString::fromUtf8(Lang::Tr(title)),
+			.kind = S::Kind::Bool,
+			.defaultValue = true,
+			.category = u"look"_q,
+			.sectionIcon = u"username"_q,
+		});
+	};
+	usernameEntry(kChatUsernamePeople, "Люди");
+	usernameEntry(kChatUsernameBots, "Боты");
+	usernameEntry(kChatUsernameChannels, "Каналы");
+	usernameEntry(kChatUsernameGroups, "Группы и форумы");
 
 	const auto section = QString::fromUtf8(Mokagram::Lang::Tr("Пузыри сообщений"));
 	const auto add = [&](S::Entry entry) {

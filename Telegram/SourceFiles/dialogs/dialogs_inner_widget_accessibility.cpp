@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "dialogs/dialogs_inner_widget_accessibility.h"
+#include "mokagram/appearance/mokagram_appearance.h"
 
 #include "data/notify/data_notify_settings.h"
 #include "data/data_channel.h"
@@ -198,6 +199,14 @@ QString RowAccessibilityName(
 	}
 
 	parts << peer->name();
+
+	// Mokagram: announce the username with the same settings as the chat row.
+	const auto migrated = peer->migrateTo();
+	const auto username = Mokagram::Appearance::ChatListUsername(
+		migrated ? *migrated : *peer);
+	if (!username.isEmpty()) {
+		parts << username;
+	}
 
 	if (peer->isScam()) {
 		parts << tr::lng_sr_chat_scam(tr::now);

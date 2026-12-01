@@ -16,6 +16,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "dialogs/dialogs_row.h"
 #include "history/history.h"
 #include "main/main_session.h"
+#include "mokagram/appearance/mokagram_appearance.h"
+#include "mokagram/streamer/mokagram_streamer.h"
 #include "ui/painter.h"
 #include "window/window_session_controller.h"
 
@@ -64,6 +66,23 @@ CommunityChatsList::CommunityChatsList(
 	_community->refreshed(
 	) | rpl::on_next([=] {
 		update();
+	}, lifetime());
+
+	// Mokagram: refresh the same username labels as in the main chat list.
+	rpl::merge(
+		Mokagram::Appearance::ChatListUsernameChanges(),
+		Mokagram::Streamer::Changed()
+	) | rpl::on_next([=] {
+		update();
+	}, lifetime());
+
+	_controller->session().changes().peerUpdates(
+		Data::PeerUpdate::Flag::Username
+	) | rpl::on_next([=](const Data::PeerUpdate &change) {
+		const auto history = change.peer->owner().historyLoaded(change.peer);
+		if (history && _view.contains(history)) {
+			update();
+		}
 	}, lifetime());
 
 	using Event = Data::Session::ChatListEntryRefresh;
