@@ -2795,14 +2795,15 @@ void InnerWidget::mousePressEvent(QMouseEvent *e) {
 		});
 	} else if (_pressed) {
 		auto row = _pressed;
+		const auto filterId = _filterId;
 		const auto weakThis = base::make_weak(this);
-		const auto weakEntry = base::make_weak(row->entry());
-		const auto updateCallback = [weakThis, weakEntry] {
+		const auto weakRow = base::make_weak(row);
+		// Mokagram: кадры ряби рисуем напрямую, отдельно от фоновых обновлений чатов.
+		const auto updateCallback = [weakThis, weakRow, filterId] {
 			const auto that = weakThis.get();
-			if (!that || !that->_pinnedShiftAnimation.animating()) {
-				if (const auto entry = weakEntry.get()) {
-					entry->updateChatListEntry();
-				}
+			const auto strong = weakRow.get();
+			if (that && strong && !that->_pinnedShiftAnimation.animating()) {
+				that->repaintDialogRow(filterId, strong);
 			}
 		};
 		const auto origin = e->pos()
