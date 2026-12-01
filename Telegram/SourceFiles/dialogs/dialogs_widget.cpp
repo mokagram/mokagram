@@ -832,9 +832,9 @@ Widget::Widget(
 		}, lifetime());
 
 		_childListShown.changes(
-		) | rpl::on_next([=] {
+		) | rpl::on_next([=](float64 shown) {
 			_scroll->setOverscrollBg(overscrollBg());
-			updateControlsGeometry();
+			updateControlsGeometry(shown > 0. && shown < 1.);
 		}, lifetime());
 
 		_childListShown.changes(
@@ -4890,7 +4890,7 @@ void Widget::updateSearchFromVisibility(bool fast) {
 	}
 }
 
-void Widget::updateControlsGeometry() {
+void Widget::updateControlsGeometry(bool childListAnimating) {
 	if (width() < _narrowWidth) {
 		return;
 	}
@@ -5010,7 +5010,9 @@ void Widget::updateControlsGeometry() {
 		controller()->setConnectingBottomSkip(bottomSkip);
 	}
 
+	const auto wasScrollGeometry = _scroll->geometry();
 	const auto wasScrollTop = _scroll->scrollTop();
+	const auto wasListHeight = _inner->height();
 	const auto newScrollTop = (wasScrollTop == 0)
 		? wasScrollTop
 		: (_topDelta < 0 && wasScrollTop <= 0)
@@ -5111,7 +5113,10 @@ void Widget::updateControlsGeometry() {
 	_inner->setNarrowRatio(narrowRatio);
 	if (newScrollTop != wasScrollTop) {
 		_scroll->scrollToY(newScrollTop);
-	} else {
+	} else if (!childListAnimating
+		|| _scroll->geometry() != wasScrollGeometry
+		|| _inner->height() != wasListHeight) {
+		// Mokagram: не повторяем подгрузку строк на каждом кадре без сдвига списка.
 		listScrollUpdated();
 	}
 	if (_scrollToTopIsShown) {

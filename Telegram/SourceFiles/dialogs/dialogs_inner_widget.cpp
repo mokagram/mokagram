@@ -739,8 +739,21 @@ void InnerWidget::setNarrowRatio(float64 narrowRatio) {
 	if (_geometryInited && _narrowRatio == narrowRatio) {
 		return;
 	}
+	const auto previous = std::exchange(_narrowRatio, narrowRatio);
+	const auto sameRowHeight = [&](int wide) {
+		const auto narrow = st::defaultDialogRow.height;
+		return anim::interpolate(wide, narrow, previous)
+			== anim::interpolate(wide, narrow, narrowRatio);
+	};
+	// Mokagram: пересчитываем список, когда высота хотя бы одной строки меняется в пикселях.
+	if (_geometryInited
+		&& height()
+		&& sameRowHeight(st::taggedDialogRow.height)
+		&& sameRowHeight(st::forumDialogRow.height)
+		&& sameRowHeight(st::taggedForumDialogRow.height)) {
+		return;
+	}
 	_geometryInited = true;
-	_narrowRatio = narrowRatio;
 	auto changed = _shownList->updateHeights(_narrowRatio);
 	if (communityModeShown()) {
 		const auto recount = [&](CommunityRowsView &view) {
@@ -1505,6 +1518,12 @@ void InnerWidget::paintEvent(QPaintEvent *e) {
 			const auto removedHeight = reorderingPinned
 				? 0
 				: _removedRowSlide.height(_shownList);
+			// Mokagram: смена активного чата может пометить две далёкие строки.
+			const auto sparseUpdate = !reorderingPinned
+				&& !removedHeight
+				&& !archiveShift
+				&& !communityModeShown()
+				&& (e->region().rectCount() > 1);
 			const auto removedTop = _removedRowSlide.top();
 			auto removedPainted = !removedHeight;
 			const auto paintRemoved = [&] {
@@ -1536,7 +1555,9 @@ void InnerWidget::paintEvent(QPaintEvent *e) {
 					}
 
 					// Skip currently dragged chat to paint it above others after.
-					if (row->index() != promoted + _aboveIndex || _aboveIndex < 0) {
+					if ((row->index() != promoted + _aboveIndex || _aboveIndex < 0)
+						&& (!sparseUpdate || e->region().intersects(
+							QRect(0, top + skip, fullWidth, row->height())))) {
 						paintDialog(row);
 					}
 
