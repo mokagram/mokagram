@@ -4522,7 +4522,8 @@ void ListWidget::showContextMenu(QContextMenuEvent *e, bool showFromTouch) {
 		// Every entry of this menu needs a window, like in the chat preview.
 		return;
 	}
-	if (e->reason() == QContextMenuEvent::Mouse) {
+	// Mokagram: contextMenuEvent уже определил сообщение под мышью.
+	if (showFromTouch && e->reason() == QContextMenuEvent::Mouse) {
 		mouseActionUpdate(e->globalPos());
 	} else if (e->reason() == QContextMenuEvent::Keyboard
 		&& _accessibilityFocusedItem) {
