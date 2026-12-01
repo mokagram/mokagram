@@ -14,11 +14,13 @@
 #include "settings.h"
 #include "ui/text/text_emoji_budget.h"
 #include "ui/style/style_core_scale.h"
+#include <crl/crl_async.h>
 
 #include <QtCore/QEvent>
 #include <QtGui/QWindow>
 #include <QtWidgets/QLabel>
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <vector>
 
@@ -26,9 +28,7 @@
 #include <QtGui/QGuiApplication>
 
 #ifdef Q_OS_MAC
-#include <crl/crl_async.h>
 #include <malloc/malloc.h>
-#include <atomic>
 #else // Q_OS_MAC
 #include <malloc.h>
 #endif // Q_OS_MAC
@@ -61,21 +61,21 @@ void Apply() {
 		|| (state.idleEconomy && S::Bool(u"lag.idle"_q));
 }
 
-// Мелкие блоки возвращаем системе: glibc иначе держит их в арене и память растёт.
+// Возвращаем свободную память системе в фоне, чтобы не задерживать интерфейс.
 void Trim() {
-#if defined Q_OS_MAC
 	static auto trimming = std::atomic_flag();
 	if (!trimming.test_and_set()) {
 		crl::async([] {
+#if defined Q_OS_MAC
 			malloc_zone_pressure_relief(nullptr, 0);
+#elif defined Q_OS_WIN
+			_heapmin();
+#else
+			malloc_trim(0);
+#endif
 			trimming.clear();
 		});
 	}
-#elif defined Q_OS_WIN
-	_heapmin();
-#else
-	malloc_trim(0);
-#endif
 }
 
 // Оверлей lag.fps: кадры считаем по UpdateRequest верхних окон, пока включён тумблер.

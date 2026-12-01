@@ -739,8 +739,21 @@ void InnerWidget::setNarrowRatio(float64 narrowRatio) {
 	if (_geometryInited && _narrowRatio == narrowRatio) {
 		return;
 	}
+	const auto previous = std::exchange(_narrowRatio, narrowRatio);
+	const auto sameRowHeight = [&](int wide) {
+		const auto narrow = st::defaultDialogRow.height;
+		return anim::interpolate(wide, narrow, previous)
+			== anim::interpolate(wide, narrow, narrowRatio);
+	};
+	// Mokagram: пересчитываем список, когда высота хотя бы одной строки меняется в пикселях.
+	if (_geometryInited
+		&& height()
+		&& sameRowHeight(st::taggedDialogRow.height)
+		&& sameRowHeight(st::forumDialogRow.height)
+		&& sameRowHeight(st::taggedForumDialogRow.height)) {
+		return;
+	}
 	_geometryInited = true;
-	_narrowRatio = narrowRatio;
 	auto changed = _shownList->updateHeights(_narrowRatio);
 	if (communityModeShown()) {
 		const auto recount = [&](CommunityRowsView &view) {
@@ -1184,6 +1197,7 @@ void InnerWidget::paintEvent(QPaintEvent *e) {
 		Window::GifPauseReason::Any);
 	auto fullWidth = width();
 	const auto r = e->rect();
+	const auto &paintRegion = e->region();
 	auto dialogsClip = r;
 	const auto ms = crl::now();
 	const auto childListShown = _childListShown.current();
@@ -1505,6 +1519,12 @@ void InnerWidget::paintEvent(QPaintEvent *e) {
 			const auto removedHeight = reorderingPinned
 				? 0
 				: _removedRowSlide.height(_shownList);
+			// Mokagram: смена активного чата может пометить две далёкие строки.
+			const auto sparseUpdate = !reorderingPinned
+				&& !removedHeight
+				&& !archiveShift
+				&& !communityModeShown()
+				&& (paintRegion.rectCount() > 1);
 			const auto removedTop = _removedRowSlide.top();
 			auto removedPainted = !removedHeight;
 			const auto paintRemoved = [&] {
@@ -1536,7 +1556,9 @@ void InnerWidget::paintEvent(QPaintEvent *e) {
 					}
 
 					// Skip currently dragged chat to paint it above others after.
-					if (row->index() != promoted + _aboveIndex || _aboveIndex < 0) {
+					if ((row->index() != promoted + _aboveIndex || _aboveIndex < 0)
+						&& (!sparseUpdate || paintRegion.intersects(
+							QRect(0, top + skip, fullWidth, row->height())))) {
 						paintDialog(row);
 					}
 
@@ -2773,14 +2795,15 @@ void InnerWidget::mousePressEvent(QMouseEvent *e) {
 		});
 	} else if (_pressed) {
 		auto row = _pressed;
+		const auto filterId = _filterId;
 		const auto weakThis = base::make_weak(this);
-		const auto weakEntry = base::make_weak(row->entry());
-		const auto updateCallback = [weakThis, weakEntry] {
+		const auto weakRow = base::make_weak(row);
+		// Mokagram: кадры ряби рисуем напрямую, отдельно от фоновых обновлений чатов.
+		const auto updateCallback = [weakThis, weakRow, filterId] {
 			const auto that = weakThis.get();
-			if (!that || !that->_pinnedShiftAnimation.animating()) {
-				if (const auto entry = weakEntry.get()) {
-					entry->updateChatListEntry();
-				}
+			const auto strong = weakRow.get();
+			if (that && strong && !that->_pinnedShiftAnimation.animating()) {
+				that->repaintDialogRow(filterId, strong);
 			}
 		};
 		const auto origin = e->pos()

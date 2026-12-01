@@ -2965,7 +2965,8 @@ void HistoryInner::contextMenuEvent(QContextMenuEvent *e) {
 }
 
 void HistoryInner::showContextMenu(QContextMenuEvent *e, bool showFromTouch) {
-	if (e->reason() == QContextMenuEvent::Mouse) {
+	// Mokagram: contextMenuEvent уже определил сообщение под мышью.
+	if (showFromTouch && e->reason() == QContextMenuEvent::Mouse) {
 		mouseActionUpdate(e->globalPos());
 	} else if (e->reason() == QContextMenuEvent::Keyboard) {
 		if (_accessibilityFocusedItem) {
