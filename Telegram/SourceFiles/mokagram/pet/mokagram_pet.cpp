@@ -18,6 +18,7 @@
 #include "history/history_item.h"
 #include "main/main_session.h"
 #include "ui/effects/animations.h"
+#include "ui/power_saving.h"
 #include "ui/text/text_custom_emoji.h"
 #include "ui/painter.h"
 #include "ui/rp_widget.h"
@@ -26,6 +27,7 @@
 #include <QtGui/QCursor>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QPainter>
+#include <QtGui/QTransform>
 #include <QtWidgets/QApplication>
 
 #include <cmath>
@@ -36,6 +38,13 @@ namespace {
 
 constexpr auto kEnabledKey = "pet.clawd";
 constexpr auto kPackName = "Clawd_by_PackCreatorBot";
+constexpr auto kHopDuration = crl::time(300);
+constexpr auto kFlipDuration = crl::time(560);
+constexpr auto kSendFlipChance = 0.20;
+
+[[nodiscard]] bool HopEnabled() {
+	return !anim::Disabled() && !PowerSaving::On(PowerSaving::kAnimations);
+}
 
 // Состояния питомца. Каждому соответствует эмодзи набора (см. kFrames).
 enum class Role {
@@ -68,7 +77,7 @@ constexpr Frame kFrames[int(Role::Count)] = {
 	{ 40, 0.95, 0 }, // Sleep: спит, zzz
 	{ 77, 0.81, 0 }, // Look: оглядывается, пока печатаешь
 	{ 61, 0.99, 0 }, // Happy: ^^ после отправки
-	{ 24, 0.83, 0 }, // Love: сердечки по клику
+	{ 24, 0.99, 0 }, // Love: сердечки по клику
 	{ 41, 0.83, 0 }, // Held: «!» когда схватили
 	{ 87, 0.80, 0 }, // Fall: спирали в глазах в полёте
 	{ 71, 0.81, 0 }, // Shake: трясётся после падения
@@ -90,27 +99,36 @@ public:
 	}
 
 	void ensure(not_null<Main::Session*> session) {
-		if (_session == session && (_requestId || !_docs.empty())) {
+		if (_session.get() != session.get()) {
+			_docs.clear();
+			_requestId = 0;
+			_retryAt = 0;
+			_session = base::make_weak(session);
+		}
+		if (_requestId || !_docs.empty() || crl::now() < _retryAt) {
 			return;
 		}
-		if (_session != session) {
-			_docs.clear();
-			_session = session;
-		}
+		// The watchdog can retry an empty or failed pack without flooding Telegram.
+		_retryAt = crl::now() + 5000;
+		const auto owner = _session;
 		_requestId = session->api().request(MTPmessages_GetStickerSet(
 			MTP_inputStickerSetShortName(MTP_string(QString(kPackName))),
 			MTP_int(0)
 		)).done([=](const MTPmessages_StickerSet &set) {
+			if (!owner || owner.get() != _session.get()) {
+				return;
+			}
 			_requestId = 0;
 			set.match([&](const MTPDmessages_stickerSet &data) {
-				_docs.clear();
 				for (const auto &doc : data.vdocuments().v) {
-					_docs.push_back(_session->data().processDocument(doc));
+					_docs.push_back(owner->data().processDocument(doc));
 				}
 				_updated.fire({});
 			}, [](const auto &) {});
 		}).fail([=] {
-			_requestId = 0;
+			if (owner && owner.get() == _session.get()) {
+				_requestId = 0;
+			}
 		}).send();
 	}
 
@@ -118,7 +136,7 @@ public:
 		return _docs;
 	}
 	[[nodiscard]] Main::Session *session() const {
-		return _session;
+		return _session.get();
 	}
 	[[nodiscard]] rpl::producer<> updated() const {
 		return _updated.events();
@@ -131,8 +149,9 @@ public:
 	}
 
 private:
-	Main::Session *_session = nullptr;
+	base::weak_ptr<Main::Session> _session;
 	mtpRequestId _requestId = 0;
+	crl::time _retryAt = 0;
 	std::vector<not_null<DocumentData*>> _docs;
 	rpl::event_stream<> _updated;
 
@@ -143,11 +162,13 @@ public:
 	explicit Clawd(Host host);
 
 	void act(const QString &action);
+	void hop(Role role);
 
 private:
 	enum class Mode {
 		Ground,
 		Air,
+		Hop,
 		Held,
 	};
 
@@ -167,6 +188,7 @@ private:
 	[[nodiscard]] int size() const;
 	[[nodiscard]] QRectF petRect() const;
 	[[nodiscard]] QRectF bodyRect() const;
+	[[nodiscard]] QTransform hopTransform() const;
 	[[nodiscard]] Role shownRole();
 	[[nodiscard]] float64 groundY() const;
 	[[nodiscard]] float64 ceilingY() const;
@@ -192,6 +214,11 @@ private:
 	crl::time _lastHop = 0;
 	crl::time _chaseUntil = 0;
 	crl::time _last = 0;
+	crl::time _hopStart = 0;
+	QPointF _hopFrom;
+	float64 _hopOffset = 0.;
+	bool _hopFlip = false;
+	float64 _hopAngle = 0.;
 	float64 _x = -1.;
 	float64 _y = 0.;
 	float64 _vx = 0.;
@@ -242,6 +269,7 @@ Clawd::Clawd(Host host)
 	Pack::Instance().ensure(_host.session);
 	Pack::Instance().updated() | rpl::on_next([=] {
 		refreshEmoji();
+		watchdog();
 	}, _lifetime);
 	refreshEmoji();
 
@@ -265,11 +293,7 @@ Clawd::Clawd(Host host)
 			|| item->history() != _host.history()) {
 			return;
 		}
-		wake();
-		if (_mode != Mode::Held) {
-			setRole(Role::Happy, 1800);
-			jump(Px(260));
-		}
+		hop(Role::Happy);
 	}, _lifetime);
 
 	_watchdog.callEach(400);
@@ -291,15 +315,15 @@ float64 Clawd::groundY() const {
 float64 Clawd::ceilingY() const {
 	// Не выше видимой ленты: под шапку и закреп не залезает.
 	const auto area = _host.area ? _host.area() : QRect();
-	return (area.isEmpty() ? 0 : area.top()) + size() * 0.6;
+	return std::min(groundY(), (area.isEmpty() ? 0 : area.top()) + size() * 0.6);
 }
 
 float64 Clawd::minX() const {
-	return _bubble.left() + Px(14) + size() / 2.;
+	return std::min(_bubble.left() + Px(14) + size() / 2., double(_bubble.center().x()));
 }
 
 float64 Clawd::maxX() const {
-	return _bubble.right() - Px(14) - size() / 2.;
+	return std::max(_bubble.right() - Px(14) - size() / 2., double(_bubble.center().x()));
 }
 
 QRectF Clawd::petRect() const {
@@ -316,6 +340,17 @@ QRectF Clawd::bodyRect() const {
 	// Тело без пустых полей кадра: ловит мышь и не заходит на баббл.
 	const auto s = size();
 	return QRectF(_x - s * 0.4, _y - s * 0.55, s * 0.8, s * 0.55);
+}
+
+QTransform Clawd::hopTransform() const {
+	if (_mode != Mode::Hop || !_hopAngle) {
+		return {};
+	}
+	const auto pivot = bodyRect().center();
+	return QTransform()
+		.translate(pivot.x(), pivot.y())
+		.rotate(_hopAngle)
+		.translate(-pivot.x(), -pivot.y());
 }
 
 Ui::Text::CustomEmoji *Clawd::emoji(Role role) {
@@ -362,11 +397,19 @@ void Clawd::refreshEmoji() {
 void Clawd::watchdog() {
 	const auto bubble = _host.bubble ? _host.bubble() : QRect();
 	const auto window = _host.parent->window();
-	const auto shown = !bubble.isEmpty()
+	const auto visible = !bubble.isEmpty()
 		&& _host.parent->isVisible()
-		&& !window->isMinimized()
-		&& !Pack::Instance().docs().empty();
+		&& !window->isMinimized();
+	auto &pack = Pack::Instance();
+	if (visible && QGuiApplication::applicationState() == Qt::ApplicationActive) {
+		pack.ensure(_host.session);
+	}
+	const auto shown = visible && pack.session() == _host.session
+		&& !pack.docs().empty();
 	if (!shown) {
+		if (_mode == Mode::Hop) {
+			land();
+		}
 		if (_animation.animating()) {
 			_animation.stop();
 		}
@@ -414,6 +457,30 @@ void Clawd::jump(float64 speed) {
 		_vx = 0.;
 	}
 	_vy = -speed;
+}
+
+void Clawd::hop(Role role) {
+	if (_pressed || !_animation.animating() || _x < 0. || !HopEnabled()
+		|| !_stage->isVisible() || !_host.bubble || _host.bubble().isEmpty()) {
+		return;
+	}
+	const auto sending = (role == Role::Happy);
+	const auto flip = sending && Rand01() < kSendFlipChance;
+	if (_mode != Mode::Hop || (flip && !_hopFlip)) {
+		wake();
+		_mode = Mode::Hop;
+		_thrown = false;
+		_hopStart = crl::now();
+		_hopFrom = QPointF(_x, _y);
+		_hopFlip = flip;
+		_hopAngle = 0.;
+		const auto distance = Px(flip ? 28 : 18);
+		_hopOffset = (_x < _bubble.center().x()) ? distance : -distance;
+		setRole(role, sending ? 1800 : 0);
+	} else if (sending && _role != Role::Happy) {
+		// Sending a reply and clearing its header share one hop.
+		setRole(Role::Happy, 1800);
+	}
 }
 
 void Clawd::land() {
@@ -467,13 +534,25 @@ void Clawd::think(crl::time now) {
 void Clawd::tick(crl::time now) {
 	const auto dt = _last ? std::min(now - _last, crl::time(50)) / 1000. : 0.;
 	_last = now;
+	const auto previousBubble = _bubble;
 	_bubble = _host.bubble ? _host.bubble() : QRect();
 	if (_bubble.isEmpty()) {
+		if (_mode == Mode::Hop) {
+			land();
+		}
 		return;
 	}
 	if (_x < 0.) {
 		_x = minX() + (maxX() - minX()) * 0.75;
 		_y = groundY();
+	} else if (!previousBubble.isEmpty() && previousBubble != _bubble) {
+		if (_mode == Mode::Air) {
+			_y += _bubble.top() - previousBubble.top();
+		}
+		_x = std::clamp(_x, minX(), maxX());
+		if (_targetX >= 0.) {
+			_targetX = std::clamp(_targetX, minX(), maxX());
+		}
 	}
 	if (_roleUntil && now >= _roleUntil) {
 		_roleUntil = 0;
@@ -486,6 +565,37 @@ void Clawd::tick(crl::time now) {
 
 	switch (_mode) {
 	case Mode::Held: break;
+	case Mode::Hop: {
+		const auto duration = _hopFlip ? kFlipDuration : kHopDuration;
+		const auto t = HopEnabled()
+			? std::clamp(float64(now - _hopStart) / duration, 0., 1.)
+			: 1.;
+		const auto landingX = std::clamp(
+			_hopFrom.x() + _hopOffset,
+			minX(),
+			maxX());
+		_x = std::lerp(_hopFrom.x(), landingX, t * (2. - t));
+		// A short lift leaves most of the hop to ease into the landing.
+		const auto apexAt = _hopFlip ? 0.5 : 0.25;
+		const auto lift = Px(_hopFlip ? 42 : 10);
+		const auto apexY = std::max(
+			(_hopFlip ? std::min(_hopFrom.y(), groundY()) : _hopFrom.y()) - lift,
+			ceilingY());
+		_y = (t < apexAt)
+			? std::lerp(_hopFrom.y(), apexY, anim::sineInOut(1., t / apexAt))
+			: std::lerp(apexY, groundY(), anim::sineInOut(
+				1.,
+				(t - apexAt) / (1. - apexAt)));
+		if (_hopFlip) {
+			// Turn in the air so the takeoff and landing stay upright.
+			const auto turn = std::clamp((t - 0.14) / 0.72, 0., 1.);
+			const auto degrees = (_hopOffset > 0.) ? 360. : -360.;
+			_hopAngle = (turn < 1.) ? anim::sineInOut(degrees, turn) : 0.;
+		}
+		if (t >= 1.) {
+			land();
+		}
+	} break;
 	case Mode::Ground: {
 		_y = groundY();
 		think(now);
@@ -558,7 +668,7 @@ void Clawd::tick(crl::time now) {
 
 	updateHit();
 	const auto margin = size() / 3;
-	auto dirty = petRect().toAlignedRect().marginsAdded(
+	const auto dirty = hopTransform().mapRect(petRect()).toAlignedRect().marginsAdded(
 		{ margin, margin, margin, margin });
 	_stage->update(_painted.united(dirty));
 	_painted = dirty;
@@ -567,7 +677,7 @@ void Clawd::tick(crl::time now) {
 void Clawd::updateHit() {
 	// Мышь ловит только тело, и никогда ниже края баббла: поле и его
 	// кнопки остаются кликабельными.
-	auto body = bodyRect().toAlignedRect();
+	auto body = hopTransform().mapRect(bodyRect()).toAlignedRect();
 	if (_mode != Mode::Held && !_pressed) {
 		body.setBottom(std::min(body.bottom(), _bubble.top() - 1));
 	}
@@ -594,6 +704,7 @@ void Clawd::paint(QPainter &p, QRect clip) {
 	const auto top = _y - frame.foot * s;
 	const auto pivot = bodyRect().center();
 	p.save();
+	p.setTransform(hopTransform(), true);
 	p.translate(pivot);
 	// Кадры набора не перерисовываем, только отражаем в сторону движения.
 	if (frame.facing != 0 && (_faceRight != (frame.facing > 0))) {
@@ -698,9 +809,7 @@ void Clawd::act(const QString &action) {
 		_nextThink = now;
 		setRole(Role::Stand);
 	} else if (action == u"sent"_q) {
-		wake();
-		setRole(Role::Happy, 1800);
-		jump(Px(260));
+		hop(Role::Happy);
 	} else if (action == u"chase"_q) {
 		wake();
 		_chaseUntil = now + 4000;
@@ -826,6 +935,14 @@ void Attach(Host host) {
 		});
 		Alive()[parent.get()] = holder->clawd.get();
 	}, parent->lifetime());
+}
+
+void ReplyClosed(not_null<Ui::RpWidget*> parent) {
+	const auto &alive = Alive();
+	const auto i = alive.find(parent.get());
+	if (i != alive.end()) {
+		i->second->hop(Role::Fall);
+	}
 }
 
 bool DebugCommand(const QString &cmd, not_null<Main::Session*> session) {

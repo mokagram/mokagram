@@ -9,11 +9,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/lang/mokagram_lang.h"
 #include "ui/text/text_options.h"
+#include "info/profile/info_profile_style.h"
 
 #include "api/api_blocked_peers.h"
 #include "api/api_chat_participants.h"
 #include "api/api_credits.h"
 #include "api/api_peer_colors.h"
+#include "api/api_news_feed.h"
 #include "api/api_report.h"
 #include "api/api_statistics.h"
 #include "apiwrap.h"
@@ -42,8 +44,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/peers/edit_peer_info_box.h"
 #include "boxes/peers/invite_to_bot_box.h"
 #include "boxes/peers/verify_peers_box.h"
-#include "boxes/choose_filter_box.h"
-#include "boxes/peer_list_box.h"
 #include "boxes/report_messages_box.h"
 #include "boxes/share_box.h"
 #include "boxes/star_gift_box.h"
@@ -121,16 +121,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/popup_menu.h"
-#include "ui/widgets/shadow.h"
 #include "ui/wrap/padding_wrap.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
 #include "ui/ui_utility.h"
-#include "ui/vertical_list.h"
 #include "window/window_controller.h" // Window::Controller::show.
 #include "window/window_peer_menu.h"
+#include "window/window_peer_menu_contact.h"
 #include "window/window_separate_id.h"
 #include "window/window_session_controller.h"
 
@@ -151,6 +150,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Info {
 namespace Profile {
 namespace {
+
+[[nodiscard]] QMargins ProfileDetailPadding(QMargins material) {
+	if (!Mokagram::Appearance::UseMaterial3()) {
+		material.setTop(style::ConvertScale(9));
+		material.setBottom(style::ConvertScale(7));
+	}
+	return material;
+}
+
+
 
 constexpr auto kDay = Data::WorkingInterval::kDay;
 constexpr auto kPeerIdLinkIndex = uint16(1);
@@ -518,7 +527,7 @@ void SetupAboutPeerIdDrag(
 			parent,
 			rpl::single(QString()),
 			st::infoHoursOuter),
-		st::infoProfileLabeledPadding - st::infoHoursOuterMargin);
+		ProfileDetailPadding(st::infoProfileLabeledPadding) - st::infoHoursOuterMargin);
 	const auto button = result->entity();
 	button->setTextTransform(Ui::RoundButtonTextTransform::ToUpper);
 	const auto inner = Ui::CreateChild<Ui::VerticalLayout>(button);
@@ -923,7 +932,7 @@ void DeleteContactNote(
 		rpl::duplicate(notesText),
 		st::infoLabel,
 		st::infoLabeled,
-		st::infoProfileLabeledPadding);
+		ProfileDetailPadding(st::infoProfileLabeledPadding));
 
 	std::move(
 		notesText
@@ -1006,7 +1015,7 @@ void DeleteContactNote(
 			parent,
 			rpl::single(QString()),
 			st::infoHoursOuter),
-		st::infoProfileLabeledPadding - st::infoHoursOuterMargin);
+		ProfileDetailPadding(st::infoProfileLabeledPadding) - st::infoHoursOuterMargin);
 	result->setDuration(st::infoSlideDuration);
 	const auto button = result->entity();
 	button->setTextTransform(Ui::RoundButtonTextTransform::ToUpper);
@@ -1111,7 +1120,7 @@ auto AddActionButton(
 		ToggleOn &&toggleOn,
 		Callback &&callback,
 		const style::icon *icon,
-		const style::SettingsButton &st = st::infoSharedMediaButton) {
+		const style::SettingsButton &st = Info::Profile::ProfileRowStyle()) {
 	auto result = parent->add(object_ptr<Ui::SlideWrap<Ui::SettingsButton>>(
 		parent,
 		object_ptr<Profile::CardButton>(
@@ -1129,7 +1138,7 @@ auto AddActionButton(
 		object_ptr<Profile::FloatingIcon>(
 			result,
 			*icon,
-			st::infoSharedMediaButtonIconPosition);
+			Info::Profile::ProfileRowIconPosition());
 	}
 	return result;
 };
@@ -1146,7 +1155,7 @@ auto AddMainButton(
 		Ui::MultiSlideTracker *buttonTracker = nullptr,
 		const style::icon *icon = nullptr) {
 	static const auto withIcon = [] {
-		auto result = st::infoSharedMediaButton;
+		auto result = Info::Profile::ProfileRowStyle();
 		result.textFg = st::lightButtonFg;
 		result.textFgOver = st::lightButtonFgOver;
 		return result;
@@ -1160,13 +1169,25 @@ auto AddMainButton(
 			withIcon.padding.bottom());
 		return result;
 	}();
+	static const auto classic = [] {
+		auto result = st::infoMainButton;
+		result.padding.setTop(style::ConvertScale(10));
+		result.padding.setBottom(style::ConvertScale(8));
+		result.iconLeft = style::ConvertScale(22);
+		return result;
+	}();
+	const auto material = Mokagram::Appearance::UseMaterial3();
+	auto label = std::move(text) | rpl::type_erased;
+	if (!material) {
+		label = std::move(label) | rpl::map(tr::upper) | rpl::type_erased;
+	}
 	const auto button = AddActionButton(
 		parent,
-		std::move(text),
+		std::move(label),
 		std::move(toggleOn),
 		std::move(callback),
-		icon,
-		icon ? withIcon : plain);
+		material ? icon : nullptr,
+		material ? (icon ? withIcon : plain) : classic);
 	if (tracker) {
 		tracker->track(button);
 	}
@@ -1256,7 +1277,7 @@ rpl::producer<CreditsAmount> AddCurrencyAction(
 			[=] { done(currencyLoad->data().currentBalance); },
 			*currencyLoadLifetime);
 	}
-	const auto &st = st::infoSharedMediaButton;
+	const auto &st = Info::Profile::ProfileRowStyle();
 	const auto button = wrapButton->entity();
 	const auto name = Ui::CreateChild<Ui::FlatLabel>(button, st.rightLabel);
 	const auto icon = state->helper.paletteDependent({ .factory = [=] {
@@ -1332,7 +1353,7 @@ rpl::producer<CreditsAmount> AddCreditsAction(
 			state->balance = data.balance;
 		});
 	}
-	const auto &st = st::infoSharedMediaButton;
+	const auto &st = Info::Profile::ProfileRowStyle();
 	const auto button = wrapButton->entity();
 	const auto name = Ui::CreateChild<Ui::FlatLabel>(button, st.rightLabel);
 
@@ -1391,15 +1412,26 @@ public:
 					| Data::PeerUpdate::Flag::ColorProfile) | rpl::to_empty
 		) | rpl::on_next([=] {
 			_collectible = user->emojiStatusId().collectible;
+			_profileEdge.reset();
+			_profileCenter.reset();
 			if (_collectible) {
-				_profileColor.reset();
-				updateCollectibleContrast();
+				_profileEdge = _collectible->edgeColor;
+				_profileCenter = _collectible->centerColor;
+				// The listening card uses the same text color as the profile header.
+				_profileInk = _collectible->textColor.isValid()
+					? _collectible->textColor
+					: QColor(Qt::white);
+				_profileInkNeedsBacking = false;
 			} else {
 				const auto colors = user->session().api().peerColors(
 				).colorProfileFor(user);
-				_profileColor = (colors && !colors->bg.empty())
-					? std::make_optional(colors->bg.front())
-					: std::nullopt;
+				if (colors && !colors->bg.empty()) {
+					_profileEdge = colors->bg.front();
+					if (colors->bg.size() > 1) {
+						_profileCenter = colors->bg[1];
+					}
+					updateCardInk(_profileCenter.value_or(*_profileEdge), *_profileEdge);
+				}
 			}
 			const auto patternId = (_collectible && _collectible->patternDocumentId)
 				? _collectible->patternDocumentId
@@ -1526,87 +1558,52 @@ private:
 		return AbstractButton::eventHook(e);
 	}
 
-	void updateCollectibleContrast() {
-		const auto &gift = *_collectible;
-		const auto &center = gift.centerColor;
-		const auto &edge = gift.edgeColor;
-		const auto &pattern = gift.patternColor.isValid() ? gift.patternColor : edge;
-		// Mokagram: bound the brightness of the gradient and the pattern together.
-		const auto brightest = QColor(
-			std::max({ center.red(), edge.red(), pattern.red() }),
-			std::max({ center.green(), edge.green(), pattern.green() }),
-			std::max({ center.blue(), edge.blue(), pattern.blue() }));
-		constexpr auto kTextContrast = 4.5;
-		const auto brightness = Ui::CountContrast(brightest, Qt::black);
-		_collectibleText = gift.textColor;
-		_collectibleShade = 0.;
-		if (Ui::CountContrast(_collectibleText, Qt::black)
-			< brightness * kTextContrast) {
-			_collectibleText = Qt::white;
-			const auto limit = Ui::CountContrast(Qt::white, Qt::black) / kTextContrast;
-			if (brightness > limit) {
-				auto low = 0.;
-				auto high = 1.;
-				for (auto i = 0; i != 8; ++i) {
-					const auto middle = (low + high) / 2.;
-					const auto shaded = Ui::BlendColors(brightest, Qt::black, middle);
-					if (Ui::CountContrast(shaded, Qt::black) > limit) {
-						low = middle;
-					} else {
-						high = middle;
-					}
-				}
-				_collectibleShade = high;
-			}
-		}
-		_collectiblePattern = Ui::BlendColors(pattern, Qt::black, _collectibleShade);
+	// Prefer a readable ink color over tinting the profile's actual palette.
+	void updateCardInk(QColor center, QColor edge) {
+		const auto bound = [&](auto pick) {
+			return QColor(
+				pick(center.red(), edge.red()),
+				pick(center.green(), edge.green()),
+				pick(center.blue(), edge.blue()));
+		};
+		const auto low = Ui::CountContrast(
+			bound([](int a, int b) { return std::min(a, b); }), Qt::black);
+		const auto high = Ui::CountContrast(
+			bound([](int a, int b) { return std::max(a, b); }), Qt::black);
+		const auto white = Ui::CountContrast(Qt::white, Qt::black);
+		constexpr auto kMinimum = 4.5;
+		const auto darkInk = low >= white / high;
+		_profileInk = QColor(darkInk ? Qt::black : Qt::white);
+		_profileInkNeedsBacking = std::max(low, white / high) < kMinimum;
 	}
 
 	void paintEvent(QPaintEvent *e) override {
-		auto p = Painter(this);
+		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
 		const auto padding = style::ConvertScale(16);
 		const auto gap = style::ConvertScale(12);
-		const auto surface = st::windowBgOver->c;
-		const auto edge = _collectible
-			? _collectible->edgeColor
-			: _profileColor
-			? Ui::BlendColors(surface, *_profileColor, 0.7)
-			: surface;
-		const auto lightSurface = !_collectible
-			&& Ui::CountContrast(edge, Qt::black) > Ui::CountContrast(edge, Qt::white);
-		const auto stateTint = lightSurface ? Qt::white : Qt::black;
+		const auto edge = _profileEdge.value_or(st::windowBgOver->c);
+		const auto primary = _profileEdge ? _profileInk : st::windowFg->c;
+		const auto stateTint = _profileEdge
+			&& Ui::CountContrast(primary, Qt::black) < Ui::CountContrast(primary, Qt::white)
+			? Qt::white
+			: Qt::black;
 		const auto stateOpacity = isDown() ? 0.16 : isOver() ? 0.08 : 0.;
-		const auto opacity = _collectible
-			? _collectibleShade + (1. - _collectibleShade) * stateOpacity
-			: stateOpacity;
 		const auto shade = [&](QColor color) {
-			return Ui::BlendColors(color, stateTint, opacity);
+			return Ui::BlendColors(color, stateTint, stateOpacity);
 		};
 		const auto background = shade(edge);
-		const auto primary = _collectible
-			? _collectibleText
-			: _profileColor
-			? QColor(lightSurface ? Qt::black : Qt::white)
-			: st::windowFg->c;
-		const auto muted = Ui::BlendColors(primary, background, 0.15);
-		const auto secondary = _collectible
-			? primary
-			: !_profileColor
-			? st::windowSubTextFg->c
-			: Ui::CountContrast(background, muted) >= 4.5
-			? muted
-			: primary;
+		const auto secondary = _profileEdge ? primary : st::windowSubTextFg->c;
 		const auto cardRadius = std::min(
 			Mokagram::BoxParts::CardRadius(),
 			std::min(width(), height()) / 2);
 		p.setPen(Qt::NoPen);
-		if (_collectible) {
-			// Mokagram: start the gift glow behind the cover and title.
+		if (_profileCenter) {
+			// Use the header's original edge and center colors, without a dark wash.
 			const auto centerX = isRightToLeft() ? 0.78 : 0.22;
 			auto gradient = QRadialGradient(QPointF(centerX, 0.5), 0.8);
 			gradient.setCoordinateMode(QGradient::ObjectMode);
-			gradient.setColorAt(0., shade(_collectible->centerColor));
+			gradient.setColorAt(0., shade(*_profileCenter));
 			gradient.setColorAt(1., background);
 			p.setBrush(gradient);
 		} else {
@@ -1614,8 +1611,8 @@ private:
 		}
 		p.drawRoundedRect(rect(), cardRadius, cardRadius);
 		// Mokagram: paint a muted profile pattern behind the track details.
-		const auto patternTint = _collectible
-			? _collectiblePattern
+		const auto patternTint = (_collectible && _collectible->patternColor.isValid())
+			? _collectible->patternColor
 			: Ui::BlendColors(edge, primary, 0.5);
 		paintPattern(p, cardRadius, patternTint);
 		const auto inset = style::ConvertScale(2);
@@ -1658,25 +1655,36 @@ private:
 		const auto textHeight = title->height
 			+ (both ? textGap + artist->height : 0);
 		const auto top = (height() - textHeight) / 2;
+		const auto titleText = title->elided(_track.title, available);
+		const auto artistText = both ? artist->elided(_subtitle, available) : QString();
+		if (_profileEdge && _profileInkNeedsBacking) {
+			const auto inset = style::ConvertScale(4);
+			const auto width = std::max(title->width(titleText), artist->width(artistText));
+			const auto textRect = myrtlrect(
+				left - inset, top - inset, width + 2 * inset, textHeight + 2 * inset);
+			p.setPen(Qt::NoPen);
+			p.setBrush(anim::with_alpha(QColor(
+				primary == QColor(Qt::black) ? Qt::white : Qt::black), 0.8));
+			p.drawRoundedRect(textRect, inset, inset);
+		}
 		p.setFont(title);
 		p.setPen(primary);
-		p.drawTextLeft(left, top, width(), title->elided(_track.title, available));
+		Ui::DrawTextLeft(p, left, top, width(), titleText);
 		if (both) {
 			p.setFont(artist);
 			p.setPen(secondary);
-			p.drawTextLeft(left, top + title->height + textGap, width(),
-				artist->elided(_subtitle, available));
+			Ui::DrawTextLeft(p, left, top + title->height + textGap, width(), artistText);
 		}
 	}
 
 	Mokagram::Music::Presence::Track _track;
 	QString _subtitle;
 	QImage _cover;
-	std::optional<QColor> _profileColor;
+	std::optional<QColor> _profileEdge;
+	std::optional<QColor> _profileCenter;
 	std::shared_ptr<Data::EmojiStatusCollectible> _collectible;
-	QColor _collectibleText;
-	QColor _collectiblePattern;
-	float64 _collectibleShade = 0.;
+	QColor _profileInk;
+	bool _profileInkNeedsBacking = false;
 	DocumentId _patternId = 0;
 	std::unique_ptr<Ui::Text::CustomEmoji> _patternEmoji;
 	QColor _patternTint;
@@ -1783,16 +1791,26 @@ Widget *AddCardWidget(Ui::VerticalBlocks blocks, object_ptr<Widget> widget) {
 void AddCardNote(
 		Ui::VerticalBlocks blocks,
 		Ui::VerticalBlocks::Text text,
-		Ui::Text::MarkedContext context = {}) {
+		Ui::Text::MarkedContext context = {},
+		bool verificationNote = false) {
 	static const auto centered = [] {
 		auto result = st::defaultDividerLabel.label;
 		result.align = style::al_top;
 		return result;
 	}();
+	static const auto verification = [] {
+		auto result = centered;
+		result.style.lineHeight = std::max(
+			result.style.font->height,
+			Ui::Emoji::GetCustomSizeNormal() + style::ConvertScale(4));
+		return result;
+	}();
 	const auto parent = blocks.layout();
 	auto content = object_ptr<Ui::VerticalLayout>(parent);
 	const auto label = content->add(
-		object_ptr<Ui::FlatLabel>(content.data(), centered),
+		object_ptr<Ui::FlatLabel>(
+			content.data(),
+			verificationNote ? verification : centered),
 		style::al_justify);
 	if (text.setup) {
 		text.setup(label);
@@ -2145,7 +2163,7 @@ BlockPart DetailsFiller::makeInfo() {
 			v::text::data &&label,
 			rpl::producer<TextWithEntities> &&text,
 			const style::FlatLabel &textSt = st::infoLabeled,
-			const style::margins &padding = st::infoProfileLabeledPadding,
+			const style::margins &padding = ProfileDetailPadding(st::infoProfileLabeledPadding),
 			const style::PopupMenu &stMenu = st::defaultPopupMenu) {
 		auto line = CreateTextWithLabel(
 			result,
@@ -2185,7 +2203,7 @@ BlockPart DetailsFiller::makeInfo() {
 			v::text::data &&label,
 			rpl::producer<TextWithEntities> &&text,
 			const style::FlatLabel &textSt = st::infoLabeled,
-			const style::margins &padding = st::infoProfileLabeledPadding,
+			const style::margins &padding = ProfileDetailPadding(st::infoProfileLabeledPadding),
 			const style::PopupMenu &stMenu = st::defaultPopupMenu) {
 		return addInfoLineGeneric(
 			std::move(label),
@@ -2198,7 +2216,7 @@ BlockPart DetailsFiller::makeInfo() {
 			v::text::data &&label,
 			rpl::producer<TextWithEntities> &&text,
 			const QString &contextCopyText,
-			const style::margins &padding = st::infoProfileLabeledPadding,
+			const style::margins &padding = ProfileDetailPadding(st::infoProfileLabeledPadding),
 			const style::PopupMenu &stMenu = st::defaultPopupMenu) {
 		auto result = addInfoLine(
 			std::move(label),
@@ -2319,7 +2337,7 @@ BlockPart DetailsFiller::makeInfo() {
 			tr::lng_info_mobile_label(),
 			PhoneWithSpoilerValue(user, PhoneOrHiddenValue(user)),
 			tr::lng_profile_copy_phone(tr::now),
-			st::infoProfileLabeledPadding,
+			ProfileDetailPadding(st::infoProfileLabeledPadding),
 			st::popupMenuWithIcons);
 		{
 			const auto phoneLabel = phoneLine.text;
@@ -2499,7 +2517,7 @@ BlockPart DetailsFiller::makeInfo() {
 					: tr::link(u, UsernameUrl(user, PrimaryUsername(user)));
 			}),
 			QString(),
-			st::infoProfileLabeledUsernamePadding);
+			ProfileDetailPadding(st::infoProfileLabeledUsernamePadding));
 		const auto callback = UsernamesLinkCallback(
 			_peer,
 			controller,
@@ -2858,7 +2876,7 @@ BlockPart DetailsFiller::makePersonalChannel(not_null<UserData*> user) {
 			std::move(text),
 			st::infoLabel,
 			st::infoLabeled,
-			st::infoProfilePersonalChannelPadding);
+			ProfileDetailPadding(st::infoProfilePersonalChannelPadding));
 		onlyChannelWrap->entity()->add(std::move(line.wrap));
 
 		line.text->setClickHandlerFilter([=](
@@ -3025,7 +3043,7 @@ BlockPart DetailsFiller::makePersonalChannel(not_null<UserData*> user) {
 			preview->resize(0, 2 * lineHeight);
 			preview->paintRequest(
 			) | rpl::on_next([=] {
-				auto p = Painter(preview);
+				auto p = QPainter(preview);
 				p.setPen(st::windowSubTextFg);
 				state->text.drawElided(p, 0, 0, preview->width(), 2);
 			}, preview->lifetime());
@@ -3245,11 +3263,11 @@ BlockPart DetailsFiller::makeBotPermissions(not_null<UserData*> user) {
 		object_ptr<Profile::CardButton>(
 			inner,
 			tr::lng_profile_bot_emoji_status_access(),
-			st::infoSharedMediaButton));
+			Info::Profile::ProfileRowStyle()));
 	object_ptr<Profile::FloatingIcon>(
 		emoji,
 		st::infoIconEmojiStatusAccess,
-		st::infoSharedMediaButtonIconPosition);
+		Info::Profile::ProfileRowIconPosition());
 
 	emoji->toggleOn(
 		rpl::single(bool(user->botInfo->canManageEmojiStatus))
@@ -3326,7 +3344,7 @@ void DetailsFiller::addBotVerify() {
 	}, {
 		.customEmojiFactory = peer->owner().customEmojiManager().factory(
 			Data::CustomEmojiManager::SizeTag::Normal),
-	});
+	}, true);
 }
 
 void DetailsFiller::addManagedBotFooter(not_null<UserData*> managerUser) {
@@ -3949,11 +3967,11 @@ void ActionsFiller::addFastButtonsMode(not_null<UserData*> user) {
 	const auto button = _wrap->add(object_ptr<Profile::CardButton>(
 		_wrap,
 		rpl::single(u"Fast buttons mode"_q),
-		st::infoSharedMediaButton));
+		Info::Profile::ProfileRowStyle()));
 	object_ptr<Info::Profile::FloatingIcon>(
 		button,
 		st::infoIconMediaBot,
-		st::infoSharedMediaButtonIconPosition);
+		Info::Profile::ProfileRowIconPosition());
 
 	button->toggleOn(bots->enabledValue(user));
 	button->toggledValue(
@@ -4142,15 +4160,30 @@ void ActionsFiller::addLeaveChannelAction(not_null<ChannelData*> channel) {
 
 void ActionsFiller::addJoinChannelAction(
 		not_null<ChannelData*> channel) {
-	using namespace rpl::mappers;
-	auto joinVisible = AmInChannelValue(channel)
-		| rpl::map(!_1)
+	auto newsMode = Api::NewsAvailableValue(&channel->session())
+		| rpl::map([=](bool available) {
+			return available && channel->isBroadcast();
+		})
 		| rpl::start_spawning(_wrap->lifetime());
+	auto joinVisible = rpl::combine(
+		AmInChannelValue(channel),
+		rpl::duplicate(newsMode)
+	) | rpl::map([=](bool amIn, bool news) {
+		return news ? !channel->amParticipant() : !amIn;
+	}) | rpl::start_spawning(_wrap->lifetime());
 	AddActionButton(
 		_wrap,
-		tr::lng_profile_join_channel(),
+		rpl::conditional(
+			std::move(newsMode),
+			tr::lng_channel_add_to_news(),
+			tr::lng_profile_join_channel()),
 		rpl::duplicate(joinVisible),
-		[=] { channel->session().api().joinChannel(channel); },
+		[=] {
+			using Mode = ApiWrap::JoinChannelMode;
+			channel->session().api().joinChannel(
+				channel,
+				channel->isBroadcast() ? Mode::News : Mode::Chats);
+		},
 		&st::infoIconAddMember);
 	_wrap->add(object_ptr<Ui::SlideWrap<Ui::FixedHeightWidget>>(
 		_wrap,
@@ -4398,7 +4431,7 @@ object_ptr<Ui::RpWidget> SetupChannelMembersAndManage(
 			anim::type::normal);
 		balanceWrap->finishAnimating();
 
-		const auto &st = st::infoSharedMediaButton;
+		const auto &st = Info::Profile::ProfileRowStyle();
 
 		auto customEmojiFactory = [height = st.style.font->height,
 				font = st.rightLabel.style.font,

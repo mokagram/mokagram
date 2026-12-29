@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/profile/info_profile_balance_pill.h"
 
+#include "wallet/wallet_content.h"
+
 #include "data/data_changes.h"
 #include "data/data_user.h"
 #include "data/data_user_wallet_card.h"
@@ -80,6 +82,9 @@ BalancePill::BalancePill(
 		}) | rpl::distinct_until_changed()
 	) | rpl::on_next([=](const QString &label, int64 balance) {
 		setContent(label, balance);
+		if (balance > 0 && !user->isSelf()) {
+			Wallet::PrefetchPublicCardArtwork(peerToUser(user->id).bare);
+		}
 	}, lifetime());
 }
 

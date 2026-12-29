@@ -7,9 +7,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/message_field.h"
 
-#include "base/qt/qt_common_adapters.h"
-#include "base/event_filter.h"
-#include "base/qthelp_regex.h"
 #include "base/qthelp_url.h"
 #include "base/unixtime.h"
 #include "chat_helpers/emoji_suggestions_widget.h"
@@ -35,12 +32,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "settings/settings_common.h"
 #include "ui/boxes/calendar_box.h"
 #include "ui/boxes/choose_date_time.h"
+#include "ui/chat/attach/attach_prepare.h"
 #include "ui/chat/chat_style.h"
 #include "ui/layers/generic_box.h"
 #include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
-#include "ui/widgets/popup_menu.h"
 #include "ui/widgets/shadow.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/basic_click_handlers.h"
@@ -745,7 +742,6 @@ void InitSpellchecker(
 		std::shared_ptr<Main::SessionShow> show,
 		not_null<Ui::InputField*> field,
 		bool skipDictionariesManager) {
-#ifndef TDESKTOP_DISABLE_SPELLCHECK
 	using namespace Spellchecker;
 	const auto session = &show->session();
 	const auto menuItem = skipDictionariesManager
@@ -760,11 +756,13 @@ void InitSpellchecker(
 		field.get(),
 		Core::App().settings().spellcheckerEnabledValue(),
 		menuItem);
-#endif // TDESKTOP_DISABLE_SPELLCHECK
 }
 
 bool HasSendText(not_null<const Ui::InputField*> field) {
-	const auto &text = field->getTextWithTags().text;
+	return HasSendText(field->getTextWithTags().text);
+}
+
+bool HasSendText(const QString &text) {
 	for (const auto &ch : text) {
 		const auto code = ch.unicode();
 		if (!IsTrimmed(ch) && !IsReplacedBySpace(code)) {
@@ -942,6 +940,60 @@ TextWithEntities PreventInlineBotQuery(TextWithEntities text) {
 		return tr::marked(u" "_q).append(std::move(text));
 	}
 	return text;
+}
+
+TextWithTags JoinDraftTexts(
+		const TextWithTags &first,
+		const TextWithTags &second) {
+	if (second.text.isEmpty()) {
+		return first;
+	}
+	const auto convert = [](const TextWithTags &text) {
+		return TextWithEntities{
+			text.text,
+			TextUtilities::ConvertTextTagsToEntities(text.tags)
+		};
+	};
+	auto text = convert(first);
+	if (!text.text.isEmpty() && !text.text.back().isSpace()) {
+		text.append(u" "_q);
+	}
+	text.append(convert(second));
+	text = PreventInlineBotQuery(std::move(text));
+	return {
+		text.text,
+		TextUtilities::ConvertEntitiesToTextTags(text.entities)
+	};
+}
+
+bool RestoreFieldText(
+		not_null<Ui::InputField*> field,
+		const TextWithTags &text,
+		int anchor,
+		int position,
+		const QString &insertOnCancel,
+		const TextWithTags &arrived) {
+	const auto insert = Ui::InsertTextOnImageCancel(insertOnCancel);
+	if (text.text.isEmpty() && !insert) {
+		return false;
+	}
+	field->setTextWithTags(text);
+	auto cursor = field->textCursor();
+	cursor.setPosition(anchor);
+	if (position != anchor) {
+		cursor.setPosition(position, QTextCursor::KeepAnchor);
+	}
+	field->setTextCursor(cursor);
+	if (insert) {
+		field->textCursor().insertText(insertOnCancel);
+	}
+	if (!arrived.text.isEmpty()) {
+		auto restored = MessageCursor(field);
+		field->setTextWithTags(
+			JoinDraftTexts(field->getTextWithTags(), arrived));
+		restored.applyTo(field);
+	}
+	return true;
 }
 
 AutocompleteQuery ParseMentionHashtagBotCommandQuery(
@@ -1268,27 +1320,16 @@ base::unique_qptr<Ui::RpWidget> CreateDisabledFieldView(
 
 	const auto &st = st::historyComposeField;
 
-	const auto metrics = QFontMetricsF(st.style.font->f);
-	const auto realAscent = int(base::SafeRound(metrics.ascent()));
-	const auto ascentAdd = st.style.font->ascent - realAscent;
-	const auto customFontMarginTop = ascentAdd;
-	const auto leading = std::max(metrics.leading(), qreal(0.0));
-	const auto adjustment = (metrics.ascent() + leading)
-		- ((st.style.font->height * 4) / 5);
-	const auto placeholderCustomFontSkip = int(base::SafeRound(-adjustment));
-
-	const auto margins = st.textMargins
-		+ st.placeholderMargins
-		+ QMargins(0, style::ConvertScale(4)
-			+ placeholderCustomFontSkip
-			+ customFontMarginTop, 0, 0);
-
-	raw->widthValue(
-	) | rpl::on_next([=](int width) {
-		const auto available = width - margins.left() - margins.right();
+	const auto margins = st.textMargins + st.placeholderMargins;
+	raw->sizeValue(
+	) | rpl::on_next([=](QSize size) {
+		const auto available = size.width() - margins.left() - margins.right();
 		const auto skip = st::historySendDisabledIconSkip;
 		label->resizeToWidth(available - skip);
-		label->moveToLeft(margins.left() + skip, margins.top(), width);
+		label->moveToLeft(
+			margins.left() + skip,
+			(size.height() - label->height()) / 2,
+			size.width());
 	}, label->lifetime());
 	raw->paintRequest(
 	) | rpl::on_next([=] {
@@ -1297,7 +1338,7 @@ base::unique_qptr<Ui::RpWidget> CreateDisabledFieldView(
 		icon.paint(
 			p,
 			margins.left() + st::historySendDisabledPosition.x(),
-			margins.top() + st::historySendDisabledPosition.y(),
+			(raw->height() - icon.height()) / 2,
 			raw->width());
 	}, raw->lifetime());
 	using WeakToast = base::weak_ptr<Ui::Toast::Instance>;

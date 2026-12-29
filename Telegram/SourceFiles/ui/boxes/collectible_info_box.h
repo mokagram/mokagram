@@ -30,7 +30,15 @@ struct CollectibleInfo {
 	QString currency;
 	QString url;
 	TimeId date = 0;
+	QString wallet;
+	std::optional<std::array<uint32, 4>> backdrop;
 };
+
+using UsernameState = rpl::variable<std::shared_ptr<CollectibleInfo>>;
+
+void LiveUsernameBox(
+	not_null<Ui::GenericBox*> box,
+	std::shared_ptr<UsernameState> state);
 
 void CollectibleInfoBox(not_null<Ui::GenericBox*> box, CollectibleInfo info);
 

@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/player/media_player_widget.h"
+#include "media/player/media_player_bar_style.h"
 #include "mokagram/music/mokagram_soundcloud.h"
 #include "mokagram/music/mokagram_music_ui.h"
 #include "mokagram/settings/mokagram_settings.h"
@@ -55,17 +56,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/player/media_player_instance.h"
 #include "media/player/media_player_volume_controller.h"
 #include "media/view/media_view_playback_progress.h"
-#include "platform/platform_specific.h"
-#include "storage/storage_account.h"
-#include "ui/effects/ripple_animation.h"
 #include "ui/text/format_song_document_name.h"
 #include "ui/text/format_values.h"
-#include "ui/widgets/menu/menu_action.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/continuous_sliders.h"
 #include "ui/widgets/dropdown_menu.h"
 #include "ui/widgets/labels.h"
-#include "ui/widgets/popup_menu.h"
 #include "ui/widgets/shadow.h"
 #include "ui/wrap/fade_wrap.h"
 #include "window/window_session_controller.h"
@@ -84,7 +80,7 @@ namespace {
 
 // Высота полосы с волной и её половина (середина волны лежит на границе плашки и шапки).
 [[nodiscard]] int WaveHeight() {
-	return st::mediaPlayerPlayback.fullWidth + style::ConvertScale(2);
+	return PlayerBarPlaybackStyle().fullWidth + style::ConvertScale(2);
 }
 [[nodiscard]] int WaveHalfHeight() {
 	return WaveHeight() / 2;
@@ -166,7 +162,7 @@ public:
 	}) {
 		Mokagram::Settings::BoolValue(u"player.expressive_seek"_q)
 		| rpl::on_next([=](bool enabled) {
-			_wavy = enabled;
+			_wavy = enabled && Ui::MokagramStyle::UseMaterial3();
 			if (!_wavy) {
 				_waveAnimation.stop();
 			}
@@ -292,8 +288,10 @@ Widget::Widget(
 , _nameLabel(this, st::mediaPlayerName)
 , _rightControls(this, object_ptr<Ui::RpWidget>(this))
 , _timeLabel(rightControls(), st::mediaPlayerTime)
-, _playPause(this, st::mediaPlayerPlayButton)
-, _volumeToggle(rightControls(), st::mediaPlayerVolumeToggle)
+, _playPause(this, Ui::MokagramStyle::UseMaterial3()
+	? st::mediaPlayerPlayButton
+	: st::mediaPlayerPlayButtonClassic)
+, _volumeToggle(rightControls(), PlayerBarVolumeStyle())
 , _repeatToggle(rightControls(), st::mediaPlayerRepeatButton)
 , _orderToggle(rightControls(), st::mediaPlayerOrderButton)
 , _lyricsToggle(rightControls())
@@ -301,7 +299,7 @@ Widget::Widget(
 , _speedToggle(rightControls(), st::mediaPlayerSpeedButton)
 , _close(this, st::mediaPlayerClose)
 , _shadow(this)
-, _playbackSlider(object_ptr<WavySlider>(this, st::mediaPlayerPlayback))
+, _playbackSlider(object_ptr<WavySlider>(this, PlayerBarPlaybackStyle()))
 , _volume(std::in_place, dropdownsParent.get())
 , _playbackProgress(std::make_unique<View::PlaybackProgress>())
 , _orderController(
@@ -334,7 +332,7 @@ Widget::Widget(
 
 	setAttribute(Qt::WA_OpaquePaintEvent);
 	setMouseTracking(true);
-	resize(width(), st::mediaPlayerHeight + st::lineWidth);
+	resize(width(), PlayerBarHeight() + st::lineWidth);
 	Mokagram::Music::CoversChanged(
 	) | rpl::on_next([=] {
 		update();
@@ -625,10 +623,11 @@ void Widget::setupRightControls() {
 void Widget::updateVolumeToggleIcon() {
 	_volumeToggle->setIconOverride([] {
 		const auto volume = Core::App().settings().songVolume();
+		const auto material = Ui::MokagramStyle::UseMaterial3();
 		return (volume == 0.)
-			? &st::mediaPlayerVolumeIcon0
+			? (material ? &st::mediaPlayerVolumeIcon0 : &st::mediaPlayerVolumeIcon0Classic)
 			: (volume < 0.66)
-			? &st::mediaPlayerVolumeIcon1
+			? (material ? &st::mediaPlayerVolumeIcon1 : &st::mediaPlayerVolumeIcon1Classic)
 			: nullptr;
 	}());
 }
@@ -733,63 +732,109 @@ void Widget::handleSeekFinished(float64 progress) {
 }
 
 void Widget::resizeEvent(QResizeEvent *e) {
-	updateControlsGeometry();
 	_narrow = (width() < st::mediaPlayerWideWidth);
-	updateControlsWrapVisibility();
+	updateControlsGeometry();
 }
 
 void Widget::updateControlsGeometry() {
-	_close->moveToRight(st::mediaPlayerCloseRight, st::mediaPlayerPlayTop);
-	auto right = 0;
-	if (hasPlaybackSpeedControl()) {
-		_speedToggle->moveToRight(right, 0); right += _speedToggle->width();
-	}
-	if (_type == AudioMsgId::Type::Song) {
-		_repeatToggle->moveToRight(right, 0); right += _repeatToggle->width();
-		_orderToggle->moveToRight(right, 0); right += _orderToggle->width();
-	}
-	_volumeToggle->moveToRight(right, 0); right += _volumeToggle->width();
-	if (_type == AudioMsgId::Type::Song) {
-		_lyricsToggle->moveToRight(right, 0); right += _lyricsToggle->width();
-		_fullscreenToggle->moveToRight(right, 0); right += _fullscreenToggle->width();
-	}
-
-	updateControlsWrapGeometry();
-
 	updatePlayPrevNextPositions();
 
 	// Волнистой линии нужна высота под амплитуду, но не настолько, чтобы заходить на обложку.
-	const auto sliderHeight = WaveHeight();
+	const auto sliderHeight = Ui::MokagramStyle::UseMaterial3()
+		? WaveHeight()
+		: PlayerBarPlaybackStyle().fullWidth;
 	_playbackSlider->setGeometry(
 		0,
 		height() - sliderHeight,
 		width(),
 		sliderHeight);
-
-	updateDropdownsGeometry();
 }
 
 void Widget::updateControlsWrapGeometry() {
-	const auto fade = st::mediaPlayerControlsFade.width();
-	const auto controls = getTimeRight() + _timeLabel->width() + fade;
+	// Mokagram: use a second row when the controls and metadata cannot share one.
+	const auto song = (_type == AudioMsgId::Type::Song);
+	const auto compact = compactSong();
+	const auto closeTop = compact
+		? (compactSongControlsTop() - _close->height()) / 2
+		: PlayerBarPlayTop();
+	const auto closeRight = st::mediaPlayerCloseRight + _close->width();
+	_close->moveToRight(st::mediaPlayerCloseRight, closeTop);
+
+	const auto padding = st::mediaPlayerPadding;
+	const auto available = compact
+		? width() - 2 * padding - buttonsBlockWidth()
+		: 0;
+	auto shown = std::array<Ui::RpWidget*, 6>();
+	auto count = 0;
+	auto right = 0;
+	const auto place = [&](not_null<Ui::RpWidget*> button, bool enabled) {
+		const auto fits = enabled && (!compact || right + button->width() <= available);
+		button->setVisible(fits);
+		if (fits) {
+			shown[count++] = button.get();
+			right += button->width();
+		}
+	};
+	place(_speedToggle, hasPlaybackSpeedControl());
+	place(_repeatToggle, song);
+	if (compact) {
+		place(_fullscreenToggle, song);
+		place(_lyricsToggle, song);
+		place(_orderToggle, song);
+		place(_volumeToggle, true);
+	} else {
+		place(_orderToggle, song);
+		place(_volumeToggle, true);
+		place(_lyricsToggle, song);
+		place(_fullscreenToggle, song);
+	}
+
+	const auto controls = right + (compact ? 0
+		: padding + _timeLabel->width() + st::mediaPlayerControlsFade.width());
 	rightControls()->resize(controls, _repeatToggle->height());
-	_rightControls->move(
-		width() - st::mediaPlayerCloseRight - _close->width() - controls,
-		st::mediaPlayerPlayTop);
+	_rightControls->resize(controls, _repeatToggle->height());
+	auto offset = 0;
+	for (auto i = 0; i != count; ++i) {
+		shown[i]->moveToRight(offset, 0);
+		offset += shown[i]->width();
+	}
+	const auto inset = compact
+		? width() - songButtonsLeft() - buttonsBlockWidth() - controls
+		: closeRight;
+	_rightControls->moveToRight(inset, compact
+		? compactSongControlsTop() + (_playPause->height() - _repeatToggle->height()) / 2
+		: PlayerBarPlayTop());
+	const auto timeParent = compact
+		? static_cast<Ui::RpWidget*>(this)
+		: rightControls().get();
+	if (_timeLabel->parentWidget() != timeParent) {
+		_timeLabel->setParent(timeParent);
+		_timeLabel->show();
+	}
+	_timeLabel->moveToRight(
+		compact ? closeRight + padding : right + padding,
+		compact
+			? (compactSongControlsTop() - _timeLabel->height()) / 2
+			: PlayerBarNameTop() - PlayerBarPlayTop() - st::mediaPlayerTime.font->ascent);
+	updateControlsWrapVisibility();
+	updateDropdownsGeometry();
 }
 
 void Widget::updateControlsWrapVisibility() {
 	_rightControls->toggle(
-		_over || !_narrow,
+		compactSong() || _over || !_narrow,
 		isHidden() ? anim::type::instant : anim::type::normal);
 }
 
 void Widget::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
 	auto fill = e->rect().intersected(
-		QRect(0, 0, width(), st::mediaPlayerHeight + st::lineWidth));
+		QRect(0, 0, width(), PlayerBarHeight() + st::lineWidth));
 	if (!fill.isEmpty()) {
 		p.fillRect(fill, st::mediaPlayerBg);
+	}
+	if (!Ui::MokagramStyle::UseMaterial3()) {
+		return;
 	}
 	if (_type == AudioMsgId::Type::Song) {
 		// Нижняя половина полосы волны закрашена цветом шапки под плашкой:
@@ -807,15 +852,11 @@ void Widget::paintEvent(QPaintEvent *e) {
 	}
 	// Mokagram: обложка слева.
 	if (_type == AudioMsgId::Type::Song) {
-		const auto size = 52;
-		const auto art = QRect(
-			14,
-			(st::mediaPlayerHeight - size) / 2,
-			size,
-			size);
+		const auto art = songCoverRect();
 		auto hq = PainterHighQualityEnabler(p);
 		auto path = QPainterPath();
-		path.addRoundedRect(art, 12, 12);
+		const auto radius = style::ConvertScale(compactSong() ? 6 : 12);
+		path.addRoundedRect(art, radius, radius);
 		const auto current = instance()->current(AudioMsgId::Type::Song);
 		const auto cover = Mokagram::Music::CoverForPlayback(current);
 		const auto vinyl = Mokagram::Settings::Bool(u"player.vinyl"_q);
@@ -856,15 +897,22 @@ void Widget::paintEvent(QPaintEvent *e) {
 			st::menuIconSoundOn.paintInCenter(p, art);
 		}
 		const auto name = SongNameForPlayback(current);
-		if (!name.performer.isEmpty()) {
+		const auto room = songTextWidth();
+		if (!name.performer.isEmpty() && room > 0) {
 			p.setFont(st::normalFont);
 			p.setPen(st::windowSubTextFg);
 			const auto left = getNameLeft();
-			const auto room = width() - left - getNameRight();
+			const auto compact = compactSong();
+			const auto top = compact
+				? compactSongTitleTop() + st::mediaPlayerName.style.font->height
+				: PlayerBarNameTop() - style::ConvertScale(4);
+			const auto textHeight = compact
+				? std::clamp(compactSongControlsTop() - top, 0, st::normalFont->height)
+				: style::ConvertScale(20);
 			p.drawText(
-				QRect(left, st::mediaPlayerNameTop - 4, std::max(room, 40), 20),
-				Qt::AlignLeft | Qt::AlignVCenter,
-				st::normalFont->elided(name.performer, std::max(room, 40)));
+				myrtlrect(left, top, room, textHeight),
+				Qt::AlignLeading | Qt::AlignVCenter,
+				st::normalFont->elided(name.performer, room));
 		}
 	} else if (const auto peer = voiceSender()) {
 		// Mokagram: аватарка отправителя вместо пустоты слева у голосовых.
@@ -873,7 +921,7 @@ void Widget::paintEvent(QPaintEvent *e) {
 			p,
 			_voiceUserpic,
 			14,
-			(st::mediaPlayerHeight - size) / 2,
+			(PlayerBarHeight() - size) / 2,
 			width(),
 			size);
 	}
@@ -956,18 +1004,11 @@ void Widget::mouseReleaseEvent(QMouseEvent *e) {
 	// Mokagram: клик по обложке открывает очередь и управление, по названию
 	// музыку с последним запросом.
 	if (_type == AudioMsgId::Type::Song) {
-		const auto cover = QRect(14, (st::mediaPlayerHeight - 52) / 2, 52, 52);
-		if (cover.contains(e->pos())) {
+		if (songCoverRect().contains(e->pos())) {
 			Mokagram::Music::ShowPlayerBox(_controller);
 			return;
 		}
-		const auto left = getNameLeft();
-		const auto labels = QRect(
-			left,
-			0,
-			width() - left - _rightControls->width() - _close->width(),
-			height() - st::mediaPlayerPlayback.fullWidth);
-		if (labels.contains(e->pos())) {
+		if (songLabelsRect().contains(e->pos())) {
 			Mokagram::Music::ShowMusicBox(_controller);
 			return;
 		}
@@ -991,12 +1032,16 @@ void Widget::mouseReleaseEvent(QMouseEvent *e) {
 }
 
 void Widget::updateOverLabelsState(QPoint pos) {
+	if (Ui::MokagramStyle::UseMaterial3() && _type == AudioMsgId::Type::Song) {
+		updateOverLabelsState(songLabelsRect().contains(pos));
+		return;
+	}
 	const auto left = getNameLeft();
 	const auto right = width()
 		- _rightControls->x()
 		- _rightControls->width()
 		+ getTimeRight();
-	const auto labels = myrtlrect(left, 0, width() - right - left, height() - st::mediaPlayerPlayback.fullWidth);
+	const auto labels = myrtlrect(left, 0, width() - right - left, height() - PlayerBarPlaybackStyle().fullWidth);
 	const auto over = labels.contains(pos);
 	updateOverLabelsState(over);
 }
@@ -1010,37 +1055,71 @@ void Widget::updateOverLabelsState(bool over) {
 	_togglePlaylistRequests.fire(over && (_type == AudioMsgId::Type::Song));
 }
 
+bool Widget::compactSong() const {
+	if (!Ui::MokagramStyle::UseMaterial3() || _type != AudioMsgId::Type::Song) {
+		return false;
+	}
+	const auto coverAndText = style::ConvertScale(14) * 2
+		+ style::ConvertScale(52) + style::ConvertScale(40);
+	const auto right = getTimeRight() + _timeLabel->width()
+		+ st::mediaPlayerCloseRight + _close->width();
+	return width() < coverAndText + buttonsBlockWidth() + right
+		+ 2 * style::ConvertScale(12);
+}
+
+int Widget::compactSongControlsTop() const {
+	return height() - WaveHeight() - _playPause->height();
+}
+
+int Widget::compactSongTitleTop() const {
+	const auto textHeight = st::mediaPlayerName.style.font->height + st::normalFont->height;
+	return std::max((compactSongControlsTop() - textHeight) / 2, style::ConvertScale(2));
+}
+
+QRect Widget::songCoverRect() const {
+	const auto compact = compactSong();
+	const auto size = style::ConvertScale(compact ? 26 : 52);
+	const auto height = compact ? compactSongControlsTop() : PlayerBarHeight();
+	const auto top = std::max((height - size) / 2, compact ? style::ConvertScale(3) : 0);
+	return myrtlrect(style::ConvertScale(14), top, size, size);
+}
+
+QRect Widget::songLabelsRect() const {
+	return myrtlrect(getNameLeft(), 0, songTextWidth(), compactSong()
+		? compactSongControlsTop()
+		: height() - PlayerBarPlaybackStyle().fullWidth);
+}
+
 int Widget::songTextWidth() const {
-	const auto fade = st::mediaPlayerControlsFade.width();
-	const auto controls = getTimeRight() + _timeLabel->width() + fade;
-	const auto available = width()
-		- getNameLeft()
-		- st::mediaPlayerCloseRight
-		- _close->width()
-		- controls
-		- buttonsBlockWidth()
-		- 12;
+	const auto left = getNameLeft();
+	const auto right = compactSong()
+		? width() - st::mediaPlayerCloseRight - _close->width()
+			- _timeLabel->width() - 2 * st::mediaPlayerPadding
+		: songButtonsLeft() - style::ConvertScale(12);
 	auto natural = _nameLabel->naturalWidth();
 	const auto name = SongNameForPlayback(_lastSongId);
 	natural = std::max(natural, st::normalFont->width(name.performer));
-	const auto beforeButtons = songButtonsLeft() - 12 - getNameLeft();
-	return std::clamp(
-		natural,
-		40,
-		std::max({ std::min(available, beforeButtons), 40 }));
+	return std::min(natural, std::max(right - left, 0));
 }
 
 int Widget::songButtonsLeft() const {
+	if (compactSong()) {
+		const auto controls = _rightControls->width();
+		const auto row = buttonsBlockWidth() + controls
+			- (controls ? 0 : st::mediaPlayerPadding);
+		return std::max((width() - row) / 2, st::mediaPlayerPadding);
+	}
 	// Mokagram: по центру между названием и таймером.
 	// Не зависит от ширины названия, чтобы кнопки не прыгали между треками.
 	const auto textStart = getNameLeft();
-	const auto controlsLeft = _rightControls->x()
-		+ _timeLabel->x()
-		- 12;
+	const auto gap = style::ConvertScale(12);
+	const auto textMinimum = style::ConvertScale(40);
+	const auto controlsLeft = width() - st::mediaPlayerCloseRight - _close->width()
+		- getTimeRight() - _timeLabel->width() - gap;
 	const auto block = buttonsBlockWidth() - st::mediaPlayerPadding;
-	return textStart + 40 + std::max(
-		12,
-		(controlsLeft - textStart - 40 - block) / 2);
+	return textStart + textMinimum + std::max(
+		gap,
+		(controlsLeft - textStart - textMinimum - block) / 2);
 }
 
 int Widget::buttonsBlockWidth() const {
@@ -1056,17 +1135,22 @@ int Widget::buttonsBlockWidth() const {
 }
 
 void Widget::updatePlayPrevNextPositions() {
-	movePlayPrevNext();
 	updateLabelsGeometry();
+	if (_type != AudioMsgId::Type::Song) {
+		movePlayPrevNext();
+	}
 }
 
 void Widget::movePlayPrevNext() {
 	const auto song = (_type == AudioMsgId::Type::Song);
 	// Mokagram: у песен кнопки справа, название рядом с обложкой.
-	auto left = song
-		? songButtonsLeft()
-		: st::mediaPlayerPlayLeft;
-	auto top = (st::mediaPlayerHeight - _playPause->height()) / 2;
+	const auto material = Ui::MokagramStyle::UseMaterial3();
+	auto left = material && song ? songButtonsLeft() : PlayerBarPlayLeft();
+	const auto top = !material
+		? PlayerBarPlayTop()
+		: (compactSong()
+			? compactSongControlsTop()
+			: (PlayerBarHeight() - _playPause->height()) / 2);
 	if (_previousTrack) {
 		_previousTrack->moveToLeft(left, top); left += _previousTrack->width() + st::mediaPlayerPlaySkip;
 		_playPause->moveToLeft(left, top); left += _playPause->width() + st::mediaPlayerPlaySkip;
@@ -1077,10 +1161,11 @@ void Widget::movePlayPrevNext() {
 }
 
 int Widget::getNameLeft() const {
-	if (_type == AudioMsgId::Type::Song) {
-		return 14 + 52 + 14;
+	if (Ui::MokagramStyle::UseMaterial3() && _type == AudioMsgId::Type::Song) {
+		return style::ConvertScale(14) + songCoverRect().width()
+			+ style::ConvertScale(compactSong() ? 8 : 14);
 	}
-	auto result = st::mediaPlayerPlayLeft + _playPause->width();
+	auto result = PlayerBarPlayLeft() + _playPause->width();
 	if (_previousTrack) {
 		result += _previousTrack->width() + st::mediaPlayerPlaySkip + _nextTrack->width() + st::mediaPlayerPlaySkip;
 	}
@@ -1089,7 +1174,7 @@ int Widget::getNameLeft() const {
 }
 
 int Widget::getNameRight() const {
-	if (_type == AudioMsgId::Type::Song) {
+	if (Ui::MokagramStyle::UseMaterial3() && _type == AudioMsgId::Type::Song) {
 		return width() - getNameLeft() - songTextWidth();
 	}
 	return st::mediaPlayerCloseRight
@@ -1122,12 +1207,11 @@ void Widget::updateLabelsGeometry() {
 	const auto song = (_type == AudioMsgId::Type::Song);
 	_nameLabel->moveToLeft(
 		left,
-		st::mediaPlayerNameTop
-			- (song ? 6 : 0)
-			- st::mediaPlayerName.style.font->ascent);
-
-	const auto right = getTimeRight();
-	_timeLabel->moveToRight(right, st::mediaPlayerNameTop - st::mediaPlayerPlayTop - st::mediaPlayerTime.font->ascent);
+		compactSong()
+			? compactSongTitleTop()
+			: PlayerBarNameTop()
+				- (song && Ui::MokagramStyle::UseMaterial3() ? style::ConvertScale(6) : 0)
+				- st::mediaPlayerName.style.font->ascent);
 
 	updateControlsWrapGeometry();
 	if (_type == AudioMsgId::Type::Song) {
@@ -1175,11 +1259,6 @@ bool Widget::hasPlaybackSpeedControl() const {
 }
 
 void Widget::updateControlsVisibility() {
-	_repeatToggle->setVisible(_type == AudioMsgId::Type::Song);
-	_orderToggle->setVisible(_type == AudioMsgId::Type::Song);
-	_lyricsToggle->setVisible(_type == AudioMsgId::Type::Song);
-	_fullscreenToggle->setVisible(_type == AudioMsgId::Type::Song);
-	_speedToggle->setVisible(hasPlaybackSpeedControl());
 	if (!_shadow->isHidden()) {
 		_playbackSlider->setVisible(_type == AudioMsgId::Type::Song);
 	}
@@ -1240,8 +1319,8 @@ void Widget::handleSongUpdate(const TrackState &state) {
 				const auto more = isVisible()
 					&& (_discPlaying || _spin.animating())
 					&& !PowerSaving::On(PowerSaving::kAnimations);
-				if (more) {
-					update(0, 0, 100, st::mediaPlayerHeight);
+			if (more && _type == AudioMsgId::Type::Song) {
+				update(songCoverRect());
 				}
 				return more;
 			});
@@ -1365,10 +1444,16 @@ void Widget::handlePlaylistUpdate() {
 		destroyPrevNextButtons();
 	} else {
 		createPrevNextButtons();
-		_previousTrack->setIconOverride(previousEnabled ? nullptr : &st::mediaPlayerPreviousDisabledIcon);
+		_previousTrack->setIconOverride(previousEnabled ? nullptr
+			: Ui::MokagramStyle::UseMaterial3()
+			? &st::mediaPlayerPreviousDisabledIcon
+			: &st::mediaPlayerPreviousDisabledIconClassic);
 		_previousTrack->setRippleColorOverride(previousEnabled ? nullptr : &st::mediaPlayerBg);
 		_previousTrack->setPointerCursor(previousEnabled);
-		_nextTrack->setIconOverride(nextEnabled ? nullptr : &st::mediaPlayerNextDisabledIcon);
+		_nextTrack->setIconOverride(nextEnabled ? nullptr
+			: Ui::MokagramStyle::UseMaterial3()
+			? &st::mediaPlayerNextDisabledIcon
+			: &st::mediaPlayerNextDisabledIconClassic);
 		_nextTrack->setRippleColorOverride(nextEnabled ? nullptr : &st::mediaPlayerBg);
 		_nextTrack->setPointerCursor(nextEnabled);
 	}
@@ -1376,13 +1461,17 @@ void Widget::handlePlaylistUpdate() {
 
 void Widget::createPrevNextButtons() {
 	if (!_previousTrack) {
-		_previousTrack.create(this, st::mediaPlayerPreviousButton);
+		_previousTrack.create(this, Ui::MokagramStyle::UseMaterial3()
+			? st::mediaPlayerPreviousButton
+			: st::mediaPlayerPreviousButtonClassic);
 		_previousTrack->show();
 		_previousTrack->setClickedCallback([=]() {
 			instance()->previous(_type);
 		});
 		_previousTrack->setAccessibleName(tr::lng_shortcuts_media_previous(tr::now));
-		_nextTrack.create(this, st::mediaPlayerNextButton);
+		_nextTrack.create(this, Ui::MokagramStyle::UseMaterial3()
+			? st::mediaPlayerNextButton
+			: st::mediaPlayerNextButtonClassic);
 		_nextTrack->show();
 		_nextTrack->setClickedCallback([=]() {
 			instance()->next(_type);

@@ -132,6 +132,8 @@ void CreateRadiobuttonLock(
 	}, lock->lifetime());
 }
 
+} // namespace
+
 void AddPremiumRequiredRow(
 		not_null<Ui::RpWidget*> widget,
 		not_null<Main::Session*> session,
@@ -157,6 +159,8 @@ void AddPremiumRequiredRow(
 		}
 	}, row->lifetime());
 }
+
+namespace {
 
 class PrivacyExceptionsBoxController : public ChatsListBoxController {
 public:

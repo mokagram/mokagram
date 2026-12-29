@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/event_filter.h"
 #include "lang/lang_keys.h"
+#include "mokagram/appearance/mokagram_appearance.h"
 #include "ui/effects/ripple_animation.h"
 #include "ui/text/text.h"
 #include "ui/widgets/menu/menu_add_action_callback_factory.h"
@@ -27,6 +28,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtWidgets/QApplication>
 
 namespace Dialogs {
+namespace {
+
+// Mokagram: use Telegram Desktop's radius in the classic mode.
+[[nodiscard]] int TopPeersRadius() {
+	return Mokagram::Appearance::UseMaterial3()
+		? st::topPeersRadius
+		: style::ConvertScale(4);
+}
+
+} // namespace
 
 struct TopPeersStrip::Entry {
 	uint64 id = 0;
@@ -63,7 +74,7 @@ TopPeersStrip::TopPeersStrip(
 : RpWidget(parent)
 , _header(this)
 , _strip(this)
-, _selection(st::topPeersRadius, st::windowBgOver) {
+, _selection(TopPeersRadius(), st::windowBgOver) {
 	setupHeader();
 	setupStrip();
 
@@ -143,7 +154,9 @@ void TopPeersStrip::setupHeader() {
 	}, _header.lifetime());
 
 	_header.paintRequest() | rpl::on_next([=](QRect clip) {
-		QPainter(&_header).fillRect(clip, st::dialogsBg);
+		QPainter(&_header).fillRect(clip, Mokagram::Appearance::UseMaterial3()
+			? st::dialogsBg
+			: st::searchedBarBg);
 	}, _header.lifetime());
 }
 
@@ -281,7 +294,7 @@ void TopPeersStrip::stripMousePressEvent(QMouseEvent *e) {
 				st::defaultRippleAnimation,
 				Ui::RippleAnimation::RoundRectMask(
 					innerRounded().size(),
-					st::topPeersRadius),
+					TopPeersRadius()),
 				[=] { update(); });
 		}
 		const auto layout = currentLayout();
@@ -744,7 +757,7 @@ int TopPeersStrip::scrollLeft() const {
 }
 
 void TopPeersStrip::paintStrip(QRect clip) {
-	auto p = Painter(&_strip);
+	auto p = QPainter(&_strip);
 
 	const auto &st = st::topPeers;
 	const auto scroll = scrollLeft();
@@ -811,7 +824,7 @@ void TopPeersStrip::paintStrip(QRect clip) {
 }
 
 void TopPeersStrip::paintUserpic(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int index,

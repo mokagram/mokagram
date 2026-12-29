@@ -12,6 +12,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/player/media_player_instance.h"
 #include "media/streaming/media_streaming_utility.h"
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+#include "mokagram/music/rust_audio_runtime.h"
+#endif
+
 namespace Media {
 namespace Streaming {
 
@@ -20,10 +24,12 @@ AudioTrack::AudioTrack(
 	Stream &&stream,
 	AudioMsgId audioId,
 	FnMut<void(const Information &)> ready,
-	Fn<void(Error)> error)
+	Fn<void(Error)> error,
+	bool rustMusic)
 : _options(options)
 , _stream(std::move(stream))
 , _audioId(audioId)
+, _rustMusic(rustMusic)
 , _ready(std::move(ready))
 , _error(std::move(error))
 , _playPosition(options.position) {
@@ -79,6 +85,43 @@ bool AudioTrack::tryReadFirstFrame(FFmpeg::Packet &&packet) {
 	if (ProcessPacket(_stream, std::move(packet)).failed()) {
 		return false;
 	}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+	// Mokagram: keep AVFrame ownership here; Rust drives exact-seek decoding.
+	if (_rustMusic) {
+		using namespace Mokagram::Music::RustAudio;
+		return mokagram_music_decode_first({
+			this,
+			[](void *context) noexcept -> Decoded {
+				const auto self = static_cast<AudioTrack*>(context);
+				if (const auto error = ReadNextFrame(self->_stream)) {
+					return { 0, error.code() == AVERROR_EOF
+						? DecodeStatus::End
+						: error.code() == AVERROR(EAGAIN)
+						? DecodeStatus::Again
+						: DecodeStatus::Failed };
+				}
+				return self->fillStateFromFrame()
+					? Decoded{ self->_startedPosition, DecodeStatus::Frame }
+					: Decoded{ 0, DecodeStatus::Failed };
+			},
+			[](void *context) noexcept {
+				const auto self = static_cast<AudioTrack*>(context);
+				std::swap(self->_initialSkippingFrame, self->_stream.decodedFrame);
+				if (!self->_stream.decodedFrame) {
+					self->_stream.decodedFrame = FFmpeg::MakeFramePointer();
+				}
+			},
+			[](void *context, bool lastSkipped) noexcept {
+				const auto self = static_cast<AudioTrack*>(context);
+				if (lastSkipped) {
+					if (!self->_initialSkippingFrame) return false;
+					self->_stream.decodedFrame = std::move(self->_initialSkippingFrame);
+				}
+				return self->processFirstFrame();
+			},
+		}, _options.position, _readTillEnd);
+	}
+#endif
 	while (true) {
 		if (const auto error = ReadNextFrame(_stream)) {
 			if (error.code() == AVERROR_EOF) {
@@ -213,7 +256,29 @@ rpl::producer<crl::time> AudioTrack::playPosition() {
 			if (state.id != _audioId) {
 				// #TODO streaming later muted by other
 				return;
-			} else switch (state.state) {
+			}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+			if (_rustMusic) {
+				using namespace Mokagram::Music::RustAudio;
+				const auto update = mokagram_music_mixer_update(
+					static_cast<MixerState>(state.state),
+					state.waitingForData,
+					state.position,
+					state.frequency,
+					_stream.duration);
+				switch (update.action) {
+				case MixerUpdateAction::Ignore: break;
+				case MixerUpdateAction::End: _playPosition.reset(); break;
+				case MixerUpdateAction::Error: _error(Error::InvalidData); break;
+				case MixerUpdateAction::Position:
+					if (update.waiting) _waitingForData.fire({});
+					_playPosition = update.position;
+					break;
+				}
+				return;
+			}
+#endif
+			switch (state.state) {
 			case State::Stopped:
 			case State::StoppedAtEnd:
 			case State::PausedAtEnd:
@@ -229,7 +294,11 @@ rpl::producer<crl::time> AudioTrack::playPosition() {
 			case State::Pausing:
 			case State::Resuming:
 				if (state.waitingForData) {
+					const auto guard = base::make_weak(this);
 					_waitingForData.fire({});
+					if (!guard) {
+						return;
+					}
 				}
 				_playPosition = std::clamp(
 					crl::time((state.position * 1000 + (state.frequency / 2))

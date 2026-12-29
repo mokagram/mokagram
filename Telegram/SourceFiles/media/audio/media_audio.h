@@ -50,12 +50,16 @@ bool IsAttachedToDevice();
 
 // Thread: Any. Must be locked: AudioMutex.
 bool AttachToDevice();
+int DeviceFrequency();
 
 // Thread: Any.
 void ScheduleDetachFromDeviceSafe();
 void ScheduleDetachIfNotUsedSafe();
 void StopDetachIfNotUsedSafe();
 bool SupportsSpeedControl();
+
+// Mokagram: keep a subscription while displaying song spectrum data.
+[[nodiscard]] rpl::lifetime SubscribeToSongVisualizer();
 
 } // namespace Audio
 
@@ -137,7 +141,8 @@ struct TrackState {
 	int fileHeaderSize = 0;
 	bool waitingForData = false;
 	// Mokagram: normalized PCM energy for bass through high frequencies.
-	std::array<float, 5> visualizerLevels = {};
+	static constexpr auto kVisualizerBands = 9;
+	std::array<float, kVisualizerBands> visualizerLevels = {};
 };
 
 class Mixer final : public QObject {
@@ -178,6 +183,7 @@ public:
 
 	// Thread: Any. Must be locked: AudioMutex.
 	void reattachTracks();
+	void refreshBassBuffers();
 
 	// Thread: Any.
 	void setSongVolume(float64 volume);
@@ -221,6 +227,7 @@ private:
 
 		bool isStreamCreated() const;
 		void ensureStreamCreated(AudioMsgId::Type type);
+		void uploadBuffer(int index);
 
 		int getNotQueuedBufferIndex();
 
@@ -250,12 +257,15 @@ private:
 		bool loaded = false;
 		bool waitingForBuffer = false;
 		float64 volume = 1.;
+		std::array<double, TrackState::kVisualizerBands> visualizerPeaks = {};
+		std::array<double, TrackState::kVisualizerBands> visualizerSmooth = {};
 
 		// Speed dependent values.
 		float64 speed = 1.;
 		float64 nextSpeed = 1.;
 		struct WithSpeed {
 			int64 fineTunedPosition = 0;
+			int64 sourcePosition = 0;
 			int64 position = 0;
 			int64 length = 0;
 			int64 bufferedPosition = 0;
@@ -394,6 +404,8 @@ QMutex *audioPlayerMutex();
 
 // Thread: Any.
 bool audioCheckError();
+// Thread: Any. Must be locked: AudioMutex.
+bool audioDeviceIsConnected();
 
 } // namespace internal
 

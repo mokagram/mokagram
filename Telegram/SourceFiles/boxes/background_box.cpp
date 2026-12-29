@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/background_box.h"
+#include "info/profile/info_profile_style.h"
 
 #include "apiwrap.h"
 #include "boxes/background_preview_box.h"
@@ -173,11 +174,11 @@ void BackgroundBox::prepare() {
 	const auto button = container->add(object_ptr<Ui::SettingsButton>(
 		container,
 		tr::lng_settings_bg_from_file(),
-		st::infoProfileButton));
+		Info::Profile::ProfileRowStyle()));
 	object_ptr<Info::Profile::FloatingIcon>(
 		button,
 		st::infoIconMediaPhoto,
-		st::infoSharedMediaButtonIconPosition);
+		Info::Profile::ProfileRowIconPosition());
 
 	if (forChannel() && _forPeer->wallPaper()) {
 		const auto remove = container->add(object_ptr<Ui::SettingsButton>(
@@ -187,7 +188,7 @@ void BackgroundBox::prepare() {
 		object_ptr<Info::Profile::FloatingIcon>(
 			remove,
 			st::infoIconDeleteRed,
-			st::infoSharedMediaButtonIconPosition);
+			Info::Profile::ProfileRowIconPosition());
 
 		remove->setClickedCallback([=] {
 			if (const auto resolved = _inner->resolveResetCustomPaper()) {

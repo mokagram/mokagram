@@ -43,18 +43,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/info_memento.h"
 #include "info/info_wrap_widget.h"
 #include "inline_bots/bot_attach_web_view.h"
-#include "lang/lang_keys.h"
 #include "main/main_session.h"
+#include "mokagram/appearance/mokagram_appearance.h"
 #include "settings/sections/settings_premium.h"
 #include "settings/settings_common.h"
 #include "settings/settings_credits_graphics.h"
-#include "storage/storage_shared_media.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/controls/swipe_handler.h"
-#include "ui/effects/loading_element.h"
 #include "ui/effects/ripple_animation.h"
+#include "ui/effects/skeleton_rows.h"
 #include "ui/effects/slide_animation.h"
-#include "ui/text/custom_emoji_helper.h"
 #include "ui/text/custom_emoji_text_badge.h"
 #include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
@@ -89,6 +87,39 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Dialogs {
 namespace {
+
+[[nodiscard]] style::color SuggestionsDividerBg() {
+	return Mokagram::Appearance::UseMaterial3() ? st::dialogsBg : st::searchedBarBg;
+}
+
+[[nodiscard]] const style::PeerListItem &RecentPeersItem(bool active) {
+	const auto &source = active ? st::recentPeersItemActive : st::recentPeersItem;
+	if (Mokagram::Appearance::UseMaterial3()) {
+		return source;
+	}
+	const auto restoreColors = [](style::PeerListItem item) {
+		item.button.textBg = st::contactsBg;
+		item.button.textBgOver = st::contactsBgOver;
+		return item;
+	};
+	static const auto normal = restoreColors(st::recentPeersItem);
+	static const auto selected = restoreColors(st::recentPeersItemActive);
+	return active ? selected : normal;
+}
+
+[[nodiscard]] const style::PeerList &RecentPeersListStyle() {
+	if (Mokagram::Appearance::UseMaterial3()) {
+		return st::recentPeersList;
+	}
+	static const auto classic = [] {
+		auto result = st::recentPeersList;
+		result.bg = st::contactsBg;
+		result.item = RecentPeersItem(false);
+		return result;
+	}();
+	return classic;
+}
+
 
 constexpr auto kCollapsedChannelsCount = 5;
 constexpr auto kProbablyMaxChannels = 1000;
@@ -163,7 +194,7 @@ public:
 	QSize rightActionSize() const override;
 	QMargins rightActionMargins() const override;
 	void rightActionPaint(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int outerWidth,
@@ -405,7 +436,7 @@ QMargins RecentRow::rightActionMargins() const {
 }
 
 void RecentRow::rightActionPaint(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int outerWidth,
@@ -494,7 +525,7 @@ void ChannelRow::setActive(bool active) {
 
 const style::PeerListItem &ChannelRow::computeSt(
 		const style::PeerListItem &st) const {
-	return _active ? st::recentPeersItemActive : st::recentPeersItem;
+	return RecentPeersItem(_active);
 }
 
 } // namespace
@@ -930,7 +961,7 @@ void Suggestions::ObjectListController::setupPlainDivider(
 		label->moveToLeft(x, y, size.width());
 	}, raw->lifetime());
 	raw->paintRequest() | rpl::on_next([=](QRect clip) {
-		QPainter(raw).fillRect(clip, st::dialogsBg);
+		QPainter(raw).fillRect(clip, SuggestionsDividerBg());
 	}, raw->lifetime());
 
 	delegate()->peerListSetAboveWidget(std::move(result));
@@ -998,7 +1029,7 @@ void Suggestions::ObjectListController::setupExpandDivider(
 	}, raw->lifetime());
 
 	raw->paintRequest() | rpl::on_next([=](QRect clip) {
-		QPainter(raw).fillRect(clip, st::dialogsBg);
+		QPainter(raw).fillRect(clip, SuggestionsDividerBg());
 	}, raw->lifetime());
 
 	delegate()->peerListSetAboveWidget(std::move(result));
@@ -1119,7 +1150,7 @@ void RecentsController::setupDivider() {
 		label->moveToLeft(x, y, size.width());
 	}, raw->lifetime());
 	raw->paintRequest() | rpl::on_next([=](QRect clip) {
-		QPainter(raw).fillRect(clip, st::dialogsBg);
+		QPainter(raw).fillRect(clip, SuggestionsDividerBg());
 	}, raw->lifetime());
 
 	delegate()->peerListSetAboveWidget(std::move(result));
@@ -2032,9 +2063,9 @@ void Suggestions::setupApps() {
 	const auto loadingRows = _appsContent->add(
 		object_ptr<Ui::SlideWrap<Ui::RpWidget>>(
 			_appsContent,
-			Ui::CreateLoadingPeerListItemWidget(
+			Ui::Skeleton::CreatePeerRows(
 				_appsContent,
-				st::recentPeersList.item,
+				RecentPeersListStyle().item,
 				2,
 				std::nullopt)));
 	loadingRows->toggleOn(_appsLoading.value(), anim::type::instant);
@@ -3236,7 +3267,9 @@ std::vector<Suggestions::Key> Suggestions::TabKeysFor(
 
 void Suggestions::paintEvent(QPaintEvent *e) {
 	const auto opacity = shownOpacity();
-	auto color = st::dialogsBg->c;
+	auto color = (Mokagram::Appearance::UseMaterial3()
+		? st::dialogsBg
+		: st::windowBg)->c;
 	color.setAlphaF(color.alphaF() * opacity);
 
 	auto p = QPainter(this);
@@ -3586,7 +3619,7 @@ auto Suggestions::setupObjectList(
 	const auto delegate = lifetime.make_state<
 		PeerListContentDelegateSimple
 	>();
-	controller->setStyleOverrides(&st::recentPeersList);
+	controller->setStyleOverrides(&RecentPeersListStyle());
 
 	auto content = object_ptr<PeerListContent>(parent, controller);
 	const auto list = content.data();

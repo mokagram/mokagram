@@ -4,6 +4,10 @@
 // mokagram-id: 80e3dd12
 #include "mokagram/music/mokagram_lyrics.h"
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+#include "mokagram/music/rust_lrc_scan.h"
+#endif
+
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QDir>
 #include <QtCore/QJsonArray>
@@ -26,6 +30,7 @@
 #include <QtGui/QImage>
 #include <QtGui/QTextDocumentFragment>
 
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -85,13 +90,12 @@ constexpr auto kTooManyRequests = 429;
 constexpr auto kRetries = 2;
 constexpr auto kRetryDelay = 1500;
 
-[[nodiscard]] Lyrics ParseLrc(const QString &text) {
-	auto result = Lyrics();
+void ScanLrcWithQt(const QString &text, Lyrics &result) {
 	static const auto stamp = QRegularExpression(
 		uR"(\[(\d+):(\d+)(?:[.:](\d+))?\])"_q);
 	for (const auto &raw : text.split('\n')) {
 		auto times = std::vector<qint64>();
-		auto last = 0;
+		auto last = qsizetype(0);
 		auto it = stamp.globalMatch(raw);
 		while (it.hasNext()) {
 			const auto m = it.next();
@@ -99,10 +103,17 @@ constexpr auto kRetryDelay = 1500;
 			const auto ms = fraction.isEmpty()
 				? 0
 				: (fraction.leftJustified(3, '0').left(3).toInt());
-			times.push_back(
-				m.captured(1).toLongLong() * 60000
-				+ m.captured(2).toLongLong() * 1000
-				+ ms);
+			const auto minutes = m.captured(1).toLongLong();
+			const auto seconds = m.captured(2).toLongLong();
+			constexpr auto max = std::numeric_limits<qint64>::max();
+			if (seconds > (max - ms) / 1000) {
+				continue;
+			}
+			const auto remainder = seconds * 1000 + ms;
+			if (minutes > (max - remainder) / 60000) {
+				continue;
+			}
+			times.push_back(minutes * 60000 + remainder);
 			last = m.capturedEnd();
 		}
 		if (times.empty()) {
@@ -113,6 +124,40 @@ constexpr auto kRetryDelay = 1500;
 			result.lines.push_back({ time, line });
 		}
 	}
+}
+
+[[nodiscard]] Lyrics ParseLrc(const QString &text) {
+	auto result = Lyrics();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+	struct Input {
+		const QString &source;
+		Lyrics &lyrics;
+		std::size_t lastFrom = 0;
+		std::size_t lastTo = 0;
+		QString line;
+	};
+	auto input = Input{ text, result, 0, 0, {} };
+	const auto scanned = mokagram_rust_scan_lrc(
+		text.utf16(),
+		std::size_t(text.size()),
+		&input,
+		[](void *context, std::int64_t time, std::size_t from, std::size_t to) noexcept {
+			auto &input = *static_cast<Input*>(context);
+			if (input.lastFrom != from || input.lastTo != to) {
+				input.line = input.source.mid(
+					qsizetype(from),
+					qsizetype(to - from)).trimmed();
+				input.lastFrom = from;
+				input.lastTo = to;
+			}
+			input.lyrics.lines.push_back({ qint64(time), input.line });
+		});
+	if (!scanned) {
+		ScanLrcWithQt(text, result);
+	}
+#else
+	ScanLrcWithQt(text, result);
+#endif
 	std::sort(result.lines.begin(), result.lines.end(), [](const auto &a, const auto &b) {
 		return a.timeMs < b.timeMs;
 	});

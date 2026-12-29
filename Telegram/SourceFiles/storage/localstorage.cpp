@@ -971,9 +971,9 @@ Window::Theme::Saved readThemeUsingKey(FileKey key) {
 
 	auto ignoreCache = false;
 	if (!object.cloud.id) {
-		auto file = QFile(object.pathRelative);
+		auto file = QFile(ThemeReadPath(object.pathRelative));
 		if (object.pathRelative.isEmpty() || !file.exists()) {
-			file.setFileName(object.pathAbsolute);
+			file.setFileName(ThemeReadPath(object.pathAbsolute));
 		}
 		if (!file.fileName().isEmpty()
 			&& file.exists()

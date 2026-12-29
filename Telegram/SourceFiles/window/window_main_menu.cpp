@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/window_main_menu.h"
+#include "mtproto/mtproto_dc_options.h"
 #include <QtWidgets/QGraphicsOpacityEffect>
 #include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/stories/mokagram_story_post.h"
@@ -19,9 +20,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mokagram/ui/mokagram_box_parts.h"
 #include "mokagram/history/mokagram_history.h"
 #include "mokagram/music/mokagram_music_ui.h"
-#include "mokagram/feed/mokagram_feed.h"
 #include <QtGui/QBitmap>
 
+#include "api/api_news_feed.h"
 #include "apiwrap.h"
 #include "base/event_filter.h"
 #include "base/qt_signal_producer.h"
@@ -35,9 +36,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "calls/calls_instance.h"
 #include "core/application.h"
 #include "core/click_handler_types.h"
-#include "core/update_channel.h"
 #include "data/data_changes.h"
-#include "data/data_document_media.h"
 #include "data/data_folder.h"
 #include "data/data_group_call.h"
 #include "data/data_session.h"
@@ -45,7 +44,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_user.h"
 #include "info/profile/info_profile_badge.h"
 #include "info/profile/info_profile_emoji_status_panel.h"
-#include "info/profile/info_profile_icon.h"
 #include "info/stories/info_stories_widget.h"
 #include "info/info_memento.h"
 #include "lang/lang_keys.h"
@@ -54,7 +52,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_domain.h"
 #include "main/main_session.h"
 #include "main/main_session_settings.h"
-#include "mtproto/mtproto_config.h"
 #include "settings/sections/settings_advanced.h"
 #include "settings/sections/settings_calls.h"
 #include "settings/sections/settings_information.h"
@@ -62,10 +59,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/localstorage.h"
 #include "storage/storage_account.h"
 #include "support/support_templates.h"
-#include "tde2e/tde2e_api.h"
-#include "tde2e/tde2e_integration.h"
 #include "ui/boxes/confirm_box.h"
-#include "ui/chat/chat_theme.h"
+#include "ui/controls/button_context_menu.h"
 #include "ui/controls/swipe_handler.h"
 #include "ui/controls/userpic_button.h"
 #include "ui/effects/snowflakes.h"
@@ -86,11 +81,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/scroll_area.h"
 #include "ui/widgets/shadow.h"
 #include "ui/wrap/slide_wrap.h"
+#include "ui/delayed_activation.h"
 #include "ui/new_badges.h"
 #include "ui/painter.h"
-#include "ui/ui_utility.h"
-#include "ui/unread_badge_paint.h"
-#include "ui/vertical_list.h"
 #include "wallet/wallet_panel.h"
 #include "window/themes/window_theme.h"
 #include "window/window_controller.h"
@@ -104,15 +97,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_wallet.h"
 #include "styles/style_window.h"
 #include "styles/style_layers.h"
-#include "styles/style_info.h"
 #include "styles/style_window_main_menu.h"
 #include "mokagram/streamer/mokagram_streamer.h"
 
-#include <QtGui/QWindow>
-#include <QtGui/QScreen>
-
-#include <QtGui/QGuiApplication>
 #include <QtGui/QClipboard>
+#include <QtGui/QGuiApplication>
+#include <QtGui/QScreen>
+#include <QtGui/QWindow>
 
 #include <array>
 
@@ -129,6 +120,50 @@ void ShowPrivacyLockBox();
 
 namespace Window {
 namespace {
+
+// Mokagram: round only the exposed edge of the floating menu.
+[[nodiscard]] QRegion MainMenuMask(const QRect &rect) {
+	const auto radius = std::min({
+		style::ConvertScale(28), rect.width() / 2, rect.height() / 2 });
+	const auto bounds = QRectF(rect);
+	auto path = QPainterPath();
+	path.addRoundedRect(bounds, radius, radius);
+	const auto attachedEdge = QRect(
+		rtl() ? rect.x() + rect.width() - radius : rect.x(),
+		rect.y(),
+		radius,
+		rect.height());
+	return QRegion(path.toFillPolygon().toPolygon()).united(attachedEdge);
+}
+
+const style::SettingsButton &MainMenuRowStyle(
+		not_null<Ui::RpWidget*> owner,
+		bool material) {
+	if (!material) {
+		return st::mainMenuButton;
+	}
+	struct State {
+		style::owned_color hover{ st::mainMenuBg->c };
+		style::SettingsButton button = st::mainMenuButton;
+	};
+	const auto state = owner->lifetime().make_state<State>();
+	state->button.textBg = st::mainMenuBg;
+	state->button.textBgOver = state->hover.color();
+	const auto padding = state->button.padding;
+	state->button.padding = style::margins(
+		padding.left() + style::ConvertScale(6),
+		padding.top() + style::ConvertScale(3),
+		padding.right(),
+		padding.bottom() + style::ConvertScale(3));
+	state->button.iconLeft += style::ConvertScale(4);
+	const auto updateHover = [=] {
+		state->hover.update(anim::color(st::mainMenuBg->c, st::windowFg->c, 0.1));
+		owner->update();
+	};
+	style::PaletteChanged() | rpl::on_next(updateHover, owner->lifetime());
+	updateHover();
+	return state->button;
+}
 
 // Mokagram: кнопка закрепления меню у края окна (значок боковой панели).
 // side: 0 слева, 1 справа, 2 сверху, 3 снизу.
@@ -243,7 +278,6 @@ struct BarItem {
 		{ &st::menuIconSavedMessages, u"saved"_q },
 		{ &st::menuIconBotCommands, u"plugins"_q },
 		{ &st::menuIconSoundOn, u"music"_q },
-		{ &st::menuIconTopics, u"feed"_q },
 		{ &st::menuIconAdd, u"story"_q },
 		{ &st::menuIconPin, u"pin"_q },
 		{ &st::menuIconRestore, u"restore"_q },
@@ -380,17 +414,18 @@ public:
 	AccountMenuItem(
 		not_null<Ui::Menu::Menu*> menu,
 		const style::Menu &st,
-		not_null<QAction*> action,
+		const QString &label,
+		Fn<void()> callback,
 		not_null<UserData*> user,
 		bool active)
-	: Action(menu, st, action, nullptr, nullptr)
+	: Action(menu, st, label, std::move(callback), nullptr, nullptr)
 	, _user(user)
 	, _active(active) {
 	}
 
 private:
 	void paintEvent(QPaintEvent *e) override {
-		auto p = Painter(this);
+		auto p = QPainter(this);
 		const auto selected = isSelected();
 		paintBackground(p, selected);
 		RippleButton::paintRipple(p, 0, 0);
@@ -556,7 +591,7 @@ public:
 
 protected:
 	void paintEvent(QPaintEvent *e) override {
-		auto p = Painter(this);
+		auto p = QPainter(this);
 		st::usernamesReorderIcon.paintInCenter(p, rect());
 	}
 	void mousePressEvent(QMouseEvent *e) override {
@@ -1100,7 +1135,7 @@ public:
 
 private:
 	void paintEvent(QPaintEvent *e) override;
-	void paintUnreadBadge(Painter &p);
+	void paintUnreadBadge(QPainter &p);
 
 	void validateUnreadBadge();
 	[[nodiscard]] QString computeUnreadBadge() const;
@@ -1162,7 +1197,7 @@ MainMenu::ToggleAccountsButton::ToggleAccountsButton(
 }
 
 void MainMenu::ToggleAccountsButton::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 
 	const auto path = Ui::ToggleUpDownArrowPath(
 		0. + width() - st::mainMenuTogglePosition.x(),
@@ -1177,7 +1212,7 @@ void MainMenu::ToggleAccountsButton::paintEvent(QPaintEvent *e) {
 	paintUnreadBadge(p);
 }
 
-void MainMenu::ToggleAccountsButton::paintUnreadBadge(Painter &p) {
+void MainMenu::ToggleAccountsButton::paintUnreadBadge(QPainter &p) {
 	const auto progress = 1. - _toggledAnimation.value(_toggled ? 1. : 0.);
 	if (!progress) {
 		return;
@@ -1240,7 +1275,7 @@ MainMenu::ResetScaleButton::ResetScaleButton(QWidget *parent)
 }
 
 void MainMenu::ResetScaleButton::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	const auto innerHeight = st::mainMenuCloudSize;
 	const auto radius = innerHeight / 2;
@@ -1278,7 +1313,11 @@ MainMenu::MainMenu(
 , _controller(controller)
 , _userpicButton(
 	this,
+	_controller,
 	_controller->session().user(),
+	// Mokagram: play the profile video while keeping the account toggle.
+	Ui::UserpicButton::Role::CustomWithVideo,
+	Ui::UserpicButton::Source::PeerPhoto,
 	[] {
 		if (!Mokagram::Appearance::UseMaterial3()) {
 			return std::cref(st::mainMenuUserpic);
@@ -1372,16 +1411,26 @@ MainMenu::MainMenu(
 			// гаснет, а имя, статус и список поднимаются на её место.
 			setCoverLift(progress);
 		};
-		dockToggle->setClickedCallback([=] {
+		const auto setDockPillOpen = [=](bool open) {
 			const auto from = dockState->slide.value(dockState->open ? 1. : 0.);
-			dockState->open = !dockState->open;
+			dockState->open = open;
 			dockState->slide.start(
 				layoutDockPill,
 				from,
-				dockState->open ? 1. : 0.,
+				open ? 1. : 0.,
 				kDockPillDuration,
 				anim::easeOutCubic);
+		};
+		dockToggle->setClickedCallback([=] {
+			setDockPillOpen(!dockState->open);
 		});
+		Mokagram::Settings::Changed(
+		) | rpl::on_next([=](const QString &key) {
+			if (dockState->open
+				&& (key == u"look.menu_pinned"_q || key == u"look.menu_side"_q)) {
+				setDockPillOpen(false);
+			}
+		}, dockToggle->lifetime());
 		widthValue() | rpl::on_next([=](int width) {
 			dockToggle->move(
 				width - dockMargin - dockToggleSize,
@@ -1399,6 +1448,14 @@ MainMenu::MainMenu(
 	setupAccounts();
 	setupArchive();
 	setupMenu();
+	if (!Mokagram::Appearance::UseMaterial3()) {
+		const auto shadow = Ui::CreateChild<Ui::PlainShadow>(this);
+		widthValue() | rpl::on_next([=](int width) {
+			const auto line = st::lineWidth;
+			shadow->setGeometry(0, st::mainMenuCoverHeight - line, width, line);
+		}, shadow->lifetime());
+		shadow->show();
+	}
 
 	_nightThemeSwitch.setCallback([this] {
 		Expects(_nightThemeToggle != nullptr);
@@ -1499,7 +1556,7 @@ MainMenu::MainMenu(
 			}, snowRaw->lifetime());
 			snowRaw->paintRequest(
 			) | rpl::on_next([=](const QRect &r) {
-				auto p = Painter(snowRaw);
+				auto p = QPainter(snowRaw);
 				p.fillRect(r, st::mainMenuBg);
 				drawName(p);
 				snow->paint(p, snowRaw->rect());
@@ -1529,6 +1586,17 @@ MainMenu::~MainMenu() = default;
 
 void MainMenu::moveBadge() {
 	if (!_badge->widget()) {
+		return;
+	}
+	if (!Mokagram::Appearance::UseMaterial3()) {
+		const auto available = width() - st::mainMenuCoverNameLeft
+			- _toggleAccounts->rightSkip() - _badge->widget()->width();
+		const auto left = st::mainMenuCoverNameLeft
+			+ std::min(_name.maxWidth() + st::semiboldFont->spacew, available);
+		_badge->move(
+			left,
+			st::mainMenuCoverNameTop,
+			st::mainMenuCoverNameTop + st::semiboldFont->height);
 		return;
 	}
 	const auto nameWidth = std::min(
@@ -1578,26 +1646,20 @@ void MainMenu::setupArchive() {
 	wrap->toggle(checkArchive(), anim::type::instant);
 
 	const auto material = Mokagram::Appearance::UseMaterial3();
-	static const auto archiveStyle = [] {
-		auto result = st::mainMenuButton;
-		result.padding = style::margins(
-			result.padding.left() + 6,
-			result.padding.top() + 3,
-			result.padding.right(),
-			result.padding.bottom() + 3);
-		result.iconLeft += 4;
-		result.textBg = st::mainMenuBg;
-		return result;
-	}();
+	const auto &archiveStyle = MainMenuRowStyle(inner, material);
 	const auto button = inner->add(
 		CreateButtonWithIcon(
 			inner,
 			tr::lng_archived_name(),
-			material ? archiveStyle : st::mainMenuButton,
+			archiveStyle,
 			{ &st::menuIconArchiveOpen }),
 		material ? QMargins(10, 1, 10, 1) : QMargins());
 	if (material) {
 		Mokagram::BoxParts::MakePill(button, [] { return st::mainMenuBg->c; });
+	} else {
+		inner->add(
+			object_ptr<Ui::PlainShadow>(inner),
+			{ 0, st::mainMenuSkip, 0, st::mainMenuSkip });
 	}
 	button->setAcceptBoth(true);
 	button->clicks(
@@ -1688,7 +1750,11 @@ void MainMenu::setupAccounts() {
 	_accounts->toggleOn(Core::App().settings().mainMenuAccountsShownValue());
 	_accounts->finishAnimating();
 
-	_shadow->toggle(false, anim::type::instant);
+	if (Mokagram::Appearance::UseMaterial3()) {
+		_shadow->toggle(false, anim::type::instant);
+	} else {
+		_shadow->setDuration(0)->toggleOn(_accounts->shownValue());
+	}
 }
 
 void MainMenu::setupAccountsToggle() {
@@ -1709,16 +1775,6 @@ void MainMenu::setupSetEmojiStatus() {
 
 void MainMenu::parentResized() {
 	resize(st::mainMenuWidth, parentWidget()->height());
-	if (!Mokagram::Appearance::UseMaterial3()) {
-		return;
-	}
-	const auto radius = style::ConvertScale(28);
-	auto path = QPainterPath();
-	path.addRoundedRect(
-		QRectF(-radius, 0, width() + radius, height()),
-		radius,
-		radius);
-	setMask(QRegion(path.toFillPolygon().toPolygon()));
 }
 
 not_null<Ui::RpWidget*> MainMenu::createDockBar(QWidget *parent, int side) {
@@ -1797,18 +1853,16 @@ not_null<Ui::RpWidget*> MainMenu::createDockBar(QWidget *parent, int side) {
 			}
 			const auto user = other->session().user();
 			const auto raw = (*menu)->menu();
-			const auto action = Ui::Menu::CreateAction(
-				raw,
-				user->name(),
-				[=] {
-					if (other != current) {
-						Core::App().domain().maybeActivate(other);
-					}
-				});
+			const auto activate = [=] {
+				if (other != current) {
+					Core::App().domain().maybeActivate(other);
+				}
+			};
 			(*menu)->addAction(base::make_unique_q<AccountMenuItem>(
 				raw,
 				raw->st(),
-				action,
+				user->name(),
+				activate,
 				user,
 				other == current));
 		}
@@ -1839,6 +1893,11 @@ not_null<Ui::RpWidget*> MainMenu::createDockBar(QWidget *parent, int side) {
 
 void MainMenu::showFinished() {
 	_showFinished = true;
+	// Mokagram: pinning is set after the constructor sizes the menu.
+	if (Mokagram::Appearance::UseMaterial3()
+		&& property("moka-pinned").toBool()) {
+		clearMask();
+	}
 
 	_controller->checkHighlightControl(
 		u"main-menu/emoji-status"_q,
@@ -1854,21 +1913,28 @@ void MainMenu::setupMenu() {
 
 	const auto controller = _controller;
 	const auto material = Mokagram::Appearance::UseMaterial3();
-	// Mokagram: пункты меню отдельными пилюлями с одинаковыми отступами.
-	static const auto rowStyle = [] {
-		auto result = st::mainMenuButton;
-		result.padding = style::margins(
-			result.padding.left() + 6,
-			result.padding.top() + 3,
-			result.padding.right(),
-			result.padding.bottom() + 3);
-		result.iconLeft += 4;
-		result.textBg = st::mainMenuBg;
-		return result;
-	}();
-	const auto &buttonStyle = material ? rowStyle : st::mainMenuButton;
+	const auto &buttonStyle = MainMenuRowStyle(_menu, material);
 	const auto rowMargins = material ? QMargins(10, 1, 10, 1) : QMargins();
 	const auto menuBg = [] { return st::mainMenuBg->c; };
+	// Mokagram: use the same row geometry for regular actions and NEW badges.
+	const auto addRow = [&](
+			rpl::producer<QString> text,
+			IconDescriptor &&descriptor) {
+		const auto wrap = _menu->add(
+			object_ptr<Ui::SlideWrap<Ui::SettingsButton>>(
+				_menu,
+				CreateButtonWithIcon(
+					_menu,
+					std::move(text),
+					buttonStyle,
+					std::move(descriptor)),
+				rowMargins));
+		const auto button = wrap->entity();
+		if (material) {
+			Mokagram::BoxParts::MakePill(button, menuBg);
+		}
+		return wrap;
+	};
 	const auto addAction = [&](
 			rpl::producer<QString> text,
 			IconDescriptor &&descriptor) {
@@ -1895,20 +1961,8 @@ void MainMenu::setupMenu() {
 			}
 			entry.id = id;
 		}
-		// Mokagram: строка в SlideWrap, чтобы её можно было скрыть из окна.
-		const auto wrap = _menu->add(
-			object_ptr<Ui::SlideWrap<Ui::SettingsButton>>(
-				_menu,
-				CreateButtonWithIcon(
-					_menu,
-					std::move(text),
-					buttonStyle,
-					std::move(descriptor)),
-				rowMargins));
+		const auto wrap = addRow(std::move(text), std::move(descriptor));
 		const auto button = wrap->entity();
-		if (material) {
-			Mokagram::BoxParts::MakePill(button, menuBg);
-		}
 		entry.button = button;
 		entry.row = wrap;
 		entry.setShown = [=](bool shown, bool instant) {
@@ -1918,6 +1972,23 @@ void MainMenu::setupMenu() {
 		};
 		_barEntries.push_back(std::move(entry));
 		return button;
+	};
+	const auto addBadgedAction = [&](
+			rpl::producer<QString> text,
+			IconDescriptor &&descriptor,
+			rpl::producer<bool> shown,
+			QDate firstPublicReleaseDateWithBadge,
+			int badgeExtraDays = 0) {
+		const auto result = addRow(rpl::duplicate(text), std::move(descriptor));
+		Ui::NewBadge::AddAfterButtonText(
+			result->entity(),
+			std::move(text),
+			buttonStyle,
+			firstPublicReleaseDateWithBadge,
+			badgeExtraDays);
+		result->toggleOn(std::move(shown));
+		result->finishAnimating();
+		return result->entity();
 	};
 	if (!_controller->session().supportMode()) {
 		addAction(
@@ -1929,6 +2000,11 @@ void MainMenu::setupMenu() {
 		});
 
 		SetupMenuBots(_menu, controller);
+		if (!material) {
+			_menu->add(
+				object_ptr<Ui::PlainShadow>(_menu),
+				{ 0, st::mainMenuSkip, 0, st::mainMenuSkip });
+		}
 
 		AddMyChannelsBox(addAction(
 			tr::lng_create_group_title(),
@@ -1948,6 +2024,20 @@ void MainMenu::setupMenu() {
 			}
 		});
 
+		if (!material) {
+			addAction(
+				tr::lng_menu_contacts(),
+				{ &st::menuIconUserShow }
+			)->setClickedCallback([=] {
+				controller->show(PrepareContactsBox(controller));
+			});
+			addAction(
+				tr::lng_menu_calls(),
+				{ &st::menuIconPhone }
+			)->setClickedCallback([=] {
+				::Calls::ShowCallsBox(controller);
+			});
+		}
 		addAction(
 			tr::lng_saved_messages(),
 			{ &st::menuIconSavedMessages }
@@ -2011,12 +2101,6 @@ void MainMenu::setupMenu() {
 			});
 		});
 		addAction(
-			rpl::single(QString::fromUtf8(Mokagram::Lang::Tr("Лента"))),
-			{ &st::menuIconTopics }
-		)->setClickedCallback([=] {
-			Mokagram::Feed::Show(controller);
-		});
-		addAction(
 			rpl::single(QString::fromUtf8(Mokagram::Lang::Tr("Опубликовать историю"))),
 			{ &st::menuIconAdd }
 		)->setClickedCallback([=] {
@@ -2031,30 +2115,47 @@ void MainMenu::setupMenu() {
 			)->setClickedCallback(std::move(item.handler));
 		}
 		const auto session = &controller->session();
-		const auto wallet = _menu->add(
-			object_ptr<Ui::SlideWrap<Ui::SettingsButton>>(
-				_menu,
-				CreateButtonWithIcon(
-					_menu,
-					tr::lng_wallet_menu(),
-					buttonStyle,
-					{ &st::walletMenuIcon }),
-				rowMargins));
-		if (material) {
-			Mokagram::BoxParts::MakePill(wallet->entity(), menuBg);
-		}
-		Ui::NewBadge::AddAfterButtonText(
-			wallet->entity(),
+		addBadgedAction(
 			tr::lng_wallet_menu(),
-			buttonStyle);
-		wallet->toggleOn(session->appConfig().value(
-		) | rpl::map([=] {
-			return session->appConfig().walletAvailable();
-		}) | rpl::distinct_until_changed());
-		wallet->finishAnimating();
-		wallet->entity()->setClickedCallback([=] {
+			{ &st::walletMenuIcon },
+			session->appConfig().value(
+			) | rpl::map([=] {
+				return session->appConfig().walletAvailable();
+			}) | rpl::distinct_until_changed(),
+			QDate(2026, 10, 9),
+			14
+		)->setClickedCallback([=] {
 			controller->window().hideSettingsAndLayer();
 			Wallet::ShowWallet(session);
+		});
+		const auto showNews = [=](Qt::KeyboardModifiers modifiers) {
+			controller->window().hideSettingsAndLayer();
+			if (!(modifiers & Qt::ControlModifier)) {
+				controller->openNews();
+			} else if (Api::NewsAvailable(session)) {
+				controller->showInNewWindow(Window::SeparateId(
+					Window::SeparateType::News,
+					session));
+			}
+			controller->removeLayerBlackout();
+		};
+		const auto news = addBadgedAction(
+			tr::lng_menu_news(),
+			{ &st::menuIconNews },
+			Api::NewsAvailableValue(session),
+			QDate(2026, 12, 3));
+		news->setClickedCallback([=] {
+			showNews(news->clickModifiers());
+		});
+		Ui::SetupButtonContextMenu(news, &st::popupMenuWithIcons, [=](
+				not_null<Ui::PopupMenu*> menu) {
+			menu->addAction(
+				tr::lng_context_new_window(tr::now),
+				[=] {
+					Ui::PreventDelayedActivation();
+					showNews(Qt::ControlModifier);
+				},
+				&st::menuIconNewWindow);
 		});
 	} else {
 		addAction(
@@ -2236,21 +2337,28 @@ void MainMenu::applyMenuEntries(bool instant) {
 }
 
 void MainMenu::resizeEvent(QResizeEvent *e) {
+	if (Mokagram::Appearance::UseMaterial3()
+		&& !property("moka-pinned").toBool()) {
+		setMask(MainMenuMask(rect()));
+	}
 	_inner->resizeToWidth(width());
 	updateControlsGeometry();
 }
 
 void MainMenu::updateControlsGeometry() {
+	const auto material = Mokagram::Appearance::UseMaterial3();
 	_userpicButton->moveToLeft(
-		(width() - 64) / 2,
-		st::mainMenuUserpicTop - 6 - _coverLift);
+		material ? (width() - _userpicButton->width()) / 2 : st::mainMenuUserpicLeft,
+		st::mainMenuUserpicTop - (material ? style::ConvertScale(6) : 0) - _coverLift);
 	if (_resetScaleButton) {
 		_resetScaleButton->moveToRight(0, 0);
 	}
 	_setEmojiStatus->moveToLeft(
-		std::max(
-			(width() - _setEmojiStatus->naturalWidth()) / 2,
-			st::mainMenuCoverStatusLeft),
+		material
+			? std::max(
+				(width() - _setEmojiStatus->naturalWidth()) / 2,
+				st::mainMenuCoverStatusLeft)
+			: st::mainMenuCoverStatusLeft,
 		st::mainMenuCoverStatusTop - _coverLift,
 		width());
 	_toggleAccounts->setGeometry(
@@ -2354,27 +2462,19 @@ void MainMenu::hideEvent(QHideEvent *e) {
 }
 
 void MainMenu::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 	const auto clip = e->rect();
 	const auto cover = QRect(0, 0, width(), coverHeight());
-	auto hq = PainterHighQualityEnabler(p);
 
-	if (Mokagram::Appearance::UseMaterial3()) {
-		// The mask keeps the rounded corners free from child backgrounds.
-		const auto radius = style::ConvertScale(28);
-		const auto shape = QRectF(-radius, 0, width() + radius, height());
-		p.setPen(Qt::NoPen);
-		p.setBrush(st::mainMenuBg);
-		p.drawRoundedRect(shape, radius, radius);
-	} else {
-		p.fillRect(clip, st::mainMenuBg);
-	}
+	// The widget mask already defines the silhouette. Fill its edge pixels
+	// fully so the layer snapshot cannot pick up the backing surface.
+	p.fillRect(clip, st::mainMenuBg);
 	if (cover.intersects(clip)) {
 		drawName(p);
 	}
 }
 
-void MainMenu::drawName(Painter &p) {
+void MainMenu::drawName(QPainter &p) {
 	const auto widthText = width()
 		- st::mainMenuCoverNameLeft
 		- _toggleAccounts->rightSkip();
@@ -2395,14 +2495,15 @@ void MainMenu::drawName(Painter &p) {
 	const auto badgeWidth = _badge->widget()
 		? (st::semiboldFont->spacew + _badge->widget()->width())
 		: 0;
-	const auto nameWidth = std::min(
-		_name.maxWidth(),
-		widthText - 2 * badgeWidth);
+	const auto material = Mokagram::Appearance::UseMaterial3();
+	const auto nameWidth = material
+		? std::min(_name.maxWidth(), widthText - 2 * badgeWidth)
+		: widthText - badgeWidth;
 	p.setFont(st::semiboldFont);
 	p.setPen(st::windowBoldFg);
 	_name.drawLeftElided(
 		p,
-		(width() - nameWidth) / 2,
+		material ? (width() - nameWidth) / 2 : st::mainMenuCoverNameLeft,
 		st::mainMenuCoverNameTop - _coverLift,
 		nameWidth,
 		width());

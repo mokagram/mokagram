@@ -103,6 +103,7 @@ protected:
 	std::vector<ShiftedSection> _sections;
 
 private:
+	anim::transition independentSelectionTransition() const override;
 	[[nodiscard]] QImage cacheUnreadCount(int count, bool muted) const;
 	[[nodiscard]] int calculateLockedFromX() const;
 	[[nodiscard]] auto sectionIcon(int index) const

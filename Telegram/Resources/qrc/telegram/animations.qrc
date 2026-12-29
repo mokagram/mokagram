@@ -134,4 +134,12 @@
     <file alias="wallet/paper.tgs">../../animations/wallet/paper.tgs</file>
     <file alias="wallet/test.tgs">../../animations/wallet/test.tgs</file>
   </qresource>
+  <qresource prefix="/collectible">
+    <file alias="1.svg">../../collectible/1.svg</file>
+    <file alias="2.svg">../../collectible/2.svg</file>
+    <file alias="3.svg">../../collectible/3.svg</file>
+    <file alias="4.svg">../../collectible/4.svg</file>
+    <file alias="LICENSE-username.txt">../../collectible/LICENSE-username.txt</file>
+    <file alias="username.ttf">../../collectible/username.ttf</file>
+  </qresource>
 </RCC>

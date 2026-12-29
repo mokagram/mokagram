@@ -795,7 +795,21 @@ index 4c16b67..2ded2eb 100644
  }
  
  void Action::paintText(Painter &p) {
-@@ -212,7 +207,7 @@ QPoint Action::prepareRippleStartPosition() const {
+@@ -121,7 +116,12 @@ void Action::paint(Painter &p) {
+ 		RippleButton::paintRipple(p, 0, 0);
+ 	}
+ 	if (const auto icon = (selected ? _iconOver : _icon)) {
+-		icon->paint(p, _st.itemIconPosition, width());
++		auto position = _st.itemIconPosition;
++		if (position == st::menuWithIcons.itemIconPosition
++			&& _st.itemPadding.left() == st::menuWithIcons.itemPadding.left()) {
++			position.setY((_height - icon->height()) / 2);
++		}
++		icon->paint(p, position, width());
+ 	}
+ 	p.setPen(selected ? _st.itemFgOver : (enabled ? _st.itemFg : _st.itemFgDisabled));
+ 	paintText(p);
+@@ -212,7 +212,7 @@ QPoint Action::prepareRippleStartPosition() const {
  }
  
  QImage Action::prepareRippleMask() const {
@@ -979,3 +993,81 @@ index 8b8df7d..e5687e6 100644
  }
  
  universalRippleAnimation: RippleAnimation(defaultRippleAnimation) {
+diff --git i/ui/effects/ripple_animation.cpp w/ui/effects/ripple_animation.cpp
+index 06936ec..e46018e 100644
+--- i/ui/effects/ripple_animation.cpp
++++ w/ui/effects/ripple_animation.cpp
+@@ -51,8 +51,9 @@ private:
+ 	bool _hiding = false;
+ 	Ui::Animations::Simple _show;
+ 	Ui::Animations::Simple _hide;
+-	QPixmap _cache;
+ 	QImage _frame;
++	QColor _frameColor;
++	int _frameRadius = -1;
+ 
+ };
+ 
+@@ -108,27 +109,17 @@ void RippleAnimation::Ripple::paint(
+ 		return;
+ 	}
+ 
+-	if (_cache.isNull() || colorOverride != nullptr) {
+-		const auto shown = _show.value(1.);
+-		Assert(!std::isnan(shown));
+-		const auto diff = float64(_radiusTo - _radiusFrom);
+-		Assert(!std::isnan(diff));
+-		const auto mult = diff * shown;
+-		Assert(!std::isnan(mult));
+-		const auto interpolated = _radiusFrom + mult;
+-		//anim::interpolateF(_radiusFrom, _radiusTo, shown);
+-		Assert(!std::isnan(interpolated));
+-		auto radius = int(base::SafeRound(interpolated));
+-		//anim::interpolate(_radiusFrom, _radiusTo, _show.value(1.));
++	const auto radius = anim::interpolate(_radiusFrom, _radiusTo, _show.value(1.));
++	const auto &color = colorOverride ? *colorOverride : _st.color->c;
++	// Mokagram: при затухании меняется прозрачность, готовую рябь используем повторно.
++	if (_frameRadius != radius || _frameColor != color) {
++		_frameRadius = radius;
++		_frameColor = color;
+ 		_frame.fill(Qt::transparent);
+ 		{
+ 			QPainter p(&_frame);
+ 			p.setPen(Qt::NoPen);
+-			if (colorOverride) {
+-				p.setBrush(*colorOverride);
+-			} else {
+-				p.setBrush(_st.color);
+-			}
++			p.setBrush(color);
+ 			{
+ 				PainterHighQualityEnabler hq(p);
+ 				p.drawEllipse(_origin, radius, radius);
+@@ -136,17 +127,10 @@ void RippleAnimation::Ripple::paint(
+ 			p.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+ 			p.drawPixmap(0, 0, mask);
+ 		}
+-		if (radius == _radiusTo && colorOverride == nullptr) {
+-			_cache = PixmapFromImage(std::move(_frame));
+-		}
+ 	}
+ 	auto saved = p.opacity();
+ 	if (opacity != 1.) p.setOpacity(saved * opacity);
+-	if (_cache.isNull()) {
+-		p.drawImage(0, 0, _frame);
+-	} else {
+-		p.drawPixmap(0, 0, _cache);
+-	}
++	p.drawImage(0, 0, _frame);
+ 	if (opacity != 1.) p.setOpacity(saved);
+ }
+ 
+@@ -173,7 +157,7 @@ void RippleAnimation::Ripple::finish() {
+ }
+ 
+ void RippleAnimation::Ripple::clearCache() {
+-	_cache = QPixmap();
++	_frameRadius = -1;
+ }
+ 
+ RippleAnimation::RippleAnimation(

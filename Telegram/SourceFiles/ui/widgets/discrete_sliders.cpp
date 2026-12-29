@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/widgets/discrete_sliders.h"
+#include "mokagram/appearance/mokagram_appearance.h"
 
 #include "ui/effects/ripple_animation.h"
 #include "ui/painter.h"
@@ -235,11 +236,20 @@ void DiscreteSlider::setSelectedSection(int index) {
 		const auto from = getFinalActiveRange();
 		_selected = index;
 		const auto to = getFinalActiveRange();
+		const auto transition = independentSelectionTransition();
+		if (transition && anim::Disabled()) {
+			stopAnimation();
+			update();
+			return;
+		}
 		const auto duration = getAnimationDuration();
+		const auto easing = transition ? transition : anim::linear;
 		const auto updater = [this] { update(); };
-		_a_left.start(updater, from.left, to.left, duration);
-		_a_width.start(updater, from.width, to.width, duration);
-		_callbackAfterMs = crl::now() + duration;
+		_a_left.start(updater, from.left, to.left, duration, easing);
+		_a_width.start(updater, from.width, to.width, duration, easing);
+		if (!transition) {
+			_callbackAfterMs = crl::now() + duration;
+		}
 	}
 }
 
@@ -403,14 +413,16 @@ QImage SettingsSlider::prepareRippleMask(
 		int sectionIndex,
 		const Section &section) {
 	const auto size = QSize(section.width, height() - _st.rippleBottomSkip);
-	// Mokagram: волна внутри пилюли, а не по прямоугольнику.
-	return RippleAnimation::MaskByDrawer(size, false, [&](QPainter &p) {
-		const auto h = std::max(height() - 12, 4);
-		p.drawRoundedRect(
-			QRectF(2, 8, size.width() - 4, h),
-			h / 2.,
-			h / 2.);
-	});
+	if (Mokagram::Appearance::UseMaterial3()) {
+		// Mokagram: волна внутри пилюли, а не по прямоугольнику.
+		return RippleAnimation::MaskByDrawer(size, false, [&](QPainter &p) {
+			const auto h = std::max(height() - 12, 4);
+			p.drawRoundedRect(
+				QRectF(2, 8, size.width() - 4, h),
+				h / 2.,
+				h / 2.);
+		});
+	}
 	if (!_rippleTopRoundRadius
 		|| (sectionIndex > 0 && sectionIndex + 1 < getSectionsCount())) {
 		return RippleAnimation::RectMask(size);

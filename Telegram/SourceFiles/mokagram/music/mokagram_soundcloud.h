@@ -91,6 +91,11 @@ struct ArtistInfo {
 	QString name;
 	QString avatarUrl;
 	QString bannerUrl;
+	QString permalink;
+	QString description;
+	QString subscribers;
+	bool verified = false;
+	std::vector<Track> videos;
 };
 
 // Публичный профиль исполнителя SoundCloud, включая аватар и обложку страницы.
@@ -98,6 +103,8 @@ void LoadArtistInfo(
 	const QString &userId,
 	Fn<void(ArtistInfo)> done,
 	bool refresh = false);
+
+void LoadArtistLinks(const QString &userId, Fn<void(QStringList)> done);
 
 void ResolveTrackArtist(
 	const Track &track,
@@ -123,6 +130,7 @@ struct Album {
 	int releaseYear = 0;
 	// nullopt: some of the track artwork is unknown.
 	std::optional<QString> backdropArtworkUrl;
+	QString releaseDate;
 };
 
 void LoadArtistAlbums(
@@ -159,6 +167,10 @@ void TrackAlbums(
 	const QString &trackId,
 	Fn<void(std::vector<Album>)> done);
 
+void TrackPlaylists(
+	const QString &trackId,
+	Fn<void(std::vector<Album>)> done);
+
 // Треки альбома по порядку: числовой id SoundCloud или yt:... YouTube Music.
 void AlbumTracks(
 	const QString &albumId,
@@ -188,6 +200,7 @@ void LoadCachedAudio(
 
 // Картинка по ссылке (обложки). Результат кэшируется в памяти.
 void LoadImage(const QString &url, Fn<void(QImage)> done);
+void LoadPlaybackImage(const QString &url, Fn<void(QImage)> done);
 
 // Обложка трека SoundCloud по id документа клиента (пока не загружена, пустая).
 [[nodiscard]] QImage CoverForDocument(uint64 documentId);

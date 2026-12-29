@@ -7,11 +7,16 @@
 
 #include <QtGui/QColor>
 
+#include <rpl/producer.h>
+
+class PeerData;
+
 namespace Mokagram::Appearance {
 
 void RegisterSettings();
 
 // The interface style is fixed for the current process at startup.
+void InitInterfaceStyle();
 [[nodiscard]] bool UseMaterial3();
 
 // Применяет настройки к палитре и следит за их изменением и сменой темы.
@@ -22,5 +27,8 @@ void Start();
 
 // Сколько сообщений можно выделить за раз (100 или 3000 по настройке).
 [[nodiscard]] int SelectionLimit();
+
+[[nodiscard]] QString ChatListUsername(const PeerData &peer);
+[[nodiscard]] rpl::producer<> ChatListUsernameChanges();
 
 } // namespace Mokagram::Appearance

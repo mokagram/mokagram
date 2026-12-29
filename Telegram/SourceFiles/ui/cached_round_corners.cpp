@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/cached_round_corners.h"
+#include "media/view/media_view_appearance.h"
 
 #include "ui/chat/chat_style.h"
 #include "ui/image/image_prepare.h"
@@ -35,7 +36,7 @@ std::array<std::array<QImage, 4>, kCachedCornerRadiusCount> CachedMasks;
 	rect.fill(Qt::transparent);
 	{
 		auto p = QPainter(&rect);
-		PainterHighQualityEnabler hq(p);
+		auto hq = PainterHighQualityEnabler(p);
 
 		p.setCompositionMode(QPainter::CompositionMode_Source);
 		p.setPen(Qt::NoPen);
@@ -84,7 +85,7 @@ void CreatePaletteCorners() {
 	PrepareCorners(OverviewVideoCorners, st::overviewVideoStatusRadius, st::msgDateImgBg);
 	PrepareCorners(OverviewVideoSelectedCorners, st::overviewVideoStatusRadius, st::msgDateImgBgSelected);
 	PrepareCorners(ForwardCorners, st::roundRadiusLarge, st::historyForwardChooseBg);
-	PrepareCorners(MediaviewSaveCorners, st::mediaviewControllerRadius, st::mediaviewSaveMsgBg);
+	PrepareCorners(MediaviewSaveCorners, Media::View::ControllerRadius(), st::mediaviewSaveMsgBg);
 	PrepareCorners(StickerHoverCorners, st::roundRadiusSmall, st::emojiPanHover);
 	PrepareCorners(BotKeyboardCorners, st::roundRadiusSmall, st::botKbBg);
 

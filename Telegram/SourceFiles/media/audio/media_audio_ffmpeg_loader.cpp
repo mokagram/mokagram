@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ffmpeg/ffmpeg_utility.h"
 #include "media/media_common.h"
 
+#include <algorithm>
 #include <atomic>
 
 extern "C" {
@@ -209,17 +210,23 @@ int64_t AbstractFFMpegLoader::SeekFile(void *opaque, int64_t offset, int whence)
 AbstractAudioFFMpegLoader::AbstractAudioFFMpegLoader(
 	const Core::FileLocation &file,
 	const QByteArray &data,
-	bytes::vector &&buffer)
+	bytes::vector &&buffer,
+	int frequency)
 : AbstractFFMpegLoader(file, data, std::move(buffer))
-, _frame(FFmpeg::MakeFramePointer()) {
+, _frame(FFmpeg::MakeFramePointer())
+, _swrDstRate(frequency) {
 }
 
 void AbstractAudioFFMpegLoader::dropFramesTill(int64 samples) {
-	const auto isAfter = [&](const EnqueuedFrame &frame) {
-		return frame.position > samples;
-	};
 	const auto from = begin(_framesQueued);
-	const auto after = ranges::find_if(_framesQueued, isAfter);
+	// Mokagram: queued positions are appended in sample order.
+	const auto after = std::upper_bound(
+		from,
+		end(_framesQueued),
+		samples,
+		[](int64 position, const EnqueuedFrame &frame) {
+			return position < frame.position;
+		});
 	if (from == after) {
 		return;
 	}
@@ -658,17 +665,18 @@ auto AbstractAudioFFMpegLoader::readOrBufferForFilter(
 -> ReadResult {
 	enqueueNormalFrame(frame, samplesOverride);
 
+	// Mokagram: at normal speed the byte span does not need frame mutation.
+	if (!_filterGraph) {
+		return bytes::const_span(
+			reinterpret_cast<const bytes::type*>(frame->extended_data[0]),
+			samplesOverride * _outputSampleSize);
+	}
+
 	const auto was = frame->nb_samples;
 	frame->nb_samples = samplesOverride;
 	const auto guard = gsl::finally([&] {
 		frame->nb_samples = was;
 	});
-
-	if (!_filterGraph) {
-		return bytes::const_span(
-			reinterpret_cast<const bytes::type*>(frame->extended_data[0]),
-			frame->nb_samples * _outputSampleSize);
-	}
 	AvErrorWrap error = av_buffersrc_add_frame_flags(
 		_filterSrc,
 		frame,
@@ -692,8 +700,9 @@ AbstractAudioFFMpegLoader::~AbstractAudioFFMpegLoader() {
 FFMpegLoader::FFMpegLoader(
 	const Core::FileLocation &file,
 	const QByteArray &data,
-	bytes::vector &&buffer)
-: AbstractAudioFFMpegLoader(file, data, std::move(buffer)) {
+	bytes::vector &&buffer,
+	int frequency)
+: AbstractAudioFFMpegLoader(file, data, std::move(buffer), frequency) {
 }
 
 bool FFMpegLoader::open(crl::time positionMs, float64 speed) {

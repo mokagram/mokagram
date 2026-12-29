@@ -31,4 +31,7 @@ void UpdateIsland(
 	not_null<Ui::RpWidget*> anchor,
 	bool create);
 
+[[nodiscard]] QRect IslandHeaderOverlap(not_null<QWidget*> header);
+void SetIslandHeaderSpace(not_null<Ui::RpWidget*> header, QRect space);
+
 } // namespace Mokagram::Music

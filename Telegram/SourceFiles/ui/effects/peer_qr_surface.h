@@ -88,7 +88,10 @@ public:
 	[[nodiscard]] rpl::producer<not_null<QTouchEvent*>> touchPresses() const;
 	[[nodiscard]] PeerQrImageArgs prepareImage() const;
 	// Mokagram: capture the profile and its live layers without editor controls.
-	[[nodiscard]] Fn<bool(QImage&)> prepareProfileGif();
+	[[nodiscard]] Fn<bool(QImage&)> prepareProfileGif(
+		QImage cardImage,
+		Fn<QImage(int)> videoFrame,
+		Fn<void(QPainter&, crl::time)> paintStatus);
 	// the child's control tint lands on the clean backdrop inside its shape
 	void addControl(
 		not_null<QWidget*> control,

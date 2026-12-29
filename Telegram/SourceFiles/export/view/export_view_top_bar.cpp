@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "export/view/export_view_top_bar.h"
+#include "media/player/media_player_bar_style.h"
 
 #include "export/view/export_view_content.h"
 #include "ui/rect.h"
@@ -27,9 +28,9 @@ TopBar::TopBar(QWidget *parent, Content &&content)
 , _infoMiddle(this, st::exportTopBarLabel)
 , _infoRight(this, st::exportTopBarLabel)
 , _shadow(this)
-, _progress(this, st::mediaPlayerPlayback)
+, _progress(this, Media::Player::PlayerBarPlaybackStyle())
 , _button(this) {
-	resize(width(), st::mediaPlayerHeight + st::lineWidth);
+	resize(width(), Media::Player::PlayerBarHeight() + st::lineWidth);
 	_infoMiddle->setElisionMiddle(true);
 	_progress->setAttribute(Qt::WA_TransparentForMouseEvents);
 	updateData(std::move(content));
@@ -44,8 +45,8 @@ void TopBar::resizeToWidthInfo(int w) {
 		return;
 	}
 	const auto &infoFont = st::mediaPlayerName.style.font;
-	const auto infoTop = st::mediaPlayerNameTop - infoFont->ascent;
-	const auto padding = st::mediaPlayerPlayLeft + st::mediaPlayerPadding;
+	const auto infoTop = Media::Player::PlayerBarNameTop() - infoFont->ascent;
+	const auto padding = Media::Player::PlayerBarPlayLeft() + st::mediaPlayerPadding;
 	const auto spacing = infoFont->spacew;
 	_infoLeft->moveToLeft(padding, infoTop);
 	auto availableWidth = w;
@@ -100,15 +101,15 @@ void TopBar::resizeEvent(QResizeEvent *e) {
 	_button->setGeometry(0, 0, width(), height() - st::lineWidth);
 	_progress->setGeometry(
 		0,
-		height() - st::mediaPlayerPlayback.fullWidth,
+		height() - Media::Player::PlayerBarPlaybackStyle().fullWidth,
 		width(),
-		st::mediaPlayerPlayback.fullWidth);
+		Media::Player::PlayerBarPlaybackStyle().fullWidth);
 }
 
 void TopBar::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
 	auto fill = e->rect().intersected(
-		QRect(0, 0, width(), st::mediaPlayerHeight + st::lineWidth));
+		QRect(0, 0, width(), Media::Player::PlayerBarHeight() + st::lineWidth));
 	if (!fill.isEmpty()) {
 		p.fillRect(fill, st::mediaPlayerBg);
 	}

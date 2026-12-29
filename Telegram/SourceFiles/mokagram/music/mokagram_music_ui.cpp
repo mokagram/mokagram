@@ -3,12 +3,18 @@
 // of MOKAGRAM_NOTICE.md (section 7(b)): keep this notice when copying.
 // mokagram-id: 7b8dec14
 #include "mokagram/music/mokagram_music_ui.h"
+#include "mokagram/music/rust_queue_policy.h"
+#include "mokagram/music/rust_player_view.h"
+#include "mokagram/music/rust_button_widget.h"
+#include "mokagram/music/rust_player_controls.h"
+#include "mokagram/music/rust_seek_widget.h"
 #include "media/audio/media_audio_ffmpeg_loader.h"
 #include "mokagram/music/mokagram_tyanka_hikka.h"
 #include "mokagram/music/mokagram_music_presence.h"
 #include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/ui/mokagram_box_parts.h"
 #include "mokagram/lang/mokagram_lang.h"
+#include "lang/lang_keys.h"
 #include "ui/widgets/rp_window.h"
 #include "ui/boxes/confirm_box.h"
 #include "mokagram/misc/mokagram_misc.h"
@@ -21,13 +27,18 @@
 #include "mokagram/music/mokagram_lyrics.h"
 #include "mokagram/music/mokagram_lyrics_ui.h"
 #include "mokagram/music/mokagram_player_style.h"
+#include "mokagram/music/mokagram_player_text.h"
 #include "mokagram/music/mokagram_motion.h"
 #include "mokagram/perf/mokagram_perf.h"
 #include "media/clip/media_clip_reader.h"
+#include "media/streaming/media_streaming_instance.h"
 #include "styles/style_mokagram_motion.h"
+#include "styles/style_info.h"
+#include "styles/style_media_view.h"
 #include "mokagram/settings/mokagram_settings.h"
 #include <QtGui/QClipboard>
 #include <QtGui/QDesktopServices>
+#include <QtGui/QScreen>
 #include <QtCore/QUrl>
 #include <QtNetwork/QLocalServer>
 #include <QtNetwork/QLocalSocket>
@@ -40,6 +51,7 @@
 
 #include "mokagram/settings/mokagram_settings_box.h"
 
+#include "base/event_filter.h"
 #include "base/invoke_queued.h"
 #include "base/timer.h"
 #include "base/unixtime.h"
@@ -56,6 +68,7 @@
 #include "data/data_media_types.h"
 #include "data/data_saved_music.h"
 #include "data/data_search_controller.h"
+#include "data/data_peer_values.h"
 #include "data/data_thread.h"
 #include "data/data_user.h"
 #include "history/history.h"
@@ -67,6 +80,7 @@
 #include "ui/chat/attach/attach_prepare.h"
 #include "ui/widgets/continuous_sliders.h"
 #include "ui/widgets/popup_menu.h"
+#include "ui/widgets/menu/menu_action.h"
 #include "window/window_peer_menu.h"
 #include "boxes/peer_list_controllers.h"
 #include "styles/style_menu_icons.h"
@@ -85,14 +99,32 @@
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_session.h"
+#include "media/media_video_encode.h"
+#include "core/file_utilities.h"
+#include <crl/crl_async.h>
+#include <QtCore/QTemporaryFile>
+#include <QtCore/QTemporaryDir>
+#include <QtCore/QSaveFile>
+#include <atomic>
 #include "main/main_session.h"
 #include "media/audio/media_audio.h"
 #include "media/player/media_player_instance.h"
 #include "ui/effects/animations.h"
+#include "ui/effects/radial_animation.h"
+#include <QtCore/QCache>
+#include <QtCore/QCollator>
+#include <QtCore/QDate>
+#include <QtCore/QDateTime>
+#include <QtGui/QPainterPathStroker>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QGraphicsEffect>
 #include <QtWidgets/QLineEdit>
+#include <QtWidgets/QLabel>
+#include <QtWidgets/QMenu>
 #include <QtWidgets/QPushButton>
+#include <QtWidgets/QStyleOptionToolButton>
+#include <QtWidgets/QStylePainter>
+#include <QtWidgets/QTextEdit>
 #include <QtWidgets/QToolButton>
 #include <array>
 #include <span>
@@ -118,6 +150,8 @@
 #include "ui/wrap/vertical_layout_reorder.h"
 #include "ui/widgets/scroll_area.h"
 #include "media/player/media_player_volume_controller.h"
+#include "window/section_memento.h"
+#include "window/section_widget.h"
 #include "window/window_session_controller.h"
 #include "mainwidget.h"
 #include "window/window_peer_menu.h"
@@ -288,16 +322,32 @@ constexpr auto kMusicListGap = 8;
 constexpr auto kFeaturedArtistHeight = 96;
 constexpr auto kFeaturedArtistArtSize = 64;
 constexpr auto kFeaturedArtistButtonWidth = 112;
-constexpr auto kArtistTrackPageSize = 12;
+constexpr auto kArtistInitialVisibleTracks = 5;
 
-struct Radio {
+struct Radio : QueuePolicy::RadioRuntime {
 	Track seed;
 	QString sourceId;
 	std::set<QString> seen;
 	std::set<QString> cursors;
 	QString next;
-	bool exhausted = false;
-	bool loading = false;
+
+	[[nodiscard]] bool acceptPage(bool lastPage, bool empty, int pagesLeft) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		return QueuePolicy::mokagram_queue_accept_radio_page(
+			*this, lastPage, empty, pagesLeft);
+#else
+		exhausted = lastPage;
+		return empty && !exhausted && pagesLeft > 1;
+#endif
+	}
+
+	void finishRefill() {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		QueuePolicy::mokagram_queue_finish_radio_refill(*this);
+#else
+		loading = false;
+#endif
+	}
 };
 
 struct QueueAlbum {
@@ -305,9 +355,252 @@ struct QueueAlbum {
 	std::vector<QString> trackIds;
 };
 
-struct Queue {
+bool StreamEnabled();
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+extern "C" {
+static bool QueuePolicyStreamEnabled();
+} // extern "C"
+#endif
+
+enum class WaveMode { Mix, Chill, Energy, Fresh };
+
+class QueueControl : private QueuePolicy::Runtime {
+public:
+	// The fullscreen view already reads the selected row directly.
+	using QueuePolicy::Runtime::index;
+
+	[[nodiscard]] bool isCustom() const { return custom; }
+	[[nodiscard]] bool isStream() const { return stream; }
+	[[nodiscard]] auto playbackToken() const { return playbackGeneration; }
+
+	std::optional<WaveMode> wave;
+	WaveMode waveChoice = WaveMode::Mix;
+	std::shared_ptr<Radio> pendingWave;
+	QString waveError;
+
+	void resetSession() {
+		wave.reset();
+		waveChoice = WaveMode::Mix;
+		pendingWave.reset();
+		waveError.clear();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		QueuePolicy::mokagram_queue_reset_session(*this);
+#else
+		beginPlaybackRequest();
+		replaceTracks(false);
+		index = -1;
+		recorded = true;
+#endif
+	}
+
+	void replaceTracks(bool useStream) {
+		wave.reset();
+		pendingWave.reset();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		QueuePolicy::mokagram_queue_replace_tracks(*this, useStream);
+#else
+		cancelPendingRadio();
+		stream = useStream;
+		waiting = false;
+		invalidateStream();
+		custom = false;
+#endif
+	}
+
+	void setCustom(bool value) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		QueuePolicy::mokagram_queue_set_custom(*this, value);
+#else
+		custom = value;
+#endif
+	}
+
+	std::uint64_t beginPlaybackRequest() {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		return QueuePolicy::mokagram_queue_begin_playback_request(*this);
+#else
+		return ++playbackGeneration;
+#endif
+	}
+
+	[[nodiscard]] auto selectTrack(int row, bool providerChanged) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		return QueuePolicy::mokagram_queue_select_track(*this, row, providerChanged);
+#else
+		if (providerChanged) {
+			invalidateStream();
+		}
+		waiting = false;
+		const auto token = beginPlaybackRequest();
+		index = row;
+		return token;
+#endif
+	}
+
+	void playbackStarted(bool recordListen) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		QueuePolicy::mokagram_queue_playback_started(*this, recordListen);
+#else
+		recorded = !recordListen;
+#endif
+	}
+
+	[[nodiscard]] bool recordListen(bool hasTrack) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		return QueuePolicy::mokagram_queue_record_listen(*this, hasTrack);
+#else
+		return hasTrack && !std::exchange(recorded, true);
+#endif
+	}
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+	using PendingRadioToken = QueuePolicy::RadioRequest;
+#else
+	using PendingRadioToken = std::uint64_t;
+#endif
+
+	[[nodiscard]] PendingRadioToken beginPendingRadio(
+			[[maybe_unused]] const std::shared_ptr<Radio> &radio) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		return QueuePolicy::mokagram_queue_begin_radio_request(*this);
+#else
+		_pendingRadio = radio;
+		return playbackGeneration;
+#endif
+	}
+
+	[[nodiscard]] bool isPendingRadio(
+			[[maybe_unused]] const std::shared_ptr<Radio> &radio,
+			PendingRadioToken token) const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		return QueuePolicy::mokagram_queue_valid_radio_request(*this, token);
+#else
+		return _pendingRadio == radio && token == playbackGeneration;
+#endif
+	}
+
+	void cancelPendingRadio() {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		QueuePolicy::mokagram_queue_cancel_radio_request(*this);
+#else
+		_pendingRadio.reset();
+#endif
+	}
+
+	void commitRadio() {
+		wave.reset();
+		pendingWave.reset();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		QueuePolicy::mokagram_queue_commit_radio(*this);
+#else
+		beginPlaybackRequest();
+		replaceTracks(false);
+		index = 0;
+#endif
+	}
+
+	[[nodiscard]] QueuePolicy::RadioRefill beginRadioRefill(Radio &radio) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		return QueuePolicy::mokagram_queue_begin_radio_refill(*this, radio);
+#else
+		using Result = QueuePolicy::RadioRefill;
+		if (radio.loading) {
+			return Result::Idle;
+		} else if (radio.exhausted) {
+			return takeWaiting() ? Result::Exhausted : Result::Idle;
+		}
+		radio.loading = true;
+		return Result::Fetch;
+#endif
+	}
+
+	void invalidateStream() {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		QueuePolicy::mokagram_queue_invalidate_stream(*this);
+#else
+		if (++streamGeneration == 0) {
+			++streamGeneration;
+		}
+		refilling = false;
+#endif
+	}
+
+	void waitForRefill(bool startStream) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		QueuePolicy::mokagram_queue_wait_for_refill(*this, startStream);
+#else
+		stream |= startStream;
+		waiting = true;
+#endif
+	}
+
+	[[nodiscard]] QueuePolicy::StreamRequest beginStreamRefill() {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		return QueuePolicy::mokagram_queue_begin_stream_refill(
+			*this, QueuePolicyStreamEnabled);
+#else
+		if (!stream || refilling || !StreamEnabled()) {
+			return {};
+		}
+		refilling = true;
+		return { streamGeneration };
+#endif
+	}
+
+	[[nodiscard]] bool keepVideoRefill(QueuePolicy::StreamRequest request) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		return QueuePolicy::mokagram_queue_keep_video_refill(
+			*this, request, QueuePolicyStreamEnabled);
+#else
+		if (request.generation != streamGeneration) {
+			return false;
+		}
+		if (StreamEnabled()) {
+			return true;
+		}
+		refilling = false;
+		waiting = false;
+		return false;
+#endif
+	}
+
+	[[nodiscard]] bool finishStreamRefill(QueuePolicy::StreamRequest request) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		return QueuePolicy::mokagram_queue_finish_stream_refill(*this, request);
+#else
+		if (request.generation != streamGeneration) {
+			return false;
+		}
+		refilling = false;
+		return true;
+#endif
+	}
+
+	[[nodiscard]] bool takeWaiting() {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		return QueuePolicy::mokagram_queue_take_waiting(*this);
+#else
+		return base::take(waiting);
+#endif
+	}
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+	[[nodiscard]] int moveRow(int count, int row, int delta) {
+		return QueuePolicy::mokagram_queue_move(*this, count, row, delta);
+	}
+
+	[[nodiscard]] int removeRow(int count, int row) {
+		return QueuePolicy::mokagram_queue_remove(*this, count, row);
+	}
+#else
+private:
+	std::shared_ptr<Radio> _pendingRadio;
+#endif
+};
+
+struct Queue : QueueControl {
 	std::shared_ptr<Radio> radio;
-	std::shared_ptr<Radio> pendingRadio;
 	base::flat_map<QString, FullMsgId> messages;
 	base::weak_ptr<Main::Session> session;
 	std::vector<Track> tracks;       // очередь воспроизведения
@@ -319,12 +612,9 @@ struct Queue {
 	int tab = 0;                     // 0 поиск, 1 лайкнутые, 2 для вас
 	Track current;                   // играющий трек (с разобранными ссылками)
 	std::shared_ptr<const Album> currentAlbum;
-	bool recorded = true;            // прослушивание уже записано в историю
 	QString lastQuery;
-	bool custom = false;             // очередь собрана вручную
-	int index = -1;
+	QStringList recentQueries;
 	QString currentId;
-	int pendingToken = 0;
 	rpl::lifetime lifetime;
 	rpl::event_stream<> changes;
 	base::weak_ptr<Window::SessionController> controller;
@@ -332,10 +622,6 @@ struct Queue {
 	bool telegramSearch = false;
 	PeerId selectedChat;
 	// Умный поток: очередь сама пополняется, пока играет.
-	bool stream = false;
-	bool refilling = false;
-	bool waiting = false;            // очередь кончилась, ждём пополнения
-	int streamEpoch = 0;
 	std::set<QString> autoIds;       // добавлено подборщиком, не вручную
 };
 
@@ -383,9 +669,8 @@ Queue &QueueState() {
 void BindController(not_null<Window::SessionController*> controller) {
 	auto &queue = QueueState();
 	if (queue.session.get() != &controller->session()) {
-		++queue.pendingToken;
+		queue.resetSession();
 		queue.radio.reset();
-		queue.pendingRadio.reset();
 		queue.messages.clear();
 		queue.selectedChat = {};
 		queue.tracks.clear();
@@ -396,13 +681,7 @@ void BindController(not_null<Window::SessionController*> controller) {
 		queue.currentAlbum.reset();
 		queue.currentId.clear();
 		queue.lastQuery.clear();
-		queue.index = -1;
-		queue.custom = false;
-		queue.recorded = true;
-		queue.stream = false;
-		queue.refilling = false;
-		queue.waiting = false;
-		++queue.streamEpoch;
+		queue.recentQueries.clear();
 		queue.autoIds.clear();
 		queue.session = base::make_weak(&controller->session());
 	}
@@ -594,7 +873,7 @@ void LoadQueuePlaybackCover(uint64 documentId, const Track &track) {
 		QueueState().changes.fire({});
 	};
 	const auto preview = ArtUrl(track.artworkUrl, u"t500x500"_q);
-	LoadImage(preview, updateCover);
+	LoadPlaybackImage(preview, updateCover);
 
 	auto url = QUrl(preview);
 	if (!url.host().endsWith(u".googleusercontent.com"_q)) {
@@ -610,7 +889,7 @@ void LoadQueuePlaybackCover(uint64 documentId, const Track &track) {
 	url.setPath(path);
 	const auto large = url.toString(QUrl::FullyEncoded);
 	if (large != preview) {
-		LoadImage(large, updateCover);
+		LoadPlaybackImage(large, updateCover);
 	}
 }
 
@@ -664,13 +943,12 @@ void ResolveLocalSoundCloud(const Track &track, Fn<void(Track)> done) {
 	});
 }
 
-void LoadLocalArtwork(const Track &track, Fn<void(QImage)> done) {
-	ResolveLocalSoundCloud(track, [done = std::move(done)](Track match) mutable {
-		LoadImage(
-			match.id.isEmpty()
-				? QString()
-				: ArtUrl(match.artworkUrl, u"t500x500"_q),
-			std::move(done));
+void LoadLocalArtwork(const Track &track, Fn<void(QImage)> done, bool playback = false) {
+	ResolveLocalSoundCloud(track, [done = std::move(done), playback](Track match) mutable {
+		const auto url = match.id.isEmpty()
+			? QString()
+			: ArtUrl(match.artworkUrl, playback ? u"t500x500"_q : u"t200x200"_q);
+		(playback ? LoadPlaybackImage : LoadImage)(url, std::move(done));
 	});
 }
 
@@ -728,10 +1006,9 @@ void ResolveThen(const Track &track, Fn<void(Track, QString)> done) {
 // Возвращает true, если трек пропущен в первые секунды.
 bool RecordCurrentListen(bool finished) {
 	auto &queue = QueueState();
-	if (queue.recorded || queue.current.id.isEmpty()) {
+	if (!queue.recordListen(!queue.current.id.isEmpty())) {
 		return false;
 	}
-	queue.recorded = true;
 	auto listened = queue.current.durationMs;
 	if (!finished) {
 		const auto state = Media::Player::instance()->getState(AudioMsgId::Type::Song);
@@ -743,7 +1020,7 @@ bool RecordCurrentListen(bool finished) {
 }
 
 bool StreamEnabled() {
-	return Mokagram::Settings::Bool(u"music.smart_stream"_q);
+	return QueueState().wave.has_value() || Mokagram::Settings::Bool(u"music.smart_stream"_q);
 }
 
 // Убирает из хвоста очереди то, что добавил подборщик (после позиции from).
@@ -795,7 +1072,7 @@ void FetchRadioBatch(
 		}
 		radio->cursors.insert(cursor);
 		radio->next = page.next;
-		radio->exhausted = page.next.isEmpty()
+		const auto exhausted = page.next.isEmpty()
 			|| radio->cursors.contains(page.next);
 		auto tracks = std::vector<Track>();
 		for (auto &track : page.tracks) {
@@ -804,7 +1081,7 @@ void FetchRadioBatch(
 				tracks.push_back(std::move(track));
 			}
 		}
-		if (tracks.empty() && !radio->exhausted && pagesLeft > 1) {
+		if (radio->acceptPage(exhausted, tracks.empty(), pagesLeft)) {
 			FetchRadioBatch(radio, valid, done, pagesLeft - 1);
 		} else {
 			done(std::move(tracks), QString());
@@ -815,23 +1092,24 @@ void FetchRadioBatch(
 void RefillRadio() {
 	auto &queue = QueueState();
 	const auto radio = queue.radio;
-	if (!radio || radio->loading) {
+	if (!radio) {
 		return;
 	}
-	if (radio->exhausted) {
-		if (!base::take(queue.waiting)) {
-			return;
-		}
+	switch (queue.beginRadioRefill(*radio)) {
+	case QueuePolicy::RadioRefill::Idle:
+		return;
+	case QueuePolicy::RadioRefill::Exhausted:
 		if (const auto controller = queue.controller.get()) {
 			controller->showToast(QString::fromUtf8(Mokagram::Lang::Tr(
 				"Радио закончилось. Запустите радио от другого трека.")));
 		}
 		return;
+	case QueuePolicy::RadioRefill::Fetch:
+		break;
 	}
 	for (const auto &track : queue.tracks) {
 		RememberRadioTrack(*radio, track);
 	}
-	radio->loading = true;
 	const auto session = queue.session;
 	const auto valid = [=] {
 		return session && QueueState().session.get() == session.get()
@@ -839,7 +1117,7 @@ void RefillRadio() {
 	};
 	FetchRadioBatch(radio, valid, [=](std::vector<Track> tracks, QString error) {
 		auto &queue = QueueState();
-		radio->loading = false;
+		radio->finishRefill();
 		auto queued = Radio();
 		for (const auto &track : queue.tracks) {
 			RememberRadioTrack(queued, track);
@@ -850,7 +1128,7 @@ void RefillRadio() {
 				queue.tracks.push_back(std::move(track));
 			}
 		}
-		const auto waiting = base::take(queue.waiting);
+		const auto waiting = queue.takeWaiting();
 		queue.changes.fire({});
 		PrefetchUpcoming();
 		if (waiting && queue.index + 1 < int(queue.tracks.size())) {
@@ -873,7 +1151,7 @@ void CommitRadio(
 		const QString &path) {
 	auto &queue = QueueState();
 	const auto controller = queue.controller.get();
-	queue.pendingRadio.reset();
+	queue.cancelPendingRadio();
 	if (!controller) {
 		return;
 	}
@@ -894,26 +1172,19 @@ void CommitRadio(
 	if (!keepPlaying) {
 		RecordCurrentListen(false);
 	}
-	++queue.pendingToken;
-	++queue.streamEpoch;
-	queue.pendingRadio.reset();
+	queue.commitRadio();
 	queue.radio = radio;
-	queue.stream = false;
-	queue.refilling = false;
-	queue.waiting = false;
-	queue.custom = false;
 	queue.autoIds.clear();
 	queue.tracks = { seed };
 	queue.album = {};
 	queue.currentAlbum.reset();
 	queue.tracks.insert(queue.tracks.end(), tracks.begin(), tracks.end());
-	queue.index = 0;
 	queue.currentId = seed.id;
 	if (!keepPlaying && IsTelegramTrack(seed)) {
 		PlayIndex(0);
 	} else if (!keepPlaying) {
 		queue.current = seed;
-		queue.recorded = false;
+		queue.playbackStarted(true);
 		const auto document = MakeDocument(&controller->session(), seed, path);
 		LoadQueuePlaybackCover(document->id, seed);
 		Media::Player::instance()->play(
@@ -932,7 +1203,7 @@ void CommitRadio(
 }
 
 void FailRadio() {
-	QueueState().pendingRadio.reset();
+	QueueState().cancelPendingRadio();
 	if (const auto controller = QueueState().controller.get()) {
 		controller->showToast(QString::fromUtf8(Mokagram::Lang::Tr(
 			"Не удалось загрузить радио. Попробуйте ещё раз.")));
@@ -988,14 +1259,12 @@ void StartRadio(
 	radio->seed = seed;
 	radio->sourceId = IsTelegramTrack(seed) ? QString() : seed.id;
 	RememberRadioTrack(*radio, seed);
-	queue.pendingRadio = radio;
+	const auto token = queue.beginPendingRadio(radio);
 	const auto session = queue.session;
-	const auto token = queue.pendingToken;
 	const auto playback = Media::Player::instance()->current(AudioMsgId::Type::Song);
 	const auto valid = [=] {
 		return session && QueueState().session.get() == session.get()
-			&& QueueState().pendingRadio == radio
-			&& QueueState().pendingToken == token
+			&& QueueState().isPendingRadio(radio, token)
 			&& Media::Player::instance()->current(AudioMsgId::Type::Song) == playback;
 	};
 	controller->showToast(QString::fromUtf8(Mokagram::Lang::Tr(
@@ -1007,7 +1276,7 @@ void StartRadio(
 				return;
 			}
 			if (!error.isEmpty() || tracks.empty()) {
-				QueueState().pendingRadio.reset();
+				QueueState().cancelPendingRadio();
 				controller->showToast(error.isEmpty()
 					? QString::fromUtf8(Mokagram::Lang::Tr(
 						"Нет новых подходящих треков для радио."))
@@ -1040,7 +1309,7 @@ void StartRadio(
 				return;
 			}
 		}
-		QueueState().pendingRadio.reset();
+		QueueState().cancelPendingRadio();
 		if (const auto controller = QueueState().controller.get()) {
 			controller->showToast(QString::fromUtf8(Mokagram::Lang::Tr(
 				result.error.isEmpty()
@@ -1050,10 +1319,30 @@ void StartRadio(
 	});
 }
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+not_null<Ui::Menu::ItemBase*> AddCompactPopupAction(
+	not_null<Ui::PopupMenu*> popup, const QString &text, Fn<void()> callback,
+	const style::icon *icon);
+not_null<Ui::PopupMenu*> AddCompactPopupSubmenu(
+	not_null<Ui::PopupMenu*> popup, const QString &text, const style::icon *icon);
+#endif
+
+not_null<Ui::Menu::ItemBase*> AddMusicPopupAction(
+		not_null<Ui::PopupMenu*> menu, const QString &text, Fn<void()> callback,
+		const style::icon *icon, bool compact) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (compact) {
+		return AddCompactPopupAction(menu, text, std::move(callback), icon);
+	}
+#endif
+	return menu->addAction(text, std::move(callback), icon);
+}
+
 void AddRadioAction(
 		not_null<Ui::PopupMenu*> menu,
 		not_null<Window::SessionController*> controller,
-		const Track &track) {
+		const Track &track,
+		bool compact = false) {
 	const auto supported = IsTelegramTrack(track)
 		? (!track.title.trimmed().isEmpty() && !track.artist.trimmed().isEmpty())
 		: (track.id.toULongLong() != 0);
@@ -1063,11 +1352,35 @@ void AddRadioAction(
 		? Mokagram::Lang::Tr("Радио недоступно: автор скрыт")
 		: Mokagram::Lang::Tr("Радио по треку");
 	const auto weak = base::make_weak(controller);
-	menu->addAction(QString::fromUtf8(text), [=] {
+	AddMusicPopupAction(menu, QString::fromUtf8(text), [=] {
 		if (const auto controller = weak.get()) {
 			StartRadio(controller, track);
 		}
-	}, &st::menuIconSoundOn)->setEnabled(supported && !IsArtistBlocked(track));
+	}, &st::menuIconSoundOn, compact)->setEnabled(supported && !IsArtistBlocked(track));
+}
+
+// Keep the personalized order within each mood, including untagged fallbacks.
+void RankWave(std::vector<Track> &tracks, WaveMode mode) {
+	if (mode == WaveMode::Fresh) {
+		std::stable_sort(tracks.begin(), tracks.end(), [](const Track &a, const Track &b) {
+			return a.createdAt > b.createdAt;
+		});
+	} else if (mode != WaveMode::Mix) {
+		static const auto chill = QRegularExpression(
+			u"chill|ambient|lo.?fi|relax|acoustic|slowed|dream pop|спокой|акустик"_q,
+			QRegularExpression::CaseInsensitiveOption);
+		static const auto energy = QRegularExpression(
+			u"dance|edm|phonk|techno|house|drum.?and.?bass|dnb|punk|metal|hardstyle|sped up|фонк|панк"_q,
+			QRegularExpression::CaseInsensitiveOption);
+		const auto &pattern = mode == WaveMode::Chill ? chill : energy;
+		std::stable_partition(tracks.begin(), tracks.end(), [&](const Track &track) {
+			return track.genre.contains(pattern) || std::ranges::any_of(track.tags, [&](const QString &tag) { return tag.contains(pattern); })
+				|| track.title.contains(pattern);
+		});
+	}
+	if (tracks.size() > 12) {
+		tracks.resize(12);
+	}
 }
 
 // Дозагрузка очереди с учётом того, что играет сейчас и что недавно было.
@@ -1077,25 +1390,26 @@ void RefillStream() {
 		RefillRadio();
 		return;
 	}
-	if (!queue.stream || queue.refilling || !StreamEnabled()) {
+	const auto request = queue.beginStreamRefill();
+	if (!request) {
 		return;
 	}
-	queue.refilling = true;
-	const auto epoch = queue.streamEpoch;
 	const auto videoId = queue.current.videoId;
 	const auto finish = [=](std::vector<Track> tracks, QString note) {
 		auto &queue = QueueState();
-		if (epoch != queue.streamEpoch) {
+		if (!queue.finishStreamRefill(request)) {
 			return;
 		}
-		queue.refilling = false;
+		if (queue.wave) {
+			RankWave(tracks, *queue.wave);
+		}
 		for (auto &t : tracks) {
 			queue.autoIds.insert(t.id);
 			queue.tracks.push_back(std::move(t));
 		}
 		queue.changes.fire({});
 		PrefetchUpcoming();
-		if (base::take(queue.waiting)
+		if (queue.takeWaiting()
 			&& (videoId.isEmpty() || UsesQueue(Media::Player::instance()->current(
 				AudioMsgId::Type::Song)))) {
 			if (queue.index + 1 < int(queue.tracks.size())) {
@@ -1108,12 +1422,7 @@ void RefillStream() {
 	if (!videoId.isEmpty()) {
 		LoadYouTubeMusicRecommendations(videoId, [=](std::vector<Track> tracks) {
 			auto &queue = QueueState();
-			if (epoch != queue.streamEpoch) {
-				return;
-			}
-			if (!StreamEnabled()) {
-				queue.refilling = false;
-				queue.waiting = false;
+			if (!queue.keepVideoRefill(request)) {
 				return;
 			}
 			auto seen = std::set<QString>();
@@ -1149,38 +1458,103 @@ void RefillStream() {
 			context.avoid.push_back(queue.tracks[i]);
 		}
 	}
-	BuildStream(std::move(context), 12, finish);
+	BuildStream(std::move(context), queue.wave ? 24 : 12, finish);
 }
 
-// Три следующих трека готовим заранее: переход на них будет без загрузки.
-// Telegram-треки стримит сам плеер, их не трогаем.
-void PrefetchUpcoming() {
+[[nodiscard]] const Track *UpcomingAudioPrefetchTrack() {
 	const auto &queue = QueueState();
-	const auto token = queue.pendingToken;
-	for (auto i = queue.index + 1, left = 3
-		; left > 0 && i < int(queue.tracks.size())
-		; ++i) {
-		const auto &track = queue.tracks[i];
-		if (!CanPlayTrack(track) || IsTelegramTrack(track)) {
-			continue;
+	const auto &settings = Core::App().settings();
+	const auto repeat = settings.playerRepeatMode();
+	const auto sequential = queue.radio || queue.isStream();
+	if (queue.index < 0 || queue.index >= int(queue.tracks.size())
+		|| repeat == Media::RepeatMode::One
+		|| (!sequential && settings.playerOrderMode() == Media::OrderMode::Shuffle)) {
+		return nullptr;
+	}
+	const auto begin = queue.tracks.begin();
+	const auto end = queue.tracks.end();
+	const auto next = std::find_if(begin + queue.index + 1, end, CanPlayTrack);
+	if (next != end) {
+		return &*next;
+	}
+	if (!sequential && repeat == Media::RepeatMode::All) {
+		const auto current = begin + queue.index;
+		const auto wrapped = std::find_if(begin, current, CanPlayTrack);
+		if (wrapped != current) {
+			return &*wrapped;
 		}
-		if (track.unavailable) {
-			// Феллбек из YouTube Music кэшируется так же, как треки SoundCloud.
-			DownloadYouTubeMusic(track, [](const QString &, const QString &) {});
-			--left;
-			continue;
-		}
-		if (!track.id.toULongLong()) {
-			continue;
-		}
-		--left;
-		ResolveThen(track, [=](Track next, QString error) {
-			if (error.isEmpty() && token == QueueState().pendingToken) {
+	}
+	return nullptr;
+}
+
+void PrefetchUpcoming() {
+	const auto track = UpcomingAudioPrefetchTrack();
+	if (!track || IsTelegramTrack(*track)) {
+		return;
+	}
+	if (track->unavailable) {
+		DownloadYouTubeMusic(*track, [](const QString &, const QString &) {});
+	} else if (track->id.toULongLong()) {
+		const auto token = QueueState().playbackToken();
+		const auto id = track->id;
+		ResolveThen(*track, [=](Track next, QString error) {
+			const auto upcoming = UpcomingAudioPrefetchTrack();
+			if (error.isEmpty() && token == QueueState().playbackToken()
+				&& upcoming && upcoming->id == id) {
 				Download(next, [](const QString &, const QString &) {});
 			}
 		});
 	}
 }
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+QueuePolicy::State QueuePolicyState(const Queue &queue) {
+	const auto &settings = Core::App().settings();
+	const auto repeat = settings.playerRepeatMode();
+	return {
+		.count = int(queue.tracks.size()),
+		.current = queue.index,
+		.radio = bool(queue.radio),
+		.radioExhausted = queue.radio && queue.radio->exhausted,
+		.stream = queue.isStream(),
+		.repeatOne = repeat == Media::RepeatMode::One,
+		.repeatAll = repeat == Media::RepeatMode::All,
+		.shuffle = settings.playerOrderMode() == Media::OrderMode::Shuffle,
+	};
+}
+
+extern "C" {
+
+static bool QueuePolicyAutoplayEnabled() {
+	return !base::options::value<bool>(Media::Player::kOptionDisableAutoplayNext)
+		&& Mokagram::Settings::Bool(u"player.autoplay_next"_q);
+}
+
+static bool QueuePolicyStreamEnabled() {
+	return StreamEnabled();
+}
+
+static std::int32_t QueuePolicyRandomIndex(std::int32_t count) {
+	return base::RandomIndex(count);
+}
+
+} // extern "C"
+
+void ApplyQueueAdvance(Queue &queue, QueuePolicy::Advance advance) {
+	switch (advance.action) {
+	case QueuePolicy::Action::None: return;
+	case QueuePolicy::Action::Play: PlayIndex(advance.index); return;
+	case QueuePolicy::Action::PlaySkippingUnavailable:
+		PlayIndex(advance.index, true);
+		return;
+	case QueuePolicy::Action::StartStream:
+	case QueuePolicy::Action::Refill:
+		queue.waitForRefill(advance.action == QueuePolicy::Action::StartStream);
+		RefillStream();
+		return;
+	}
+}
+#endif
 
 void Subscribe() {
 	auto &queue = QueueState();
@@ -1215,6 +1589,13 @@ void Subscribe() {
 		}
 		if (Media::Player::IsStoppedAtEnd(state.state)) {
 			RecordCurrentListen(true);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+			ApplyQueueAdvance(queue, QueuePolicy::mokagram_queue_eof(
+				QueuePolicyState(queue),
+				QueuePolicyAutoplayEnabled,
+				QueuePolicyStreamEnabled,
+				QueuePolicyRandomIndex));
+#else
 			const auto count = int(queue.tracks.size());
 			const auto &settings = Core::App().settings();
 			if (settings.playerRepeatMode() == Media::RepeatMode::One) {
@@ -1223,11 +1604,11 @@ void Subscribe() {
 					Media::Player::kOptionDisableAutoplayNext)
 				|| !Mokagram::Settings::Bool(u"player.autoplay_next"_q)) {
 				return;
-			} else if (queue.radio || queue.stream) {
+			} else if (queue.radio || queue.isStream()) {
 				if (queue.index + 1 < count) {
 					PlayIndex(queue.index + 1, true);
 				} else {
-					queue.waiting = true;
+					queue.waitForRefill(false);
 					RefillStream();
 				}
 			} else if (settings.playerOrderMode() == Media::OrderMode::Shuffle
@@ -1244,10 +1625,10 @@ void Subscribe() {
 				PlayIndex(0);
 			} else if (StreamEnabled()) {
 				// Вечная очередь продолжает даже один трек из EP или локальный трек.
-				queue.stream = true;
-				queue.waiting = true;
+				queue.waitForRefill(true);
 				RefillStream();
 			}
+#endif
 		}
 	}, queue.lifetime);
 }
@@ -1261,20 +1642,15 @@ void PlayIndex(int index, bool skipUnavailable) {
 	Subscribe();
 	const auto previousArtist = queue.current.artistId;
 	const auto skippedEarly = RecordCurrentListen(false);
-	if (skippedEarly && queue.stream && !previousArtist.isEmpty()) {
+	if (skippedEarly && queue.isStream() && !previousArtist.isEmpty()) {
 		// Пропуск в первые секунды: убираем автора из предстоящих авто-треков.
 		DropUpcoming([=](const Track &t) {
 			return t.artistId == previousArtist;
 		}, std::max(queue.index, index), true);
 	}
 	const auto track = queue.tracks[index];
-	if (track.videoId.isEmpty() != queue.current.videoId.isEmpty()) {
-		++queue.streamEpoch;
-		queue.refilling = false;
-	}
-	queue.waiting = false;
-	const auto token = ++queue.pendingToken;
-	queue.index = index;
+	const auto token = queue.selectTrack(
+		index, track.videoId.isEmpty() != queue.current.videoId.isEmpty());
 	queue.currentId = track.id;
 	queue.changes.fire({});
 	if (IsTelegramTrack(track)) {
@@ -1289,7 +1665,7 @@ void PlayIndex(int index, bool skipUnavailable) {
 		}
 		queue.current = track;
 		queue.currentAlbum.reset();
-		queue.recorded = true;
+		queue.playbackStarted(false);
 		Media::Player::instance()->play(
 			AudioMsgId(document, item->fullId()),
 			std::nullopt);
@@ -1303,10 +1679,10 @@ void PlayIndex(int index, bool skipUnavailable) {
 		queue.currentAlbum = QueueAlbumContains(queue, queue.currentId)
 			? queue.album.release
 			: nullptr;
-		queue.recorded = false;
+		queue.playbackStarted(true);
 		Media::Player::instance()->play(AudioMsgId(document, FullMsgId()), std::nullopt);
 		RecordRecentTrack(resolved);
-		if ((queue.radio || queue.stream)
+		if ((queue.radio || queue.isStream())
 			&& int(queue.tracks.size()) - queue.index - 1 <= 3) {
 			RefillStream();
 		}
@@ -1316,7 +1692,7 @@ void PlayIndex(int index, bool skipUnavailable) {
 		const auto playback = Media::Player::instance()->current(AudioMsgId::Type::Song);
 		const auto valid = [=] {
 			const auto &queue = QueueState();
-			return queue.controller && queue.session && token == queue.pendingToken
+			return queue.controller && queue.session && token == queue.playbackToken()
 				&& queue.index >= 0 && queue.index < int(queue.tracks.size())
 				&& queue.tracks[queue.index].id == track.id
 				&& Media::Player::instance()->current(AudioMsgId::Type::Song) == playback;
@@ -1340,7 +1716,7 @@ void PlayIndex(int index, bool skipUnavailable) {
 	ResolveThen(track, [=](Track resolved, QString error) {
 		auto &queue = QueueState();
 		const auto controller = queue.controller.get();
-		if (!controller || token != queue.pendingToken
+		if (!controller || token != queue.playbackToken()
 			|| (queue.radio && IsArtistBlocked(track))) {
 			return;
 		}
@@ -1354,7 +1730,7 @@ void PlayIndex(int index, bool skipUnavailable) {
 		Download(resolved, [=](const QString &path, const QString &error) {
 			auto &queue = QueueState();
 			const auto controller = queue.controller.get();
-			if (!controller || token != queue.pendingToken
+			if (!controller || token != queue.playbackToken()
 				|| (queue.radio && IsArtistBlocked(resolved))) {
 				return;
 			}
@@ -1601,16 +1977,12 @@ void PlayFromResults(int resultIndex) {
 	}
 	const auto track = queue.results[resultIndex];
 	queue.album = {};
-	if (!queue.custom) {
+	if (!queue.isCustom()) {
 		queue.radio.reset();
-		queue.pendingRadio.reset();
 		queue.tracks = queue.results;
-		queue.stream = StreamEnabled();
-		++queue.streamEpoch;
-		queue.refilling = false;
-		queue.waiting = false;
+		queue.replaceTracks(Mokagram::Settings::Bool(u"music.smart_stream"_q));
 		queue.autoIds.clear();
-		if (queue.stream) {
+		if (queue.isStream()) {
 			for (const auto &t : queue.tracks) {
 				queue.autoIds.insert(t.id);
 			}
@@ -1631,7 +2003,7 @@ void PlayFromResults(int resultIndex) {
 
 void EnqueueNext(const Track &track) {
 	auto &queue = QueueState();
-	queue.custom = true;
+	queue.setCustom(true);
 	const auto at = std::min<int>(queue.index + 1, queue.tracks.size());
 	queue.tracks.insert(queue.tracks.begin() + at, track);
 	queue.changes.fire({});
@@ -1639,13 +2011,20 @@ void EnqueueNext(const Track &track) {
 
 void EnqueueLast(const Track &track) {
 	auto &queue = QueueState();
-	queue.custom = true;
+	queue.setCustom(true);
 	queue.tracks.push_back(track);
 	queue.changes.fire({});
 }
 
 void QueueMove(int index, int delta) {
 	auto &queue = QueueState();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+	const auto target = queue.moveRow(int(queue.tracks.size()), index, delta);
+	if (target < 0) {
+		return;
+	}
+	base::reorder(queue.tracks, index, target);
+#else
 	const auto target = index + delta;
 	if (index < 0 || index >= int(queue.tracks.size())
 		|| target < 0 || target >= int(queue.tracks.size())) {
@@ -1659,12 +2038,20 @@ void QueueMove(int index, int delta) {
 	} else if (target <= queue.index && queue.index < index) {
 		++queue.index;
 	}
-	queue.custom = true;
+	queue.setCustom(true);
+#endif
 	queue.changes.fire({});
 }
 
 void QueueRemove(int index) {
 	auto &queue = QueueState();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+	const auto removed = queue.removeRow(int(queue.tracks.size()), index);
+	if (removed < 0) {
+		return;
+	}
+	queue.tracks.erase(queue.tracks.begin() + removed);
+#else
 	if (index < 0 || index >= int(queue.tracks.size())) {
 		return;
 	}
@@ -1674,7 +2061,8 @@ void QueueRemove(int index) {
 	} else if (queue.index == index) {
 		queue.index = -1;
 	}
-	queue.custom = true;
+	queue.setCustom(true);
+#endif
 	queue.changes.fire({});
 }
 
@@ -1798,6 +2186,45 @@ void PaintMusicTabSelection(QPainter &p, QRectF rect, QColor materialColor) {
 	return Appearance::UseMaterial3() ? materialColor : st::windowActiveTextFg->c;
 }
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+constexpr auto kRustPlayerViewProperty = "mokagramRustPlayerView";
+
+constexpr auto kRustCompactPlayerViewProperty = "mokagramRustCompactPlayerView";
+
+[[nodiscard]] bool HasPlayerViewProperty(const QWidget *widget, const char *property) {
+	for (; widget; widget = widget->parentWidget()) {
+		if (widget->property(property).toBool()) {
+			return true;
+		}
+	}
+	return false;
+}
+[[nodiscard]] bool UsesRustPlayerView(const QWidget *widget) {
+	return HasPlayerViewProperty(widget, kRustPlayerViewProperty);
+}
+
+[[nodiscard]] bool UsesRustCompactPlayerView(const QWidget *widget) {
+	return HasPlayerViewProperty(widget, kRustCompactPlayerViewProperty);
+}
+#endif
+
+void DrawMusicLabel(
+		const QWidget *widget,
+		QPainter &p,
+		QRectF rect,
+		int flags,
+		const QString &text) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (UsesRustPlayerView(widget)) {
+		PlayerText::DrawLabel(p, rect, flags, text);
+		return;
+	}
+#else
+	(void)widget;
+#endif
+	p.drawText(rect, flags, text);
+}
+
 class TabPill final : public Ui::AbstractButton {
 public:
 	TabPill(QWidget *parent, const QString &text)
@@ -1815,7 +2242,7 @@ public:
 				isOver() ? st::windowFg->c : st::windowSubTextFg->c,
 				MusicTabActiveInk(st::windowFg->c),
 				progress));
-			p.drawText(rect(), Qt::AlignCenter, _text);
+			DrawMusicLabel(this, p, rect(), Qt::AlignCenter, _text);
 		}, lifetime());
 	}
 	void setActive(bool active) {
@@ -1879,7 +2306,7 @@ public:
 			const auto active = (i == 1) ? progress : (1. - progress);
 			p.setPen(anim::color(st::windowSubTextFg,
 				MusicTabActiveInk(st::windowFg->c), active));
-			p.drawText(QRect(i * width() / 2, 0, width() / 2, height()), Qt::AlignCenter, _labels[i]);
+			DrawMusicLabel(this, p, QRect(i * width() / 2, 0, width() / 2, height()), Qt::AlignCenter, _labels[i]);
 		}
 	}, lifetime());
 	}
@@ -1933,13 +2360,13 @@ public:
 			p.setPen(onRefresh || !isOver()
 				? st::windowActiveTextFg
 				: st::windowFg);
-			p.drawText(
+			DrawMusicLabel(this, p,
 				QRect(8, 0, width() - 8 - 110, height()),
 				Qt::AlignVCenter | Qt::AlignLeft,
 				QString::fromUtf8(Mokagram::Lang::Tr("Слушать подборку")));
 			p.setFont(st::normalFont);
 			p.setPen(onRefresh ? st::windowFg : st::windowSubTextFg);
-			p.drawText(
+			DrawMusicLabel(this, p,
 				refreshRect(),
 				Qt::AlignVCenter | Qt::AlignRight,
 				QString::fromUtf8(Mokagram::Lang::Tr("Обновить")));
@@ -2061,7 +2488,8 @@ protected:
 		p.setBrush(_logged || !isOver() ? MusicCardColor() : st::windowBgOver->c);
 		const auto radius = BoxParts::CardRadius();
 		p.drawRoundedRect(r, radius, radius);
-		if (hasFocus()) {
+		// Mokagram: show the focus outline only for keyboard navigation.
+		if (hasFocus() && testAttribute(Qt::WA_KeyboardFocusChange)) {
 			p.setPen(QPen(st::windowActiveTextFg->c, s(2)));
 			p.setBrush(Qt::NoBrush);
 			const auto corner = Appearance::UseMaterial3() ? s(20) : std::max(radius - s(2), 0);
@@ -2100,7 +2528,7 @@ protected:
 		p.setPen(st::windowFg);
 		const auto textLeft = badge.right() + s(14);
 		const auto textRight = width() - s(16);
-		p.drawText(
+		DrawMusicLabel(this, p,
 			QRect(textLeft, s(15), textRight - textLeft, s(20)),
 			Qt::AlignVCenter | Qt::AlignLeft,
 			_logged
@@ -2109,7 +2537,7 @@ protected:
 		p.setFont(st::normalFont);
 		p.setPen(MusicSecondaryColor());
 		const auto noteFont = QFontMetrics(st::normalFont->f);
-		p.drawText(
+		DrawMusicLabel(this, p,
 			QRect(textLeft, s(37), textRight - textLeft, s(18)),
 			Qt::AlignVCenter | Qt::AlignLeft,
 			noteFont.elidedText(
@@ -2198,14 +2626,13 @@ void PlayAll(
 		std::vector<Track> tracks,
 		bool skipUnavailable = false,
 		std::shared_ptr<const Album> release = nullptr,
-		int startIndex = 0) {
+		int startIndex = 0,
+		std::optional<WaveMode> wave = std::nullopt) {
 	auto &queue = QueueState();
 	if (tracks.empty()) {
 		return;
 	}
-	queue.custom = false;
 	queue.radio.reset();
-	queue.pendingRadio.reset();
 	queue.tracks = std::move(tracks);
 	queue.album = { .release = std::move(release) };
 	if (queue.album.release) {
@@ -2216,17 +2643,51 @@ void PlayAll(
 		}
 		std::ranges::sort(ids);
 	}
-	queue.stream = StreamEnabled();
-	queue.refilling = false;
-	queue.waiting = false;
-	++queue.streamEpoch;
+	queue.replaceTracks(wave.has_value() || Mokagram::Settings::Bool(u"music.smart_stream"_q));
+	queue.wave = wave;
 	queue.autoIds.clear();
-	if (queue.stream && !queue.album.release) {
+	if (queue.isStream() && !queue.album.release) {
 		for (const auto &t : queue.tracks) {
 			queue.autoIds.insert(t.id);
 		}
 	}
 	PlayIndex(startIndex, skipUnavailable);
+}
+
+void StartWave(not_null<Window::SessionController*> controller) {
+	BindController(controller);
+	auto &queue = QueueState();
+	const auto mode = queue.waveChoice;
+	const auto request = std::make_shared<Radio>();
+	const auto token = queue.beginPendingRadio(request);
+	const auto playback = Media::Player::instance()->current(AudioMsgId::Type::Song);
+	queue.pendingWave = request;
+	queue.waveError.clear();
+	auto context = StreamContext();
+	context.current = queue.current;
+	queue.changes.fire({});
+	BuildStream(std::move(context), 24, [=](std::vector<Track> tracks, QString note) {
+		auto &queue = QueueState();
+		if (queue.pendingWave != request) {
+			return;
+		}
+		queue.pendingWave.reset();
+		if (!queue.controller || !queue.isPendingRadio(request, token)
+			|| Media::Player::instance()->current(AudioMsgId::Type::Song) != playback) {
+			queue.changes.fire({});
+			return;
+		}
+		queue.cancelPendingRadio();
+		if (tracks.empty()) {
+			queue.waveError = note.isEmpty()
+				? QString::fromUtf8(Mokagram::Lang::Tr("Не нашлось подходящих треков. Попробуйте позже."))
+				: note;
+			queue.changes.fire({});
+			return;
+		}
+		RankWave(tracks, mode);
+		PlayAll(std::move(tracks), true, nullptr, 0, mode);
+	});
 }
 
 struct HomeTrackPlaybackState {
@@ -2265,7 +2726,7 @@ struct HomeTrackPlaybackState {
 	return UsesQueue(state.id) ? HomePlaybackState(state.state) : HomeTrackPlaybackState();
 }
 
-[[nodiscard]] auto HomePlaybackChanges() {
+[[nodiscard]] auto SongPlaybackChanges() {
 	return Media::Player::instance()->updatedNotifier(
 	) | rpl::filter([](const Media::Player::TrackState &state) {
 		return state.id.type() == AudioMsgId::Type::Song;
@@ -2286,12 +2747,12 @@ void PlayHomeAlbum(
 		}
 		return;
 	}
-	const auto token = ++QueueState().pendingToken;
+	const auto token = QueueState().beginPlaybackRequest();
 	AlbumTracks(album.id, crl::guard(controller, [=](std::vector<Track> tracks, QString error) {
 		if (done) {
 			done();
 		}
-		if (token != QueueState().pendingToken) {
+		if (token != QueueState().playbackToken()) {
 			return;
 		}
 		if (!error.isEmpty()) {
@@ -2318,6 +2779,93 @@ bool ToggleTrackLike(
 	not_null<Window::SessionController*> controller,
 	QWidget *source = nullptr);
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+void PaintViewSolid(QPainter &p, QRectF rect, QColor color, double radius, bool cacheSurface);
+void PaintViewBitmap(QPainter &p, QRectF rect, const QImage &image, double radius);
+void PaintViewStroke(QPainter &p, const QPainterPath &path, const QPen &pen);
+
+void PaintCompactHeart(QPainter &p, QRectF rect, bool filled, QColor color) {
+	struct CacheEntry {
+		QImage image;
+		QColor color;
+	};
+	static auto cache = std::array<CacheEntry, 2>();
+	auto &entry = cache[filled ? 1 : 0];
+	const auto ratio = p.device()->devicePixelRatioF();
+	const auto pixels = (rect.size() * ratio).toSize();
+	if (entry.image.size() != pixels || entry.image.devicePixelRatio() != ratio
+		|| entry.color != color) {
+		entry.image = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+		if (entry.image.isNull()) {
+			return;
+		}
+		entry.image.setDevicePixelRatio(ratio);
+		entry.image.fill(Qt::transparent);
+		entry.color = color;
+		auto mask = QPainter(&entry.image);
+		auto hq = PainterHighQualityEnabler(mask);
+		DrawHeart(mask, QRectF(QPointF(), rect.size()), filled, color);
+	}
+	PaintViewBitmap(p, rect, entry.image, 0.);
+}
+
+void PaintCompactIcon(
+		QPainter &p,
+		QRect rect,
+		RustPlayerView::CompactIcon icon,
+		QColor color) {
+	struct CacheEntry {
+		QImage image;
+		QColor color;
+	};
+	static auto cache = std::array<CacheEntry, 6>();
+	auto &entry = cache[std::size_t(icon)];
+	const auto ratio = p.device()->devicePixelRatioF();
+	const auto pixels = rect.size() * ratio;
+	if (pixels.isEmpty()) {
+		return;
+	}
+	if (entry.image.size() != pixels || entry.image.devicePixelRatio() != ratio
+		|| entry.color != color) {
+		auto image = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+		if (image.isNull()) {
+			return;
+		}
+		image.setDevicePixelRatio(ratio);
+		image.fill(Qt::transparent);
+		if (!RustPlayerView::mokagram_compact_icon({
+			reinterpret_cast<std::uint32_t*>(image.bits()),
+			std::size_t(image.width()), std::size_t(image.height()),
+		}, icon, ratio, color.rgba())) {
+			return;
+		}
+		entry.image = std::move(image);
+		entry.color = color;
+	}
+	p.drawImage(rect, entry.image);
+}
+
+void PaintCompactStyleIcon(QPainter &p, QRect rect, const style::icon &icon, QColor color = {}) {
+	const auto ratio = p.device()->devicePixelRatioF();
+	auto image = QImage(rect.size() * ratio, QImage::Format_ARGB32_Premultiplied);
+	if (image.isNull()) {
+		return;
+	}
+	image.setDevicePixelRatio(ratio);
+	image.fill(Qt::transparent);
+	{
+		auto mask = QPainter(&image);
+		const auto bounds = QRect(QPoint(), rect.size());
+		if (color.isValid()) {
+			icon.paintInCenter(mask, bounds, color);
+		} else {
+			icon.paintInCenter(mask, bounds);
+		}
+	}
+	PaintViewBitmap(p, rect, image, 0.);
+}
+#endif
+
 class TrackLikeButton final : public Ui::AbstractButton {
 public:
 	TrackLikeButton(
@@ -2339,7 +2887,11 @@ public:
 		};
 		refresh();
 		LikesChanged() | rpl::on_next(refresh, lifetime());
-		setClickedCallback([=] { ToggleTrackLike(_track, controller, this); });
+		setClickedCallback([=] {
+			if (ToggleTrackLike(_track, controller, this) && LikeAnimationsEnabled()) {
+				_likeAnimation.start([=] { update(); }, 0., 1., kLikeDuration);
+			}
+		});
 		paintRequest() | rpl::on_next([=](QRect) {
 			auto p = QPainter(this);
 			auto hq = PainterHighQualityEnabler(p);
@@ -2353,7 +2905,15 @@ public:
 					const auto inset = style::ConvertScale(3);
 					p.setPen(Qt::NoPen);
 					p.setBrush(isDown() ? st::windowBgRipple : st::windowBgOver);
-					p.drawEllipse(rect().adjusted(inset, inset, -inset, -inset));
+					const auto bounds = rect().adjusted(inset, inset, -inset, -inset);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+					if (UsesRustCompactPlayerView(this)) {
+						PaintViewSolid(p, bounds, p.brush().color(), bounds.height() / 2., true);
+					} else
+#endif
+					{
+						p.drawEllipse(bounds);
+					}
 				}
 			}
 			const auto color = !liked
@@ -2361,13 +2921,40 @@ public:
 				: IsLightMusicTheme()
 				? anim::color(HeartColor(), st::windowFg->c, .24)
 				: HeartColor();
-			DrawHeart(p, icon, liked, color);
+			// Mokagram: give immediate feedback when the favourite state changes.
+			p.save();
+			if (_likeAnimation.animating()) {
+				const auto center = icon.center();
+				const auto scale = LikeScale(_likeAnimation.value(1.), liked);
+				p.translate(center);
+				p.scale(scale, scale);
+				p.translate(-center);
+			}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (UsesRustCompactPlayerView(this)) {
+				PaintCompactHeart(p, icon, liked, color);
+			} else
+#endif
+			{
+				DrawHeart(p, icon, liked, color);
+			}
+			p.restore();
 			if (hasFocus()) {
 				const auto line = _roomy ? style::ConvertScale(2) : 2;
 				p.setPen(QPen(st::windowActiveTextFg->c, line));
 				p.setBrush(Qt::NoBrush);
 				if (_roomy) {
-					p.drawEllipse(rect().adjusted(line, line, -line, -line));
+					const auto bounds = rect().adjusted(line, line, -line, -line);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+					if (UsesRustCompactPlayerView(this)) {
+						auto outline = QPainterPath();
+						outline.addEllipse(bounds);
+						PaintViewStroke(p, outline, p.pen());
+					} else
+#endif
+					{
+						p.drawEllipse(bounds);
+					}
 				} else {
 					p.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 5, 5);
 				}
@@ -2385,6 +2972,7 @@ protected:
 private:
 	Track _track;
 	const bool _roomy;
+	Ui::Animations::Simple _likeAnimation;
 
 };
 
@@ -2460,7 +3048,45 @@ constexpr auto kHomeCardDetailsHeight = 56;
 	return anim::color(base, st::windowFg->c, pressed ? .12 : .08 * hover);
 }
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+void PaintViewSolid(
+	QPainter &p,
+	QRectF rect,
+	QColor color,
+	double radius = 0.,
+	bool cacheSurface = false);
+void PaintViewBitmap(QPainter &p, QRectF rect, const QImage &image, double radius = 0.);
+void PaintViewCover(QPainter &p, QRectF rect, const QImage &image, double radius);
+void PaintViewStroke(QPainter &p, const QPainterPath &path, const QPen &pen);
+#endif
+
+void PaintMusicRoundedRect(
+		const QWidget *widget,
+		QPainter &p,
+		QRectF rect,
+		double radius) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (UsesRustPlayerView(widget)) {
+		if (p.pen().style() == Qt::NoPen && p.brush().style() == Qt::SolidPattern) {
+			PaintViewSolid(p, rect, p.brush().color(), radius);
+			return;
+		}
+		if (p.brush().style() == Qt::NoBrush && p.pen().style() == Qt::SolidLine
+			&& !p.pen().isCosmetic()) {
+			auto path = QPainterPath();
+			path.addRoundedRect(rect, radius, radius);
+			PaintViewStroke(p, path, p.pen());
+			return;
+		}
+	}
+#else
+	(void)widget;
+#endif
+	p.drawRoundedRect(rect, radius, radius);
+}
+
 void PaintHomeSurface(
+		const QWidget *widget,
 		QPainter &p,
 		QRect rect,
 		double hover,
@@ -2471,6 +3097,22 @@ void PaintHomeSurface(
 	const auto radius = std::min(
 		BoxParts::CardRadius(),
 		std::min(rect.width(), rect.height()) / 2);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (UsesRustPlayerView(widget)) {
+		PaintViewSolid(p, rect, HomeSurfaceColor(hover, pressed, selected, selectedTint),
+			radius, hover == 0. && !pressed);
+		if (focused) {
+			const auto inset = style::ConvertScale(1);
+			const auto innerRadius = std::max(radius - inset, 0);
+			auto path = QPainterPath();
+			path.addRoundedRect(rect.adjusted(inset, inset, -inset, -inset), innerRadius, innerRadius);
+			PaintViewStroke(p, path, QPen(st::windowActiveTextFg->c, style::ConvertScale(2)));
+		}
+		return;
+	}
+#else
+	(void)widget;
+#endif
 	p.setPen(Qt::NoPen);
 	p.setBrush(HomeSurfaceColor(hover, pressed, selected, selectedTint));
 	p.drawRoundedRect(rect, radius, radius);
@@ -2485,15 +3127,47 @@ void PaintHomeSurface(
 	}
 }
 
-void PaintMusicCard(QPainter &p, QRect rect) {
+void PaintMusicCard(const QWidget *widget, QPainter &p, QRect rect) {
 	auto hq = PainterHighQualityEnabler(p);
-	PaintHomeSurface(p, rect, 0., false, false);
+	PaintHomeSurface(widget, p, rect, 0., false, false);
 }
 
-class MusicTrackList final : public Ui::VerticalLayout {
+constexpr auto kArtworkViewportMargin = 96;
+
+class TrackArtworkList : public Ui::VerticalLayout {
 public:
-	explicit MusicTrackList(QWidget *parent) : VerticalLayout(parent) {
-		paintOn([this](QPainter &p) { PaintMusicCard(p, rect()); });
+	using VerticalLayout::VerticalLayout;
+
+protected:
+	void visibleTopBottomUpdated(int top, int bottom) override {
+		if (top >= bottom) {
+			return;
+		}
+		auto first = 0;
+		auto last = count();
+		while (first < last) {
+			const auto middle = first + (last - first) / 2;
+			const auto row = widgetAt(middle);
+			if (row->y() + row->height() <= top) {
+				first = middle + 1;
+			} else {
+				last = middle;
+			}
+		}
+		for (auto i = first; i != count(); ++i) {
+			const auto row = widgetAt(i);
+			if (row->y() >= bottom) {
+				break;
+			}
+			row->setVisibleTopBottom(top - row->y(), bottom - row->y());
+		}
+	}
+};
+
+class MusicTrackList final : public TrackArtworkList {
+public:
+	explicit MusicTrackList(QWidget *parent) : TrackArtworkList(parent) {
+		paintOn([this](QPainter &p) { PaintMusicCard(this, p, rect()); });
 	}
 };
 
@@ -2502,9 +3176,9 @@ public:
 	return parent->add(object_ptr<MusicTrackList>(parent), QMargins(side, top, side, 0));
 }
 
-class CompactQueueList final : public Ui::VerticalLayout {
+class CompactQueueList final : public TrackArtworkList {
 public:
-	using VerticalLayout::VerticalLayout;
+	using TrackArtworkList::TrackArtworkList;
 };
 
 void PaintTrackListState(QPainter &p, const Ui::AbstractButton &row, bool selected) {
@@ -2520,14 +3194,22 @@ void PaintTrackListState(QPainter &p, const Ui::AbstractButton &row, bool select
 	const auto radius = std::min(BoxParts::CardRadius(), panelHeight / 2);
 	if (selected || over || down) {
 		const auto fill = HomeSurfaceColor(over ? 1. : 0., down, selected);
-		if (first || last) {
-			// The row clips the extended ends, leaving only the panel corners rounded.
-			const auto surface = row.rect().adjusted(0, first ? 0 : -radius, 0, last ? 0 : radius);
+		const auto rounded = first || last;
+		// The row clips the extended ends, leaving only the panel corners rounded.
+		const auto surface = rounded
+			? row.rect().adjusted(0, first ? 0 : -radius, 0, last ? 0 : radius)
+			: row.rect();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(&row)) {
+			PaintViewSolid(p, surface, fill, rounded ? radius : 0);
+		} else
+#endif
+		if (rounded) {
 			p.setPen(Qt::NoPen);
 			p.setBrush(fill);
 			p.drawRoundedRect(surface, radius, radius);
 		} else {
-			p.fillRect(row.rect(), fill);
+			p.fillRect(surface, fill);
 		}
 	}
 	if (focused) {
@@ -2535,24 +3217,55 @@ void PaintTrackListState(QPainter &p, const Ui::AbstractButton &row, bool select
 		const auto corner = (first || last)
 			? std::max(radius - inset, 0)
 			: MusicControlRadius(style::ConvertScale(8));
-		p.setPen(QPen(st::windowActiveTextFg->c, style::ConvertScale(2)));
+		const auto bounds = row.rect().adjusted(inset, inset, -inset, -inset);
+		const auto pen = QPen(st::windowActiveTextFg->c, style::ConvertScale(2));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(&row)) {
+			auto path = QPainterPath();
+			path.addRoundedRect(bounds, corner, corner);
+			PaintViewStroke(p, path, pen);
+			return;
+		}
+#endif
+		p.setPen(pen);
 		p.setBrush(Qt::NoBrush);
-		p.drawRoundedRect(row.rect().adjusted(inset, inset, -inset, -inset), corner, corner);
+		p.drawRoundedRect(bounds, corner, corner);
 	}
 }
 
-void PaintHomeCover(QPainter &p, const QRect &rect, const QImage &art) {
-	const auto radius = HomeCoverRadius();
+void PaintMusicCover(
+		const QWidget *widget,
+		QPainter &p,
+		QRectF rect,
+		const QImage &art,
+		double radius,
+		QColor placeholder) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (UsesRustPlayerView(widget)) {
+		if (art.isNull()) {
+			PaintViewSolid(p, rect, placeholder, radius);
+		} else {
+			PaintViewCover(p, rect, art, radius);
+		}
+		return;
+	}
+#else
+	(void)widget;
+#endif
 	auto clip = QPainterPath();
 	clip.addRoundedRect(rect, radius, radius);
 	p.save();
 	p.setClipPath(clip);
 	if (art.isNull()) {
-		p.fillRect(rect, st::windowBgOver->c);
+		p.fillRect(rect, placeholder);
 	} else {
 		p.drawImage(rect, art);
 	}
 	p.restore();
+}
+
+void PaintHomeCover(const QWidget *widget, QPainter &p, const QRect &rect, const QImage &art) {
+	PaintMusicCover(widget, p, rect, art, HomeCoverRadius(), st::windowBgOver->c);
 }
 
 [[nodiscard]] QRect HomeActionRect(const QRect &art) {
@@ -2562,7 +3275,62 @@ void PaintHomeCover(QPainter &p, const QRect &rect, const QImage &art) {
 		art.bottom() - s(8) - size + 1, size, size);
 }
 
+struct HomeCardRects {
+	QRect artwork, play, title, subtitle, heart;
+};
+
+[[nodiscard]] QRect ViewRect(RustPlayerView::Rect rect);
+
+[[nodiscard]] HomeCardRects HomeCardLayout(
+		[[maybe_unused]] const QWidget *widget,
+		int width,
+		int height,
+		bool recent = false,
+		bool hasHeart = false) {
+	const auto s = [](int v) { return style::ConvertScale(v); };
+	const auto inset = s(kHomeCardInset);
+	const auto gap = s(8);
+	const auto actionInset = s(16);
+	const auto actionSize = s(38);
+	const auto recentCover = s(44);
+	const auto recentTextGap = s(12);
+	const auto textHeight = s(22);
+	const auto subtitleOffset = s(30);
+	const auto heartSize = s(28);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (UsesRustPlayerView(widget)) {
+		auto scene = RustPlayerView::HomeCardScene{};
+		RustPlayerView::mokagram_home_card_scene({ width, height }, {
+			inset, gap, actionInset, actionSize, recentCover,
+			recentTextGap, textHeight, subtitleOffset, heartSize, subtitleOffset,
+		}, recent, hasHeart, scene);
+		return { ViewRect(scene.artwork), ViewRect(scene.play), ViewRect(scene.title),
+			ViewRect(scene.subtitle), ViewRect(scene.heart) };
+	}
+#endif
+	if (recent) {
+		const auto side = std::clamp(width - 2 * inset, 0, recentCover);
+		const auto art = QRect(inset, (height - side) / 2, side, side);
+		const auto play = QRect(width - actionInset - actionSize,
+			(height - actionSize) / 2, actionSize, actionSize);
+		const auto left = art.left() + art.width() + recentTextGap;
+		const auto available = std::max(play.left() - gap - left, 0);
+		const auto top = height / 2 - textHeight;
+		return { art, play, QRect(left, top, available, textHeight),
+			QRect(left, top + textHeight, available, textHeight), {} };
+	}
+	const auto art = HomeCardArtRect(width);
+	const auto subtitleWidth = std::max(art.width() - (hasHeart ? subtitleOffset : 0), 0);
+	return { art, HomeActionRect(art),
+		QRect(art.left(), art.bottom() + gap, art.width(), textHeight),
+		QRect(art.left(), art.bottom() + subtitleOffset, subtitleWidth, textHeight),
+		QRect(width - gap - heartSize, height - gap - heartSize, heartSize, heartSize) };
+}
+
 void PaintIslandGlyph(QPainter &p, const char *svg, QPointF center, int size, QColor color);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+[[nodiscard]] QImage IslandGlyphImage(const char *svg, int size, QColor color);
+#endif
 [[nodiscard]] QColor ContrastingForeground(const QColor &background);
 
 [[nodiscard]] QColor PlaybackSurfaceColor() {
@@ -2578,33 +3346,53 @@ void PaintIslandGlyph(QPainter &p, const char *svg, QPointF center, int size, QC
 }
 
 void PaintHomeCardAction(
+		[[maybe_unused]] const QWidget *widget,
 		QPainter &p,
 		const QRect &button,
 		double shown = 1.,
 		bool playing = false) {
 	const auto s = [](int v) { return style::ConvertScale(v); };
-	if (button.width() < s(24)) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	const auto rustView = UsesRustPlayerView(widget);
+	const auto opacity = rustView
+		? RustPlayerView::mokagram_home_action_opacity(button.width(), s(24), shown, playing)
+		: button.width() < s(24) ? 0. : std::max(shown, playing ? 1. : 0.);
+#else
+	const auto opacity = button.width() < s(24) ? 0. : std::max(shown, playing ? 1. : 0.);
+#endif
+	if (opacity <= 0.) {
 		return;
 	}
-	shown = std::max(shown, playing ? 1. : 0.);
-	if (shown <= 0.) {
-		return;
-	}
-	p.save();
-	p.setOpacity(p.opacity() * shown);
-	p.setPen(Qt::NoPen);
+	using namespace Mokagram::Music::IslandGlyphs;
 	const auto surface = PlaybackSurfaceColor();
+	const auto material = Appearance::UseMaterial3();
+	const auto ink = st::windowFg->c;
+	const auto glyph = Ui::CountContrast(surface, ink) >= 4.5 ? ink : ContrastingForeground(surface);
+	const auto svg = playing ? kGlyphPause : kGlyphPlay;
+	const auto center = QRectF(button).center();
+	const auto glyphSize = s(16);
+	p.save();
+	p.setOpacity(p.opacity() * opacity);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (rustView) {
+		const auto radius = material ? button.height() / 2. : MusicControlRadius(button.height() / 2.);
+		PaintViewSolid(p, button, surface, radius, true);
+		const auto bounds = QRectF(QPointF(), QSizeF(glyphSize, glyphSize));
+		PaintViewBitmap(p, bounds.translated(center - bounds.center()),
+			IslandGlyphImage(svg, glyphSize, glyph));
+		p.restore();
+		return;
+	}
+#endif
+	p.setPen(Qt::NoPen);
 	p.setBrush(surface);
-	if (Appearance::UseMaterial3()) {
+	if (material) {
 		p.drawEllipse(button);
 	} else {
 		const auto radius = MusicControlRadius(button.height() / 2.);
 		p.drawRoundedRect(button, radius, radius);
 	}
-	const auto ink = st::windowFg->c;
-	const auto glyph = Ui::CountContrast(surface, ink) >= 4.5 ? ink : ContrastingForeground(surface);
-	using namespace Mokagram::Music::IslandGlyphs;
-	PaintIslandGlyph(p, playing ? kGlyphPause : kGlyphPlay, QRectF(button).center(), s(16), glyph);
+	PaintIslandGlyph(p, svg, center, glyphSize, glyph);
 	p.restore();
 }
 
@@ -2622,13 +3410,14 @@ protected:
 		if (hasFocus()) {
 			p.setPen(QPen(st::windowActiveTextFg->c, 1.5));
 			p.setBrush(Qt::NoBrush);
-			p.drawRoundedRect(rect().adjusted(2, 2, -2, -2), 7, 7);
+			PaintMusicRoundedRect(this, p, rect().adjusted(2, 2, -2, -2), 7);
 		}
 		p.setPen(Qt::NoPen);
 		p.setBrush((underMouse() || hasFocus()) ? st::windowFg->c : MusicSecondaryColor());
 		const auto center = QPointF(width() / 2., height() / 2.);
 		for (auto i = -1; i <= 1; ++i) {
-			p.drawEllipse(center + QPointF(i * 4.5, 0), 1.5, 1.5);
+			const auto dot = center + QPointF(i * 4.5, 0);
+			PaintMusicRoundedRect(this, p, QRectF(dot - QPointF(1.5, 1.5), QSizeF(3., 3.)), 1.5);
 		}
 	}
 };
@@ -2636,6 +3425,170 @@ protected:
 [[nodiscard]] QString PlaylistText(const char *text) {
 	return QString::fromUtf8(Mokagram::Lang::Tr(text));
 }
+
+[[nodiscard]] bool TrackMatchesTerms(const Track &track, const QStringList &terms) {
+	// The callers split the query into non-empty, space-delimited terms.
+	// A term cannot span the separator between title and artist.
+	return std::ranges::all_of(terms, [&](const QString &term) {
+		return track.title.contains(term, Qt::CaseInsensitive)
+			|| track.artist.contains(term, Qt::CaseInsensitive);
+	});
+}
+
+class LibrarySoundCloudButton final : public QToolButton {
+public:
+	using QToolButton::QToolButton;
+
+	[[nodiscard]] int labeledWidth() const {
+		return 2 * style::ConvertScale(12) + contentWidth(true);
+	}
+
+protected:
+	void paintEvent(QPaintEvent *) override {
+		auto option = QStyleOptionToolButton();
+		initStyleOption(&option);
+		option.text.clear();
+		auto p = QStylePainter(this);
+		p.drawComplexControl(QStyle::CC_ToolButton, option);
+
+		const auto labeled = toolButtonStyle() == Qt::ToolButtonTextBesideIcon;
+		const auto group = contentWidth(labeled);
+		const auto side = iconSize().width();
+		const auto left = (width() - group) / 2;
+		const auto badge = QRect(left, (height() - side) / 2, side, side);
+		PaintSoundCloudBadge(p, QStyle::visualRect(layoutDirection(), rect(), badge));
+		if (labeled) {
+			const auto textWidth = fontMetrics().horizontalAdvance(text());
+			const auto label = QRect(left + group - textWidth, 0, textWidth, height());
+			p.setFont(font());
+			p.setPen(st::windowFg);
+			p.drawText(QStyle::visualRect(layoutDirection(), rect(), label), Qt::AlignCenter, text());
+		}
+	}
+
+private:
+	[[nodiscard]] int contentWidth(bool labeled) const {
+		return iconSize().width() + (labeled
+			? style::ConvertScale(8) + fontMetrics().horizontalAdvance(text())
+			: 0);
+	}
+};
+
+class LibraryToolbar final : public Ui::RpWidget {
+public:
+	LibraryToolbar(QWidget *parent, Fn<void()> changed)
+	: RpWidget(parent)
+	, _field(Ui::CreateChild<QLineEdit>(this))
+	, _sort(Ui::CreateChild<QToolButton>(this))
+	, _account(Ui::CreateChild<LibrarySoundCloudButton>(this)) {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto search = PlaylistText("Поиск по медиатеке");
+		_field->setAccessibleName(search);
+		_field->setPlaceholderText(search);
+		_field->setFont(st::normalFont->f);
+		_field->setClearButtonEnabled(true);
+		connect(_field, &QLineEdit::textChanged, this, [=] { changed(); });
+		for (const auto button : std::array<QToolButton*, 2>{ _sort, _account }) {
+			button->setFont(st::semiboldFont->f);
+			button->setCursor(Qt::PointingHandCursor);
+			button->setFocusPolicy(Qt::StrongFocus);
+		}
+		const auto sortLabel = PlaylistText("Сортировка");
+		_sort->setText(sortLabel);
+		_sort->setToolTip(sortLabel);
+		connect(_sort, &QToolButton::clicked, this, [=] {
+			_menu = base::make_unique_q<Ui::PopupMenu>(this);
+			const auto add = [&](Order order, const char *label) {
+				auto text = PlaylistText(label);
+				if (_order == order) text += u"  ✓"_q;
+				_menu->addAction(text, [=] {
+					if (_order != order) {
+						_order = order;
+						changed();
+					}
+				});
+			};
+			add(Order::Newest, "Сначала новые");
+			add(Order::Title, "По названию");
+			add(Order::Artist, "По исполнителю");
+			_menu->popup(_sort->mapToGlobal(QPoint(0, _sort->height())));
+		});
+		_account->setIconSize(QSize(s(24), s(24)));
+		connect(_account, &QToolButton::clicked, this, [=] {
+			if (Account::IsLoggedIn()) {
+				_accountExpanded = !_accountExpanded;
+				changed();
+			} else {
+				ShowSoundCloudLogin(nullptr);
+			}
+		});
+		const auto updateAccount = [=] {
+			const auto logged = Account::IsLoggedIn();
+			if (!logged) _accountExpanded = false;
+			const auto label = PlaylistText(logged ? "SoundCloud" : "Подключить SoundCloud");
+			_account->setText(label);
+			_account->setToolTip(label);
+			_account->setAccessibleName(label);
+			resizeToWidth(width());
+		};
+		updateAccount();
+		Account::Changes() | rpl::on_next([=] {
+			updateAccount();
+			changed();
+		}, lifetime());
+		const auto applyColors = [=] {
+			setStyleSheet(u"QLineEdit, QToolButton {background: %1; color: %2; border: %3px solid transparent; border-radius: %4px; padding: 0 %5px;} QToolButton:hover, QToolButton:pressed {background: %6;} QLineEdit:focus, QToolButton:focus {border-color: %7;}"_q
+				.arg(MusicCardColor().name(), st::windowFg->c.name())
+				.arg(s(1)).arg(MusicControlRadius(s(20))).arg(s(8))
+				.arg(st::windowBgOver->c.name(), st::windowActiveTextFg->c.name()));
+		};
+		applyColors();
+		style::PaletteChanged() | rpl::on_next(applyColors, lifetime());
+	}
+
+	[[nodiscard]] bool accountExpanded() const {
+		return _accountExpanded && Account::IsLoggedIn();
+	}
+
+	void applyTo(std::vector<Track> &tracks) const {
+		const auto terms = _field->text().simplified().split(' ', Qt::SkipEmptyParts);
+		std::erase_if(tracks, [&](const Track &track) { return !TrackMatchesTerms(track, terms); });
+		if (_order == Order::Newest) return;
+		auto collator = QCollator();
+		collator.setCaseSensitivity(Qt::CaseInsensitive);
+		collator.setNumericMode(true);
+		const auto key = (_order == Order::Artist) ? &Track::artist : &Track::title;
+		std::stable_sort(tracks.begin(), tracks.end(), [&](const Track &a, const Track &b) {
+			return collator.compare(a.*key, b.*key) < 0;
+		});
+	}
+
+protected:
+	int resizeGetHeight(int width) override {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto gap = s(8);
+		const auto height = s(40);
+		const auto sortWidth = _sort->sizeHint().width();
+		const auto accountWidth = _account->labeledWidth();
+		const auto compact = width < accountWidth + sortWidth + 2 * gap + s(160);
+		_account->setToolButtonStyle(compact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
+		const auto accountLeft = std::max(width - (compact ? height : accountWidth), 0);
+		const auto sortLeft = std::max(accountLeft - gap - sortWidth, 0);
+		_field->setGeometry(0, 0, std::max(sortLeft - gap, 0), height);
+		_sort->setGeometry(sortLeft, 0, std::max(accountLeft - gap - sortLeft, 0), height);
+		_account->setGeometry(accountLeft, 0, width - accountLeft, height);
+		return height;
+	}
+
+private:
+	enum class Order { Newest, Title, Artist };
+	QLineEdit *_field;
+	QToolButton *_sort;
+	LibrarySoundCloudButton *_account;
+	base::unique_qptr<Ui::PopupMenu> _menu;
+	Order _order = Order::Newest;
+	bool _accountExpanded = false;
+};
 
 void PlaylistNameBox(
 		not_null<Window::SessionController*> controller,
@@ -2669,35 +3622,57 @@ void PlaylistNameBox(
 void AddPlaylistDestinationMenu(
 		not_null<Ui::PopupMenu*> menu,
 		not_null<Window::SessionController*> controller,
-		Fn<void(QString)> add) {
-	auto submenu = std::make_unique<Ui::PopupMenu>(menu.get(), st::popupMenuWithIcons);
-	submenu->addAction(PlaylistText("Создать плейлист…"), [=] {
+		Fn<void(QString)> add,
+		bool compact = false) {
+	const auto title = PlaylistText("Добавить в плейлист");
+	auto owned = std::unique_ptr<Ui::PopupMenu>();
+	const auto submenu = [&]() -> not_null<Ui::PopupMenu*> {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (compact) {
+			return AddCompactPopupSubmenu(menu, title, &st::menuIconAdd);
+		}
+#endif
+		owned = std::make_unique<Ui::PopupMenu>(menu.get(), st::popupMenuWithIcons);
+		return owned.get();
+	}();
+	AddMusicPopupAction(submenu, PlaylistText("Создать плейлист…"), [=] {
 		PlaylistNameBox(controller, PlaylistText("Создать плейлист"), {}, [=](QString name) {
 			const auto id = CreatePlaylist(name);
 			if (!id.isEmpty()) add(id);
 		});
-	}, &st::menuIconAdd);
+	}, &st::menuIconAdd, compact);
 	const auto playlists = Playlists();
 	if (!playlists.empty()) submenu->addSeparator();
 	for (const auto &playlist : playlists) {
 		const auto id = playlist.id;
-		submenu->addAction(playlist.name, [=] { add(id); }, nullptr);
+		// User-defined names can include shortcut separators in the native menu.
+		if (playlist.name.contains(QChar('\t'))) {
+			submenu->addAction(playlist.name, [=] { add(id); }, nullptr);
+		} else {
+			AddMusicPopupAction(submenu, playlist.name, [=] { add(id); }, nullptr, compact);
+		}
 	}
-	menu->addAction(PlaylistText("Добавить в плейлист"), std::move(submenu), &st::menuIconAdd);
+	if (owned) {
+		menu->addAction(title, std::move(owned), &st::menuIconAdd);
+	}
 }
 
 void AddToPlaylistMenu(
 		not_null<Ui::PopupMenu*> menu,
 		not_null<Window::SessionController*> controller,
-		const Track &track) {
+		const Track &track,
+		bool compact = false) {
 	if (track.id.isEmpty() || IsTelegramTrack(track)) return;
-	AddPlaylistDestinationMenu(menu, controller, [=](QString id) { AddPlaylistTrack(id, track); });
+	AddPlaylistDestinationMenu(menu, controller, [=](QString id) {
+		AddPlaylistTrack(id, track);
+	}, compact);
 }
 
 void AddAlbumToPlaylistMenu(
 		not_null<Ui::PopupMenu*> menu,
 		not_null<Window::SessionController*> controller,
-		const Album &album) {
+		const Album &album,
+		bool rustMenu = false) {
 	if (album.id.isEmpty()) return;
 	AddPlaylistDestinationMenu(menu, controller, [=](QString id) {
 		AlbumTracks(album.id, crl::guard(controller, [=](std::vector<Track> tracks, QString error) {
@@ -2716,7 +3691,7 @@ void AddAlbumToPlaylistMenu(
 			AddPlaylistTracks(id, tracks);
 			controller->showToast(PlaylistText("Альбом добавлен в плейлист"));
 		}));
-	});
+	}, rustMenu);
 }
 
 void InstallMusicContextMenu(
@@ -2746,9 +3721,14 @@ void InstallAlbumContextMenu(
 		not_null<Window::SessionController*> controller,
 		Album album) {
 	InstallMusicContextMenu(widget, [=](not_null<Ui::PopupMenu*> menu) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		AddAlbumToPlaylistMenu(menu, controller, album, UsesRustPlayerView(widget));
+#else
 		AddAlbumToPlaylistMenu(menu, controller, album);
+#endif
 	});
 }
+
 
 class HomeCardPlayButton final : public QToolButton {
 public:
@@ -2762,46 +3742,53 @@ public:
 	}
 
 	void layoutOnCover(int cardWidth) {
-		const auto action = HomeActionRect(HomeCardArtRect(cardWidth));
+		const auto action = HomeCardLayout(this, cardWidth, 0).play;
 		setGeometry(action);
 		setVisible(action.width() >= style::ConvertScale(24));
 	}
 
 	void setPresentation(HomeTrackPlaybackState playback, double shown) {
-		if (_playback != playback || _shown != shown) {
-			const auto relabel = (_playback.playing != playback.playing);
-			_playback = playback;
-			_shown = shown;
-			if (relabel) {
-				refreshLabel();
-			}
-			update();
-		}
+		applyPresentation({ shown, playback.current, playback.playing, _presentation.loading });
 	}
 
 	[[nodiscard]] bool loading() const {
-		return _loading;
+		return _presentation.loading;
 	}
 
 	void setLoading(bool loading) {
-		if (_loading != loading) {
-			_loading = loading;
-			refreshLabel();
-			update();
+		if (_presentation.loading != loading) {
+			auto next = _presentation;
+			next.loading = loading;
+			applyPresentation(next);
 		}
 	}
 
 protected:
 	void paintEvent(QPaintEvent *) override {
-		const auto shown = (hasFocus() || isDown() || _loading) ? 1. : _shown;
-		if (shown <= 0. && !_playback.playing) {
+		const auto focused = hasFocus();
+		const auto paint = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (UsesRustPlayerView(this)) {
+				auto result = RustPlayerView::HomeCardPlayPaint{};
+				RustPlayerView::mokagram_home_card_play_paint(
+					_presentation, focused, isDown(), result);
+				return result;
+			}
+#endif
+			const auto shown = (focused || isDown() || _presentation.loading)
+				? 1. : _presentation.shown;
+			return RustPlayerView::HomeCardPlayPaint{
+				_presentation.loading ? shown * .65 : shown,
+				!(shown <= 0. && !_presentation.playing),
+			};
+		}();
+		if (!paint.draw) {
 			return;
 		}
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
-		PaintHomeCardAction(p, rect(), _loading ? shown * .65 : shown,
-			_playback.playing);
-		if (hasFocus()) {
+		PaintHomeCardAction(this, p, rect(), paint.opacity, _presentation.playing);
+		if (focused) {
 			const auto focus = style::ConvertScale(2);
 			const auto inset = focus / 2.;
 			p.setPen(QPen(st::windowActiveTextFg->c, focus));
@@ -2811,21 +3798,336 @@ protected:
 	}
 
 private:
+	void applyPresentation(RustPlayerView::HomeCardPlayState next) {
+		using Update = RustPlayerView::HomeCardPlayUpdate;
+		const auto change = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (UsesRustPlayerView(this)) {
+				return RustPlayerView::mokagram_home_card_play_update(_presentation, next);
+			}
+#endif
+			return (_presentation.playing != next.playing || _presentation.loading != next.loading)
+				? Update::Relabel
+				: (_presentation.current != next.current || _presentation.shown != next.shown)
+				? Update::Repaint
+				: Update::Keep;
+		}();
+		if (change == Update::Keep) {
+			return;
+		}
+		_presentation = next;
+		if (change == Update::Relabel) {
+			refreshLabel();
+		}
+		update();
+	}
+
 	void refreshLabel() {
-		const auto label = PlaylistText(_loading
-			? "Загружаю альбом…"
-			: _playback.playing
-			? "Пауза"
-			: "Воспроизвести");
+		using Label = RustPlayerView::HomeCardPlayLabel;
+		const auto role = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (UsesRustPlayerView(this)) {
+				return RustPlayerView::mokagram_home_card_play_label(_presentation);
+			}
+#endif
+			return _presentation.loading ? Label::Loading
+				: _presentation.playing ? Label::Pause : Label::Play;
+		}();
+		const auto label = PlaylistText(role == Label::Loading
+			? "Загружаю альбом…" : role == Label::Pause ? "Пауза" : "Воспроизвести");
 		setAccessibleName(label + u": "_q + _title);
 		setToolTip(label);
 	}
 
 	const QString _title;
-	HomeTrackPlaybackState _playback;
-	double _shown = 0.;
-	bool _loading = false;
+	RustPlayerView::HomeCardPlayState _presentation{};
 };
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+const Ui::ScrollArea::Behavior &CompactScrollBehavior() {
+	using namespace RustPlayerView;
+	static const auto result = Ui::ScrollArea::Behavior{
+		.thumb = [](int track, int viewport, int content, int maximum, int position, int minimum, bool hidden) {
+			auto thumb = CompactScrollThumb{};
+			mokagram_compact_scroll_thumb(track, viewport, content, maximum, position, minimum, hidden, thumb);
+			return Ui::ScrollArea::Thumb{ thumb.offset, thumb.length, thumb.visible };
+		},
+		.reveal = mokagram_compact_scroll_reveal,
+		.drag = mokagram_compact_scroll_drag,
+		.paint = [](QPainter &p, QRectF track, QRectF thumb, QColor bg, QColor fg, double radius) {
+			PaintViewSolid(p, track, bg, radius, false);
+			PaintViewSolid(p, thumb, fg, radius, false);
+		},
+	};
+	return result;
+}
+
+const Ui::PopupMenu::Behavior &CompactPopupBehavior() {
+	using namespace RustPlayerView;
+	using Popup = Ui::PopupMenu;
+	static const auto result = Popup::Behavior{
+		.place = [](const Popup::Placement &input) {
+			const auto margins = [](QMargins value) {
+				return CompactMargins{ value.left(), value.top(), value.right(), value.bottom() };
+			};
+			const auto r = input.screen;
+			auto output = CompactPopupPosition{};
+			mokagram_compact_popup_position({
+				{ input.anchor.x(), input.anchor.y() }, { r.x(), r.y(), r.width(), r.height() },
+				{ input.window.width(), input.window.height() }, margins(input.margins),
+				margins(input.extraPadding), margins(input.shadow), input.topOffset, input.parentWidth,
+				input.submenu, input.rtl, input.forceLeft, input.forceTop, input.forceRight, input.forceBottom,
+			}, output);
+			using Origin = Ui::PanelAnimation::Origin;
+			const auto origin = output.bottomOrigin
+				? (output.rightOrigin ? Origin::BottomRight : Origin::BottomLeft)
+				: (output.rightOrigin ? Origin::TopRight : Origin::TopLeft);
+			return Popup::Positioned{ { output.point.x, output.point.y }, origin };
+		},
+		.key = [](Popup::Key key, bool submenu, bool selectedHasChild) {
+			return static_cast<Popup::KeyAction>(mokagram_compact_popup_key(
+				static_cast<CompactPopupKey>(key), submenu, selectedHasChild));
+		},
+		.navigate = [](const std::vector<std::uint8_t> &eligible, int current, bool next) {
+			const auto size = eligible.size();
+			const auto target = mokagram_player_view_focus(
+				eligible.data(), size, current < 0 ? size : std::size_t(current), next);
+			return target < size ? int(target) : -1;
+		},
+		.submenuAim = [](QPoint pointer, QPoint apex, QPoint from, QPoint till) {
+			const auto point = [](QPoint value) { return Point{ value.x(), value.y() }; };
+			return mokagram_compact_submenu_aim(point(pointer), point(apex), point(from), point(till));
+		},
+		.scroll = &CompactScrollBehavior(),
+	};
+	return result;
+}
+
+RustPlayerView::CompactContextAction CompactContextActionFor(QEvent *event) {
+	using namespace RustPlayerView;
+	if (event->type() == QEvent::ContextMenu) {
+		const auto keyboard = static_cast<QContextMenuEvent*>(event)->reason() == QContextMenuEvent::Keyboard;
+		return mokagram_compact_context_action(!keyboard, keyboard, false, false, false);
+	}
+	if (event->type() == QEvent::KeyPress) {
+		const auto key = static_cast<QKeyEvent*>(event);
+		return mokagram_compact_context_action(false, false,
+			key->key() == Qt::Key_Menu, key->key() == Qt::Key_F10,
+			key->modifiers() == Qt::ShiftModifier);
+	}
+	return CompactContextAction::Pass;
+}
+
+class CompactPopupAction final : public Ui::Menu::Action {
+public:
+	CompactPopupAction(
+		not_null<Ui::Menu::Menu*> parent,
+		const style::Menu &st,
+		const QString &label,
+		Fn<void()> callback,
+		const style::icon *icon)
+	: Ui::Menu::Action(parent, st, label, std::move(callback), nullptr, nullptr)
+	, _icon(icon) {
+	}
+
+protected:
+	void paintEvent(QPaintEvent *) override {
+		const auto &menuStyle = st();
+		const auto selected = isSelected();
+		const auto enabled = isEnabled();
+		const auto hover = menuStyle.itemBgOver->c;
+		const auto ink = (selected ? menuStyle.itemFgOver
+			: enabled ? menuStyle.itemFg : menuStyle.itemFgDisabled)->c;
+		const auto iconPosition = menuStyle.itemIconPosition;
+		auto layout = RustPlayerView::CompactMenuItemPaint{};
+		RustPlayerView::mokagram_compact_menu_item_paint(
+			{ width(), contentHeight() },
+			{ style::ConvertScale(8), style::ConvertScale(2) }, style::ConvertScale(16),
+			{ iconPosition.x(), iconPosition.y() }, _icon ? _icon->height() : 0,
+			_icon && iconPosition == st::menuWithIcons.itemIconPosition
+				&& menuStyle.itemPadding.left() == st::menuWithIcons.itemPadding.left(),
+			Ui::MokagramStyle::UseMaterial3(), selected, hover.alpha() < 255, layout);
+
+		auto p = QPainter(this);
+		if (layout.showBase) {
+			PaintViewSolid(p, QRect(0, 0, width(), contentHeight()), menuStyle.itemBg->c, 0., false);
+		}
+		if (layout.showSelection) {
+			PaintViewSolid(p, QRect(layout.selection.x, layout.selection.y,
+				layout.selection.width, layout.selection.height), hover, layout.radius, true);
+		}
+		if (enabled) {
+			paintRipple(p, 0, 0);
+		}
+
+		const auto ratio = devicePixelRatioF();
+		const auto pixels = size() * ratio;
+		const auto palette = style::PaletteVersion();
+		const auto text = this->text();
+		if (_glyphs.size() != pixels || _glyphs.devicePixelRatio() != ratio
+			|| _ink != ink || _palette != palette || _text != text) {
+			_glyphs = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+			if (_glyphs.isNull()) {
+				return;
+			}
+			_glyphs.setDevicePixelRatio(ratio);
+			_glyphs.fill(Qt::transparent);
+			_ink = ink;
+			_palette = palette;
+			_text = text;
+			auto glyphs = QPainter(&_glyphs);
+			if (_icon) {
+				_icon->paint(glyphs, layout.icon.x, layout.icon.y, width());
+			}
+			glyphs.setPen(ink);
+			paintText(glyphs);
+			if (hasSubmenu()) {
+				const auto &arrow = menuStyle.arrow;
+				const auto x = width() - menuStyle.itemRightSkip - arrow.width();
+				const auto y = (contentHeight() - arrow.height()) / 2;
+				if (enabled) {
+					arrow.paint(glyphs, x, y, width());
+				} else {
+					arrow.paint(glyphs, x, y, width(), menuStyle.itemFgDisabled->c);
+				}
+			}
+		}
+		PaintViewCover(p, rect(), _glyphs, 0.);
+	}
+
+private:
+	const style::icon *_icon;
+	QImage _glyphs;
+	QColor _ink;
+	QString _text;
+	int _palette = -1;
+};
+
+not_null<Ui::Menu::ItemBase*> AddCompactPopupAction(
+		not_null<Ui::PopupMenu*> popup,
+		const QString &text,
+		Fn<void()> callback,
+		const style::icon *icon) {
+	const auto parent = popup->menu();
+	return popup->addAction(base::make_unique_q<CompactPopupAction>(
+		parent, parent->st(), text, std::move(callback), icon));
+}
+
+not_null<Ui::PopupMenu*> AddCompactPopupSubmenu(
+		not_null<Ui::PopupMenu*> popup,
+		const QString &text,
+		const style::icon *icon) {
+	const auto parent = popup->menu();
+	const auto action = AddCompactPopupAction(popup, text, nullptr, icon);
+	return popup->ensureSubmenu(action, st::popupMenuWithIcons);
+}
+
+using CompactMenuItem = RustPlayerView::CompactMenuItem;
+
+template <typename Append>
+void AppendCompactMenu(bool row, RustPlayerView::CompactMenuState state, const Append &append) {
+	RustPlayerView::mokagram_compact_menu(row, state, {
+		&append,
+		[](const void *context, CompactMenuItem item) {
+			(*static_cast<const Append*>(context))(item);
+		},
+	});
+}
+
+bool AppendCompactTrackMenuItem(
+		Ui::PopupMenu *menu,
+		not_null<Window::SessionController*> controller,
+		const Track &track,
+		QWidget *parent,
+		CompactMenuItem item) {
+	const auto add = [&](const char *label, Fn<void()> callback, const style::icon &icon) {
+		AddCompactPopupAction(menu, PlaylistText(label), std::move(callback), &icon);
+	};
+	switch (item) {
+	case CompactMenuItem::Radio:
+		AddRadioAction(menu, controller, track, true);
+		break;
+	case CompactMenuItem::Playlist:
+		AddToPlaylistMenu(menu, controller, track, true);
+		break;
+	case CompactMenuItem::Favorite:
+		add(IsLiked(track.id) ? "Убрать из избранного" : "В избранное", [=] {
+			ToggleTrackLike(track, controller, parent);
+		}, st::menuIconFave);
+		break;
+	case CompactMenuItem::Download:
+		add("Скачать", [=] { SaveToDisk(track); }, st::menuIconDownload);
+		break;
+	case CompactMenuItem::Forward:
+		add("Переслать", [=] { ForwardTrack(controller, track); }, st::menuIconForward);
+		break;
+	case CompactMenuItem::Chat:
+		add("Показать в чате", [=] {
+			if (const auto message = TrackMessage(track)) {
+				controller->showPeerHistory(message->history(), {}, message->id);
+			}
+		}, st::menuIconChats);
+		break;
+	case CompactMenuItem::Profile:
+		add("Добавить в профиль", [=] { AddToProfile(controller, track); }, st::menuIconProfile);
+		break;
+	case CompactMenuItem::CopyLink:
+		add("Копировать ссылку", [=] {
+			QGuiApplication::clipboard()->setText(track.permalink);
+			controller->showToast(QString::fromUtf8(Mokagram::Lang::Tr("Ссылка скопирована")));
+		}, st::menuIconLink);
+		break;
+	default:
+		return false;
+	}
+	return true;
+}
+#endif
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+using HomeMenuItem = RustPlayerView::HomeMenuItem;
+
+template <typename Append>
+void AppendHomeMenu(const RustPlayerView::HomeMenuState &state, const Append &append) {
+	RustPlayerView::mokagram_home_menu(state, &append, [](const void *context, HomeMenuItem item) {
+		(*static_cast<const Append*>(context))(item);
+	});
+}
+
+void AppendHomeTrackAction(
+		not_null<Ui::PopupMenu*> menu,
+		not_null<Window::SessionController*> controller,
+		QWidget *anchor,
+		const Track &track,
+		HomeMenuItem item) {
+	const auto common = [&](CompactMenuItem action) {
+		AppendCompactTrackMenuItem(menu, controller, track, anchor, action);
+	};
+	switch (item) {
+	case HomeMenuItem::Radio: common(CompactMenuItem::Radio); break;
+	case HomeMenuItem::Favorite: common(CompactMenuItem::Favorite); break;
+	case HomeMenuItem::Playlist: common(CompactMenuItem::Playlist); break;
+	case HomeMenuItem::Forward: common(CompactMenuItem::Forward); break;
+	case HomeMenuItem::Chat: common(CompactMenuItem::Chat); break;
+	case HomeMenuItem::Download: common(CompactMenuItem::Download); break;
+	case HomeMenuItem::Profile: common(CompactMenuItem::Profile); break;
+	case HomeMenuItem::CopyLink: common(CompactMenuItem::CopyLink); break;
+	case HomeMenuItem::PlayNext:
+		AddCompactPopupAction(menu, PlaylistText("Играть следующим"), [=] {
+			EnqueueNext(track);
+			controller->showToast(PlaylistText("Добавлено в очередь"));
+		}, &st::menuIconAbove);
+		break;
+	case HomeMenuItem::Enqueue:
+		AddCompactPopupAction(menu, PlaylistText("В конец очереди"), [=] {
+			EnqueueLast(track);
+			controller->showToast(PlaylistText("Добавлено в очередь"));
+		}, &st::menuIconBelow);
+		break;
+	default: break;
+	}
+}
+#endif
 
 enum class RowMode {
 	Results, Queue, Context, Home, DetailTrack, AlbumTrack,
@@ -2836,90 +4138,20 @@ enum class RowMode {
 	return mode == RowMode::DetailTrack || mode == RowMode::AlbumTrack;
 }
 
-struct MovingTitlePath {
-	QString title;
-	QFont font;
-	qreal baseline = 0.;
-	QPainterPath path;
-};
+using PlayerText::MovingTitlePath;
+using PlayerText::PaintMovingTitle;
 
-void PaintMovingTitle(
-		QPainter &p,
-		QRect rect,
-		const QString &title,
-		const QFont &font,
-		crl::time elapsedMs,
-		qreal dpr,
-		MovingTitlePath &cached) {
-	if (rect.isEmpty() || title.isEmpty()) return;
-	const auto metrics = QFontMetricsF(font);
-	const auto textWidth = metrics.horizontalAdvance(title);
-	p.setFont(font);
-	if (textWidth <= rect.width()) {
-		p.drawText(rect, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine, title);
-		return;
-	}
-
-	const auto speed = style::ConvertScale(38) / 1000.;
-	const auto distance = textWidth + style::ConvertScale(36);
-	const auto pause = 1100.;
-	const auto ramp = 300.;
-	const auto travel = distance / speed + ramp;
-	const auto cycle = pause + travel;
-	const auto elapsed = std::fmod(double(elapsedMs), cycle);
-	const auto time = std::max(elapsed - pause, 0.);
-	const auto remaining = travel - time;
-	const auto offset = (time < ramp)
-		? speed * time * time / (2. * ramp)
-		: (remaining < ramp)
-		? distance - speed * remaining * remaining / (2. * ramp)
-		: speed * (time - ramp / 2.);
-	const auto color = p.pen().color();
-	auto text = QImage(
-		QSize(int(std::ceil(rect.width() * dpr)), int(std::ceil(rect.height() * dpr))),
-		QImage::Format_ARGB32_Premultiplied);
-	text.setDevicePixelRatio(dpr);
-	text.fill(Qt::transparent);
-	{
-		auto layer = QPainter(&text);
-		auto hq = PainterHighQualityEnabler(layer);
-		const auto baseline = (rect.height() + metrics.ascent() - metrics.descent()) / 2.;
-		if (cached.title != title || cached.font != font || cached.baseline != baseline) {
-			cached = { title, font, baseline, QPainterPath() };
-			cached.path.addText(QPointF(0., baseline), font, title);
-			if (font.underline()) {
-				cached.path.addRect(QRectF(
-					0., baseline + metrics.underlinePos(), textWidth, metrics.lineWidth()));
-			}
-		}
-		const auto &glyphs = cached.path;
-		layer.translate(-offset, 0.);
-		layer.fillPath(glyphs, color);
-		if (distance - offset < rect.width()) {
-			layer.translate(distance, 0.);
-			layer.fillPath(glyphs, color);
-		}
-		layer.resetTransform();
-		layer.setCompositionMode(QPainter::CompositionMode_DestinationIn);
-		const auto feather = std::min<double>(style::ConvertScale(14), rect.width() / 2.);
-		auto mask = QLinearGradient(0., 0., rect.width(), 0.);
-		mask.setColorAt(0., QColor(0, 0, 0, qRound(
-			255. * (1. - std::clamp(std::min(offset, distance - offset) / feather, 0., 1.)))));
-		mask.setColorAt(feather / double(rect.width()), Qt::black);
-		mask.setColorAt(1. - feather / double(rect.width()), Qt::black);
-		mask.setColorAt(1., Qt::transparent);
-		layer.fillRect(QRect(QPoint(), rect.size()), mask);
-	}
-	p.drawImage(rect.topLeft(), text);
+[[nodiscard]] QRect ViewRect(RustPlayerView::Rect rect) {
+	return { rect.x, rect.y, rect.width, rect.height };
 }
 
 class Row final : public Ui::AbstractButton {
 public:
 	void onStateChanged(State, StateChangeSource) override {
-		if (_mode == RowMode::Results) {
+		if (hasScrollingTitle()) {
 			updateResultTitleScroll();
 		}
-		if (_mode == RowMode::Home || _mode == RowMode::Results) {
+		if (_mode == RowMode::Home || hasScrollingTitle()) {
 			_hoverFade.set(!isDisabled() && (isOver() || isDown()), [=] { update(); });
 		}
 		if (_mode == RowMode::Home || _grouped || _compactQueue) {
@@ -2941,9 +4173,13 @@ public:
 		std::shared_ptr<const Album> album = nullptr)
 	: AbstractButton(parent)
 	, _track(track)
+	, _duration(FormatDuration(track.durationMs))
 	, _mode(mode)
 	, _grouped(dynamic_cast<MusicTrackList*>(parent) != nullptr)
 	, _compactQueue(dynamic_cast<CompactQueueList*>(parent) != nullptr)
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	, _fullscreenText(UsesRustPlayerView(parent))
+#endif
 	, _titleFont(_grouped
 		? style::font(
 			style::ConvertScale(16),
@@ -2988,48 +4224,40 @@ public:
 			_likeButton = Ui::CreateChild<TrackLikeButton>(
 				this, controller, _track, _grouped || _compactQueue);
 		}
+		if (_compactQueue && !unavailable) {
+			setToolTip(_track.title);
+		}
 		if (_mode != RowMode::Home) {
 			_equalizerTimer.setInterval(33);
 			connect(&_equalizerTimer, &QTimer::timeout, this, [=] {
 				_equalizerPhase += _equalizerClock.restart() / 1000.;
-				update(listLeadingRect());
+				const auto layout = resultRowLayout();
+				update(layout ? ViewRect(layout->art) : listLeadingRect());
 			});
-			Media::Player::instance()->updatedNotifier(
+			SongPlaybackChanges(
 			) | rpl::on_next([=] { updateAnimation(); }, lifetime());
-			PowerSaving::Changes(
-			) | rpl::on_next([=] { updateAnimation(); }, lifetime());
-			connect(qApp, &QGuiApplication::applicationStateChanged, this, [=] {
+			const auto updateMotion = [this] {
 				updateAnimation();
-			});
+				if (_resultTitleTimer || (hasScrollingTitle() && isOver())) {
+					updateResultTitleScroll();
+				}
+			};
+			PowerSaving::Changes(
+			) | rpl::on_next(updateMotion, lifetime());
+			connect(qApp, &QGuiApplication::applicationStateChanged, this, updateMotion);
 		} else if (_homePlaybackControls && !unavailable) {
-			HomePlaybackChanges() | rpl::on_next([=] { update(); }, lifetime());
+			SongPlaybackChanges() | rpl::on_next([=] { update(); }, lifetime());
 		}
-		if (mode != RowMode::AlbumTrack) {
-			if (const auto item = TrackMessage(track)) {
-				const auto document = item->media()->document();
-				_media = document->createMediaView();
-				_media->thumbnailWanted(item->fullId());
-				LoadLocalArtwork(track, crl::guard(this, [=](QImage image) {
-					if (!image.isNull()) {
-						_media = nullptr;
-						_art = std::move(image);
-						update();
-					}
-				}));
-				document->session().downloaderTaskFinished(
-				) | rpl::on_next([=] { update(); }, lifetime());
-			} else if (!IsTelegramTrack(track)) {
-				LoadImage(ArtUrl(track.artworkUrl, u"t200x200"_q), crl::guard(this, [=](QImage image) {
-					_art = std::move(image);
+		if (_mode != RowMode::QueueUpcoming && _mode != RowMode::QueueHistory) {
+			_queueSelected = showsCurrentTrack();
+			QueueState().changes.events(
+			) | rpl::on_next([this] {
+				if (shouldRepaintOnQueueChange()) {
+					updateAnimation();
 					update();
-				}));
-			}
+				}
+			}, lifetime());
 		}
-		QueueState().changes.events(
-		) | rpl::on_next([=] {
-			updateAnimation();
-			update();
-		}, lifetime());
 		LikesChanged(
 		) | rpl::on_next([=] {
 			update();
@@ -3048,14 +4276,14 @@ public:
 			if (_mode == RowMode::QueueCurrent) {
 				Media::Player::instance()->playPause(AudioMsgId::Type::Song);
 			} else if (_mode == RowMode::Queue || _mode == RowMode::QueueUpcoming) {
-				PlayIndex(index);
+				PlayIndex(_queueIndex);
 			} else if (_mode == RowMode::Context) {
-				PlayContext(index);
+				PlayContext(_queueIndex);
 			} else if (_mode == RowMode::QueueHistory) {
 				playRecent();
 			} else {
 				if (_mode == RowMode::Home) {
-					QueueState().custom = false;
+					QueueState().setCustom(false);
 				}
 				playResult(controller, playIndex);
 			}
@@ -3087,7 +4315,9 @@ public:
 							: event->globalPos(), this);
 					return;
 				}
-				showMenu(controller, playIndex, static_cast<QContextMenuEvent*>(e.get()));
+				showMenu(controller,
+					resultIndex >= 0 ? resultIndex : _queueIndex,
+					static_cast<QContextMenuEvent*>(e.get()));
 			}
 		}, lifetime());
 	}
@@ -3096,7 +4326,23 @@ public:
 		return _track.id == id && _queueIndex == index;
 	}
 
-	[[nodiscard]] bool matchesQueueTrack(const Track &track, RowMode mode, int index) const {
+	[[nodiscard]] const QString &queueTrackId() const {
+		return _track.id;
+	}
+
+	[[nodiscard]] QWidget *lastQueueFocusWidget() {
+		return _likeButton ? static_cast<QWidget*>(_likeButton) : this;
+	}
+
+	void setQueueIndex(int index) {
+		if (_queueIndex != index) {
+			// Menu actions capture the position at which the menu was opened.
+			_menu.reset();
+			_queueIndex = index;
+		}
+	}
+
+	[[nodiscard]] bool matchesQueueTrack(const Track &track, RowMode mode) const {
 		const auto fields = [](const Track &t) {
 			return std::tie(
 				t.id, t.title, t.artist, t.videoId, t.artworkUrl, t.permalink,
@@ -3104,7 +4350,7 @@ public:
 				t.hls, t.unavailable, t.artistId, t.artistArtworkUrl, t.genre,
 				t.tags, t.playbackCount, t.likesCount, t.createdAt, t.uploaderName);
 		};
-		return _mode == mode && _queueIndex == index && fields(_track) == fields(track);
+		return _mode == mode && fields(_track) == fields(track);
 	}
 
 	void setQueueDragging(bool dragging) {
@@ -3170,6 +4416,15 @@ private:
 		PlayIndex(at);
 	}
 
+	[[nodiscard]] bool shouldRepaintOnQueueChange() {
+		// Home cards also derive their playback state from the active document.
+		if (_mode == RowMode::Home) {
+			return true;
+		}
+		const auto selected = showsCurrentTrack();
+		return std::exchange(_queueSelected, selected) || selected;
+	}
+
 	[[nodiscard]] bool showsCurrentTrack() const {
 		return _mode == RowMode::QueueCurrent
 			|| (_mode != RowMode::QueueUpcoming && _mode != RowMode::QueueHistory
@@ -3177,21 +4432,33 @@ private:
 	}
 
 protected:
+	void visibleTopBottomUpdated(int top, int bottom) override {
+		if (top < bottom) {
+			scheduleArtworkLoad();
+		}
+	}
 	void showEvent(QShowEvent *e) override;
 	void hideEvent(QHideEvent *e) override;
 	void keyPressEvent(QKeyEvent *e) override;
 	void resizeEvent(QResizeEvent *e) override {
 		AbstractButton::resizeEvent(e);
-		if (_mode == RowMode::Results) {
+		if (hasScrollingTitle()) {
 			updateResultTitleScroll();
 		}
 		layoutTextLinks();
-		if (_menuButton) {
-			const auto side = listMetric(32);
-			_menuButton->setGeometry(width() - listMetric(48), (height() - side) / 2, side, side);
-		}
-		if (_likeButton) {
-			_likeButton->setGeometry(heartRect());
+		if (const auto layout = resultRowLayout()) {
+			_menuButton->setGeometry(ViewRect(layout->menu));
+			if (_likeButton) {
+				_likeButton->setGeometry(ViewRect(layout->heart));
+			}
+		} else {
+			if (_menuButton) {
+				const auto side = listMetric(32);
+				_menuButton->setGeometry(width() - listMetric(48), (height() - side) / 2, side, side);
+			}
+			if (_likeButton) {
+				_likeButton->setGeometry(heartRect());
+			}
 		}
 		if (_playButton) {
 			_playButton->layoutOnCover(width());
@@ -3199,6 +4466,22 @@ protected:
 	}
 
 private:
+	[[nodiscard]] std::optional<RustPlayerView::ResultRowLayout> resultRowLayout() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_mode == RowMode::Results && !_grouped && !_compactQueue && _menuButton) {
+			auto layout = RustPlayerView::ResultRowLayout();
+			RustPlayerView::mokagram_player_view_result_row(
+				{ width(), height() },
+				kArtSize,
+				st::normalFont->width(_duration),
+				IsTelegramTrack(_track),
+				layout);
+			return layout;
+		}
+#endif
+		return std::nullopt;
+	}
+
 	[[nodiscard]] Ui::AbstractButton *makeTextLink(const QString &text, Fn<void()> action) {
 		const auto button = Ui::CreateChild<Ui::AbstractButton>(this);
 		button->setPointerCursor(true);
@@ -3222,7 +4505,28 @@ private:
 			: value;
 	}
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	[[nodiscard]] RustPlayerView::CompactRow compactRowLayout() const {
+		const auto subtitleHeight = (isDisabled() || !_artistNames.empty()
+			|| (!IsDetailTrackRow(_mode) && !_track.artist.isEmpty()))
+			? st::normalFont->height
+			: 0;
+		auto result = RustPlayerView::CompactRow{};
+		RustPlayerView::mokagram_compact_row({ width(), height() }, {
+			listMetric(36), listMetric(8), listMetric(12), st::normalFont->width(_duration),
+			listMetric(32), listMetric(6), listMetric(8), listMetric(4),
+			_titleFont->height, subtitleHeight,
+		}, result);
+		return result;
+	}
+#endif
+
 	[[nodiscard]] QRect listLeadingRect() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_compactQueue) {
+			return ViewRect(compactRowLayout().art);
+		}
+#endif
 		if (_compactQueue) {
 			const auto side = listMetric(36);
 			return QRect(listMetric(8), (height() - side) / 2, side, side);
@@ -3243,6 +4547,15 @@ private:
 	}
 
 	[[nodiscard]] QRect listTextRect(bool title) const {
+		if (const auto layout = resultRowLayout()) {
+			return ViewRect(title ? layout->title : layout->subtitle);
+		}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_compactQueue) {
+			const auto layout = compactRowLayout();
+			return ViewRect(title ? layout.title : layout.subtitle);
+		}
+#endif
 		if (_grouped || _compactQueue) {
 			const auto art = listLeadingRect();
 			const auto left = art.x() + art.width() + listMetric(_compactQueue ? 8 : kGroupedTrackTextGap);
@@ -3258,7 +4571,7 @@ private:
 		}
 		const auto left = listLeadingRect().right() + listMetric(16);
 		const auto right = IsTelegramTrack(_track)
-			? durationRight() - st::normalFont->width(FormatDuration(_track.durationMs)) - listMetric(14)
+			? durationRight() - st::normalFont->width(_duration) - listMetric(14)
 			: heartRect().left() - listMetric(12);
 		return QRect(
 			left,
@@ -3313,6 +4626,16 @@ private:
 		}
 	}
 
+	void drawLabel(QPainter &p, QRect rect, int flags, const QString &text) const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_fullscreenText) {
+			PlayerText::DrawLabel(p, rect, flags, text);
+			return;
+		}
+#endif
+		p.drawText(rect, flags, text);
+	}
+
 	void paintArtistLinks(QPainter &p, const QRect &subtitle) const {
 		const auto font = st::normalFont;
 		const auto separator = u", "_q;
@@ -3320,15 +4643,15 @@ private:
 		const auto more = _moreArtists && !_moreArtists->isHidden();
 		for (auto i = 0; i != _visibleArtistLinks; ++i) {
 			const auto rect = _artistLinks[i]->geometry();
-			p.drawText(rect, Qt::AlignVCenter | Qt::AlignLeft,
+			drawLabel(p, rect, Qt::AlignVCenter | Qt::AlignLeft,
 				font->elided(_artistNames[i], rect.width()));
 			if (i + 1 < _visibleArtistLinks || more) {
-				p.drawText(QRect(rect.right() + 1, subtitle.y(), separatorWidth, subtitle.height()),
+				drawLabel(p, QRect(rect.right() + 1, subtitle.y(), separatorWidth, subtitle.height()),
 					Qt::AlignVCenter | Qt::AlignLeft, separator);
 			}
 		}
 		if (more) {
-			p.drawText(_moreArtists->geometry(), Qt::AlignCenter, u"…"_q);
+			drawLabel(p, _moreArtists->geometry(), Qt::AlignCenter, u"…"_q);
 		}
 	}
 
@@ -3342,20 +4665,23 @@ private:
 	QToolButton *_menuButton = nullptr;
 
 	[[nodiscard]] QRect heartRect() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_compactQueue) {
+			return ViewRect(compactRowLayout().heart);
+		}
+#endif
 		if (_mode == RowMode::Home) {
-			const auto inset = style::ConvertScale(8);
-			const auto side = style::ConvertScale(28);
-			return QRect(width() - inset - side, height() - inset - side, side, side);
+			return HomeCardLayout(this, width(), height()).heart;
 		}
 		if (_grouped || _compactQueue) {
 			const auto side = listMetric(_compactQueue ? 32 : kGroupedTrackActionSize);
 			const auto durationColumn = _compactQueue
-				? st::normalFont->width(FormatDuration(_track.durationMs)) + listMetric(6)
+				? st::normalFont->width(_duration) + listMetric(6)
 				: listMetric(kGroupedTrackDurationColumn);
 			return QRect(durationRight() - durationColumn - side,
 				(height() - side) / 2, side, side);
 		}
-		const auto durationWidth = st::normalFont->width(FormatDuration(_track.durationMs));
+		const auto durationWidth = st::normalFont->width(_duration);
 		const auto side = listMetric(28);
 		return QRect(
 			durationRight() - durationWidth - listMetric(14) - side,
@@ -3372,7 +4698,6 @@ private:
 			this,
 			st::popupMenuWithIcons);
 		const auto track = _track;
-		if (!track.unavailable) AddRadioAction(_menu.get(), controller, track);
 		const auto add = [&](const QString &text, Fn<void()> callback, const style::icon *icon) {
 			_menu->addAction(text, std::move(callback), icon);
 		};
@@ -3381,6 +4706,69 @@ private:
 				? mapToGlobal(rect().center())
 				: event->globalPos());
 		};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_mode == RowMode::Home && UsesRustPlayerView(this)) {
+			AppendHomeMenu({
+				.kind = RustPlayerView::HomeMenuKind::TrackCard,
+				.unavailable = track.unavailable,
+				.playable = CanPlayTrack(track),
+				.inPlaylist = !_playlistId.isEmpty(),
+				.forward = !track.unavailable && CanForwardTrack(track),
+				.telegram = IsTelegramTrack(track),
+			}, [&](HomeMenuItem item) {
+				switch (item) {
+				case HomeMenuItem::Play:
+					AddCompactPopupAction(_menu.get(), PlaylistText("Воспроизвести"), [=] {
+						playResult(controller, index);
+					}, &st::menuIconSoundOn);
+					break;
+				case HomeMenuItem::RemoveFromPlaylist:
+					AddCompactPopupAction(_menu.get(), PlaylistText("Убрать из плейлиста"), [=] {
+						RemovePlaylistTrack(_playlistId, track.id);
+					}, &st::menuIconDelete);
+					break;
+				default:
+					AppendHomeTrackAction(_menu.get(), controller, this, track, item);
+					break;
+				}
+			});
+			popup();
+			return;
+		}
+		if (_compactQueue && _mode == RowMode::Queue && UsesRustCompactPlayerView(this)) {
+			_menu->setBehavior(&CompactPopupBehavior());
+			const auto addItem = [&](const char *label, Fn<void()> callback, const style::icon &icon) {
+				AddCompactPopupAction(_menu.get(), PlaylistText(label), std::move(callback), &icon);
+			};
+			AppendCompactMenu(true, {
+				.unavailable = track.unavailable,
+				.telegram = IsTelegramTrack(track),
+				.forward = !track.unavailable && CanForwardTrack(track),
+			}, [&](CompactMenuItem item) {
+				if (AppendCompactTrackMenuItem(_menu.get(), controller, track, this, item)) {
+					return;
+				}
+				switch (item) {
+				case CompactMenuItem::Play:
+					addItem("Воспроизвести", [=] { PlayIndex(index); }, st::menuIconSoundOn);
+					break;
+				case CompactMenuItem::MoveUp:
+					addItem("Выше", [=] { QueueMove(index, -1); }, st::menuIconAbove);
+					break;
+				case CompactMenuItem::MoveDown:
+					addItem("Ниже", [=] { QueueMove(index, 1); }, st::menuIconBelow);
+					break;
+				case CompactMenuItem::Remove:
+					addItem("Убрать из очереди", [=] { QueueRemove(index); }, st::menuIconDelete);
+					break;
+				default: break;
+				}
+			});
+			popup();
+			return;
+		}
+#endif
+		if (!track.unavailable) AddRadioAction(_menu.get(), controller, track);
 		add(QString::fromUtf8(Mokagram::Lang::Tr("Воспроизвести")), [=] {
 			if (_mode == RowMode::Queue || _mode == RowMode::QueueUpcoming) {
 				PlayIndex(index);
@@ -3425,7 +4813,7 @@ private:
 			}, &st::menuIconForward);
 		}
 		if (IsTelegramTrack(track)) {
-			add(QString::fromUtf8(Mokagram::Lang::Tr("Показать в чате")), [=] {
+			add(QString::fromUtf8(Mokagram::Lang::Tr("Открыть сообщение")), [=] {
 				if (const auto item = TrackMessage(track)) {
 					controller->showPeerHistory(item->history(), {}, item->id);
 				}
@@ -3442,9 +4830,16 @@ private:
 	}
 
 
+	bool hasScrollingTitle() const {
+		return _mode == RowMode::Results || _mode == RowMode::Queue;
+	}
+
 	void updateResultTitleScroll() {
 		const auto titleRect = listTextRect(true);
-		const auto scroll = isOver() && !isDisabled() && !titleRect.isEmpty()
+		const auto scroll = isVisible() && isOver() && !isDisabled()
+			&& QGuiApplication::applicationState() == Qt::ApplicationActive
+			&& !PowerSaving::On(PowerSaving::kAnimations)
+			&& !anim::Disabled() && !titleRect.isEmpty()
 			&& _titleFont->width(_track.title) > titleRect.width();
 		if (scroll) {
 			if (!_resultTitleTimer) {
@@ -3473,8 +4868,65 @@ private:
 		}
 	}
 
+	void scheduleArtworkLoad() {
+		if (_artworkScheduled || _artworkStarted || _mode == RowMode::AlbumTrack) {
+			return;
+		}
+		_artworkScheduled = true;
+		Ui::PostponeCall(this, [=] {
+			_artworkScheduled = false;
+			if (!isVisible()) {
+				return;
+			}
+			for (auto parent = parentWidget(); parent; parent = parent->parentWidget()) {
+				if (const auto scroll = qobject_cast<QScrollArea*>(parent->parentWidget());
+					scroll && scroll->viewport() == parent) {
+					const auto top = mapTo(parent, QPoint()).y();
+					const auto margin = style::ConvertScale(kArtworkViewportMargin);
+					if (top + height() <= -margin || top >= parent->height() + margin) {
+						return;
+					}
+					break;
+				}
+			}
+			_artworkStarted = true;
+			loadArtwork();
+		});
+	}
+
+	void loadArtwork() {
+		if (const auto item = TrackMessage(_track)) {
+			const auto document = item->media()->document();
+			_media = document->createMediaView();
+			if (!_media->thumbnail()) {
+				document->session().downloaderTaskFinished(
+				) | rpl::filter([=] {
+					return _media && _media->thumbnail();
+				}) | rpl::take(1) | rpl::on_next([=] { update(); }, lifetime());
+				_media->thumbnailWanted(item->fullId());
+			}
+			update();
+			LoadLocalArtwork(_track, crl::guard(this, [=](QImage image) {
+				if (!image.isNull()) {
+					_media = nullptr;
+					_art = std::move(image);
+					update();
+				}
+			}));
+		} else if (!IsTelegramTrack(_track)) {
+			LoadImage(ArtUrl(_track.artworkUrl, u"t200x200"_q), crl::guard(this, [=](QImage image) {
+				_art = std::move(image);
+				update();
+			}));
+		}
+	}
+
 	void paint(QRect area) {
+		scheduleArtworkLoad();
 		auto p = QPainter(this);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		p.setClipRect(area);
+#endif
 		auto hq = PainterHighQualityEnabler(p);
 		const auto selected = showsCurrentTrack();
 		if (_mode == RowMode::Home) {
@@ -3493,7 +4945,7 @@ private:
 		if (_compactQueue) {
 			if (!isDisabled() && (playing || over || hasFocus())) {
 				const auto gap = listMetric(2);
-				PaintHomeSurface(p, rect().adjusted(0, gap, 0, -gap), isOver() ? 1. : 0., isDown(), hasFocus(),
+				PaintHomeSurface(this, p, rect().adjusted(0, gap, 0, -gap), isOver() ? 1. : 0., isDown(), hasFocus(),
 					playing, st::windowBgActive->c);
 			}
 		} else if (_grouped) {
@@ -3503,7 +4955,7 @@ private:
 			const auto verticalInset = listMetric(4);
 			const auto bounds = rect().marginsRemoved({
 				inset, verticalInset, inset, verticalInset });
-			const auto highlight = playing ? 1. : _mode == RowMode::Results
+			const auto highlight = playing ? 1. : hasScrollingTitle()
 				? _hoverFade.value()
 				: over ? 1. : 0.;
 			if (!isDisabled() && highlight > 0.) {
@@ -3514,16 +4966,17 @@ private:
 				color.setAlphaF(color.alphaF() * highlight);
 				p.setBrush(color);
 				const auto radius = MusicControlRadius(listMetric(12));
-				p.drawRoundedRect(bounds, radius, radius);
+				PaintMusicRoundedRect(this, p, bounds, radius);
 			}
 			if (hasFocus()) {
 				p.setPen(QPen(st::windowActiveTextFg->c, listMetric(2)));
 				p.setBrush(Qt::NoBrush);
 				const auto radius = MusicControlRadius(listMetric(8));
-				p.drawRoundedRect(bounds, radius, radius);
+				PaintMusicRoundedRect(this, p, bounds, radius);
 			}
 		}
-		const auto art = listLeadingRect();
+		const auto layout = resultRowLayout();
+		const auto art = layout ? ViewRect(layout->art) : listLeadingRect();
 		if (_media) {
 			if (const auto image = _media->thumbnail()) {
 				_art = image->original();
@@ -3540,11 +4993,11 @@ private:
 			if (!playing) {
 				p.setFont(st::normalFont);
 				p.setPen(MusicSecondaryColor());
-				p.drawText(art, Qt::AlignCenter, _trackNumber);
+				DrawMusicLabel(this, p, art, Qt::AlignCenter, _trackNumber);
 			}
 		} else if (!_art.isNull()) {
 			p.save();
-			p.setClipPath(path);
+			p.setClipPath(path, Qt::IntersectClip);
 			const auto ratio = devicePixelRatioF();
 			const auto pixels = art.size() * ratio;
 			if (_scaledArtKey != _art.cacheKey()
@@ -3555,7 +5008,7 @@ private:
 				_scaledArt.setDevicePixelRatio(ratio);
 				_scaledArtKey = _art.cacheKey();
 			}
-			p.drawImage(art, _scaledArt);
+			PaintMusicCover(this, p, art, _scaledArt, MusicControlRadius(listMetric(8)), Qt::transparent);
 			if (playing) {
 				p.fillRect(art, QColor(0, 0, 0, 120));
 			}
@@ -3563,7 +5016,11 @@ private:
 		} else {
 			p.setPen(Qt::NoPen);
 			p.setBrush(grouped ? st::boxBg : st::windowBgOver);
-			p.drawPath(path);
+			if (_compactQueue) {
+				PaintMusicRoundedRect(this, p, art, MusicControlRadius(listMetric(8)));
+			} else {
+				p.drawPath(path);
+			}
 		}
 		if (playing) {
 			// Три столбика «играет».
@@ -3575,29 +5032,42 @@ private:
 			const auto step = scale(8);
 			const auto barWidth = scale(4);
 			const auto radius = scale(2);
-			const auto heightScale = barWidth / 4.;
+			double heights[3] = {};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (_compactQueue) {
+				RustPlayerView::mokagram_compact_equalizer(_equalizerPhase, barWidth, heights);
+			} else
+#endif
+			{
+				const auto heightScale = barWidth / 4.;
+				for (auto i = 0; i != 3; ++i) {
+					const auto wave = std::sin(_equalizerPhase * (5. + i) + i * 2.1);
+					heights[i] = (6. + 7. * (wave + 1.)) * heightScale;
+				}
+			}
 			for (auto i = 0; i != 3; ++i) {
-				const auto wave = std::sin(_equalizerPhase * (5. + i) + i * 2.1);
-				const auto barHeight = (6. + 7. * (wave + 1.)) * heightScale;
-				p.drawRoundedRect(QRectF(
-					left + i * step, base - barHeight, barWidth, barHeight),
-					radius, radius);
+				const auto barHeight = heights[i];
+				PaintMusicRoundedRect(this, p, QRectF(
+					left + i * step, base - barHeight, barWidth, barHeight), radius);
 			}
 		}
 		if (art.contains(area)) {
 			return;
 		}
-		const auto duration = FormatDuration(_track.durationMs);
-		const auto durationWidth = st::normalFont->width(duration);
+		const auto durationWidth = layout
+			? layout->duration.width
+			: st::normalFont->width(_duration);
 		p.setFont(st::normalFont);
 		const auto secondary = MusicSecondaryColor();
 		p.setPen(secondary);
-		p.drawText(
-			QRect(durationRight() - durationWidth, 0, durationWidth, height()),
-			Qt::AlignVCenter | Qt::AlignRight,
-			duration);
-		const auto titleRect = listTextRect(true);
-		auto subtitleRect = listTextRect(false);
+		const auto durationRect = layout ? ViewRect(layout->duration)
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			: _compactQueue ? ViewRect(compactRowLayout().duration)
+#endif
+			: QRect(durationRight() - durationWidth, 0, durationWidth, height());
+		drawLabel(p, durationRect, Qt::AlignVCenter | Qt::AlignRight, _duration);
+		const auto titleRect = layout ? ViewRect(layout->title) : listTextRect(true);
+		auto subtitleRect = layout ? ViewRect(layout->subtitle) : listTextRect(false);
 		p.setFont(_titleFont);
 		p.setPen((grouped && isDisabled()) ? secondary
 			: (playing && (!Appearance::UseMaterial3()
@@ -3611,15 +5081,20 @@ private:
 		if (titleBlend > 0.) {
 			p.save();
 			p.setOpacity(p.opacity() * titleBlend);
-			PaintMovingTitle(p, titleRect, _track.title, p.font(),
-				moving ? crl::now() - _resultTitleAt : _resultTitleElapsed,
-				devicePixelRatioF(), _resultTitlePath);
+			const auto elapsed = moving ? crl::now() - _resultTitleAt : _resultTitleElapsed;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (!_fullscreenText || !PlayerText::DrawScrollingLabel(p, titleRect, _track.title, elapsed))
+#endif
+			{
+				PaintMovingTitle(p, titleRect, _track.title, p.font(), elapsed,
+					devicePixelRatioF(), _resultTitlePath);
+			}
 			p.restore();
 		}
 		if (titleBlend < 1.) {
 			p.save();
 			p.setOpacity(p.opacity() * (1. - titleBlend));
-			p.drawText(titleRect, Qt::AlignVCenter | Qt::AlignLeft,
+			drawLabel(p, titleRect, Qt::AlignVCenter | Qt::AlignLeft,
 				_titleFont->elided(_track.title, titleRect.width()));
 			p.restore();
 		}
@@ -3641,11 +5116,11 @@ private:
 		if (!_playsText.isEmpty()) {
 			const auto countWidth = st::normalFont->width(_playsText);
 			if (countWidth <= subtitleRect.width()) {
-				p.drawText(subtitleRect, Qt::AlignVCenter | Qt::AlignRight, _playsText);
+				drawLabel(p, subtitleRect, Qt::AlignVCenter | Qt::AlignRight, _playsText);
 				subtitleRect.setWidth(std::max(0, subtitleRect.width() - countWidth - style::ConvertScale(8)));
 			}
 		}
-		p.drawText(
+		drawLabel(p,
 			subtitleRect,
 			Qt::AlignVCenter | Qt::AlignLeft,
 			st::normalFont->elided(subtitle, subtitleRect.width()));
@@ -3655,11 +5130,10 @@ private:
 			QPainter &p,
 			bool selected,
 			HomeTrackPlaybackState playback) {
-		const auto s = [](int v) { return style::ConvertScale(v); };
-		const auto art = HomeCardArtRect(width());
+		const auto layout = HomeCardLayout(this, width(), height(), false, _likeButton != nullptr);
 		const auto current = selected || playback.current;
 		const auto disabled = isDisabled();
-		PaintHomeSurface(p, rect(), disabled ? 0. : _hoverFade.value(),
+		PaintHomeSurface(this, p, rect(), disabled ? 0. : _hoverFade.value(),
 			!disabled && isDown(), !disabled && hasFocus(), current);
 		if (disabled) {
 			p.setOpacity(.38);
@@ -3671,23 +5145,22 @@ private:
 				_art = image->original();
 			}
 		}
-		PaintHomeCover(p, art, _art);
+		PaintHomeCover(this, p, layout.artwork, _art);
 		if (_playButton) {
 			_playButton->setPresentation(
 				{ current, _homePlaybackControls && playback.playing },
 				(hasFocus() || playback.current) ? 1. : _hoverFade.value());
 		}
-		const auto textWidth = std::max(art.width() - (_likeButton ? s(30) : 0), 0);
 		p.setFont(st::semiboldFont);
 		p.setPen(st::windowFg);
-		p.drawText(QRect(art.left(), art.bottom() + s(8), art.width(), s(22)),
+		drawLabel(p, layout.title,
 			Qt::AlignVCenter | Qt::AlignLeft,
-			st::semiboldFont->elided(_track.title, art.width()));
+			st::semiboldFont->elided(_track.title, layout.title.width()));
 		p.setFont(st::normalFont);
 		p.setPen(MusicSecondaryColor());
-		p.drawText(QRect(art.left(), art.bottom() + s(30), textWidth, s(22)),
+		drawLabel(p, layout.subtitle,
 			Qt::AlignVCenter | Qt::AlignLeft,
-			st::normalFont->elided(_track.artist, textWidth));
+			st::normalFont->elided(_track.artist, layout.subtitle.width()));
 
 	}
 
@@ -3699,13 +5172,18 @@ private:
 	QElapsedTimer _equalizerClock;
 	double _equalizerPhase = 0.;
 	Track _track;
+	const QString _duration;
 	QString _playsText;
 	RowMode _mode;
 	const bool _grouped;
 	const bool _compactQueue;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	const bool _fullscreenText;
+#endif
 	style::font _titleFont;
 	QString _trackNumber;
-	const int _queueIndex;
+	int _queueIndex;
+	bool _queueSelected = false;
 	bool _queueDragging = false;
 	std::shared_ptr<std::vector<Track>> _results;
 	std::shared_ptr<const Album> _album;
@@ -3715,6 +5193,8 @@ private:
 	QImage _art;
 	QImage _scaledArt;
 	qint64 _scaledArtKey = 0;
+	bool _artworkScheduled = false;
+	bool _artworkStarted = false;
 	std::shared_ptr<Data::DocumentMedia> _media;
 	base::unique_qptr<Ui::PopupMenu> _menu;
 	QString _playlistId;
@@ -3746,21 +5226,36 @@ public:
 			auto font = st::semiboldFont->f;
 			font.setPixelSize(s(20));
 			p.setFont(font);
+			auto label = QRect();
+			auto focus = QRect();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (UsesRustPlayerView(this)) {
+				auto layout = RustPlayerView::HomeSectionHeaderLayout{};
+				RustPlayerView::mokagram_home_section_header_layout(
+					{ width(), height() }, s(12), s(140), s(2), layout);
+				label = ViewRect(layout.label);
+				focus = ViewRect(layout.focus);
+			} else
+#endif
+			{
+				label = QRect(s(12), 0, std::max(width() - s(140), 0), height());
+				focus = rect().adjusted(s(2), s(2), -s(2), -s(2));
+			}
 			if (hasFocus()) {
 				p.setPen(QPen(st::windowActiveTextFg->c, s(2)));
 				p.setBrush(Qt::NoBrush);
-				p.drawRoundedRect(rect().adjusted(s(2), s(2), -s(2), -s(2)), s(6), s(6));
+				PaintMusicRoundedRect(this, p, focus, s(6));
 			}
 			p.setPen(st::windowFg);
 			const auto title = (_create ? u"+  "_q : u"‹  "_q) + _title;
 			p.save();
 			const auto scale = 1. - 0.03 * _press.value(_pressed ? 1. : 0.);
-			p.translate(s(12), height() / 2.);
+			p.translate(label.x(), height() / 2.);
 			p.scale(scale, scale);
-			p.translate(-s(12), -height() / 2.);
-			p.drawText(QRect(s(12), 0, std::max(width() - s(140), 0), height()),
+			p.translate(-label.x(), -height() / 2.);
+			DrawMusicLabel(this, p, label,
 				Qt::AlignVCenter | Qt::AlignLeft,
-				QFontMetrics(font).elidedText(title, Qt::ElideRight, std::max(width() - s(140), 0)));
+				QFontMetrics(font).elidedText(title, Qt::ElideRight, label.width()));
 			p.restore();
 		}, lifetime());
 	}
@@ -3776,13 +5271,26 @@ protected:
 	}
 	void onStateChanged(State was, StateChangeSource source) override {
 		AbstractButton::onStateChanged(was, source);
-		if (!((was ^ state()) & StateFlag::Down)) {
+		const auto downChanged = bool((was ^ state()) & StateFlag::Down);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			using Press = RustPlayerView::HomeSectionPress;
+			const auto next = RustPlayerView::mokagram_home_section_press(
+				downChanged, isDown(), _pointerPress, _pressed);
+			if (next != Press::Keep) {
+				animatePress(next == Press::Press);
+			}
 			return;
 		}
+#endif
 		const auto pressed = isDown() && _pointerPress;
-		if (pressed == _pressed) {
-			return;
+		if (downChanged && pressed != _pressed) {
+			animatePress(pressed);
 		}
+	}
+
+private:
+	void animatePress(bool pressed) {
 		const auto from = _press.value(_pressed ? 1. : 0.);
 		_pressed = pressed;
 		if (anim::Disabled() || PowerSaving::On(PowerSaving::kAnimations)) {
@@ -3793,7 +5301,6 @@ protected:
 		}
 	}
 
-private:
 	QString _title;
 	bool _create = false;
 	bool _pointerPress = false;
@@ -3836,78 +5343,324 @@ public:
 protected:
 	void paintEvent(QPaintEvent *) override {
 		auto p = QPainter(this);
+		const auto material = Appearance::UseMaterial3();
+		const auto stroke = style::ConvertScale(2);
+		const auto labelInset = style::ConvertScale(kHomeShelfActionInset);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			using Fill = RustPlayerView::HomeChipFill;
+			auto paint = RustPlayerView::HomeShelfActionPaint{};
+			RustPlayerView::mokagram_home_shelf_action_paint(
+				{ width(), height() }, labelInset, stroke, material,
+				isOver(), isDown(), hasFocus(), paint);
+			if (paint.legacyFill != Fill::Surface || paint.focusRing) {
+				auto color = paint.legacyFill == Fill::Ripple
+					? st::windowBgRipple->c
+					: st::windowBgOver->c;
+				if (material) {
+					color = st::windowFg->c;
+					color.setAlphaF(paint.materialAlpha);
+				}
+				paintSurface(p, stroke, paint.shapeInset, paint.focusRing,
+					paint.legacyFill != Fill::Surface, color);
+			}
+			paintLabel(p, ViewRect(paint.label), paint.emphasizeLabel);
+			return;
+		}
+#endif
 		const auto hovered = isOver() || isDown();
 		const auto focused = hasFocus();
 		if (hovered || focused) {
-			auto hq = PainterHighQualityEnabler(p);
-			const auto stroke = style::ConvertScale(2);
-			const auto inset = focused ? stroke / 2. : 0.;
-			const auto shape = QRectF(rect()).adjusted(inset, inset, -inset, -inset);
 			auto color = isDown() ? st::windowBgRipple->c : st::windowBgOver->c;
-			if (Appearance::UseMaterial3()) {
+			if (material) {
 				color = st::windowFg->c;
 				color.setAlphaF(isDown() ? .12 : .08);
 			}
-			p.setBrush(hovered ? QBrush(color) : QBrush(Qt::NoBrush));
-			p.setPen(focused ? QPen(st::windowActiveTextFg->c, stroke) : QPen(Qt::NoPen));
-			const auto radius = MusicControlRadius(shape.height() / 2.);
-			p.drawRoundedRect(shape, radius, radius);
+			paintSurface(p, stroke, focused ? stroke / 2. : 0., focused, hovered, color);
 		}
-		const auto inset = style::ConvertScale(kHomeShelfActionInset);
-		const auto content = rect().adjusted(inset, 0, -inset, 0);
-		if (!content.isEmpty()) {
-			const auto font = st::semiboldFont;
-			p.setFont(font);
-			p.setPen(Appearance::UseMaterial3() ? st::windowFg : st::windowActiveTextFg);
-			p.drawText(content, Qt::AlignCenter, font->elided(_label, content.width()));
-		}
+		paintLabel(p, rect().adjusted(labelInset, 0, -labelInset, 0), !material);
 	}
 
 private:
+	void paintSurface(
+			QPainter &p,
+			int stroke,
+			double inset,
+			bool focused,
+			bool filled,
+			QColor color) {
+		auto hq = PainterHighQualityEnabler(p);
+		const auto shape = QRectF(rect()).adjusted(inset, inset, -inset, -inset);
+		p.setBrush(filled ? QBrush(color) : QBrush(Qt::NoBrush));
+		p.setPen(focused ? QPen(st::windowActiveTextFg->c, stroke) : QPen(Qt::NoPen));
+		const auto radius = MusicControlRadius(shape.height() / 2.);
+		PaintMusicRoundedRect(this, p, shape, radius);
+	}
+
+	void paintLabel(QPainter &p, QRect content, bool emphasize) {
+		if (!content.isEmpty()) {
+			const auto font = st::semiboldFont;
+			p.setFont(font);
+			p.setPen(emphasize ? st::windowActiveTextFg : st::windowFg);
+			DrawMusicLabel(this, p, content, Qt::AlignCenter, font->elided(_label, content.width()));
+		}
+	}
+
 	QString _label;
 };
 
 class HomeShelfHeader final : public Ui::RpWidget {
 public:
-	HomeShelfHeader(QWidget *parent, QString title, Fn<void()> open = nullptr)
+	HomeShelfHeader(
+		QWidget *parent,
+		QString title,
+		Fn<void()> open = nullptr,
+		QString action = PlaylistText("Показать все"))
 	: RpWidget(parent)
 	, _title(std::move(title)) {
 		resize(width(), style::ConvertScale(56));
 		if (open) {
 			_action = Ui::CreateChild<HomeShelfAction>(
-				this, PlaylistText("Показать все"), _title, std::move(open));
+				this, std::move(action), _title, std::move(open));
 		}
 	}
 
 protected:
 	int resizeGetHeight(int newWidth) override {
-		const auto s = [](int v) { return style::ConvertScale(v); };
-		const auto side = s(BoxParts::kOuterSide);
 		if (_action) {
-			const auto width = std::clamp(newWidth - 2 * side, 0, _action->naturalWidth());
-			_action->setGeometry(newWidth - side - width,
-				s(8), width, _action->height());
+			_action->setGeometry(shelfRects(newWidth).second);
 		}
-		return s(56);
+		return style::ConvertScale(56);
 	}
 
 	void paintEvent(QPaintEvent *) override {
 		auto p = QPainter(this);
 		const auto s = [](int v) { return style::ConvertScale(v); };
-		const auto side = s(BoxParts::kOuterSide);
-		const auto right = _action ? _action->x() - s(8) : width() - side;
-		const auto available = std::max(right - side, 0);
+		const auto title = shelfRects(width()).first;
 		auto font = st::semiboldFont->f;
 		font.setPixelSize(s(20));
 		p.setFont(font);
 		p.setPen(st::windowFg);
-		p.drawText(QRect(side, 0, available, height()), Qt::AlignVCenter | Qt::AlignLeft,
-			QFontMetrics(font).elidedText(_title, Qt::ElideRight, available));
+		DrawMusicLabel(this, p, title, Qt::AlignVCenter | Qt::AlignLeft,
+			QFontMetrics(font).elidedText(_title, Qt::ElideRight, title.width()));
 	}
 
 private:
+	[[nodiscard]] std::pair<QRect, QRect> shelfRects(int width) const {
+		const auto side = style::ConvertScale(BoxParts::kOuterSide);
+		const auto gap = style::ConvertScale(8);
+		const auto available = std::max(width - 2 * side, 0);
+		const auto natural = _action ? _action->naturalWidth() : 0;
+		const auto actionHeight = _action ? _action->height() : 0;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			auto layout = RustPlayerView::HomeShelfHeader{};
+			RustPlayerView::mokagram_home_shelf_header(
+				{ width, height() }, side, gap, { natural, actionHeight },
+				_action != nullptr, layout);
+			return { ViewRect(layout.title), ViewRect(layout.action) };
+		}
+#endif
+		const auto actionWidth = std::min(available, natural);
+		const auto action = QRect(width - side - actionWidth, gap, actionWidth, actionHeight);
+		const auto right = _action ? action.left() - gap : width - side;
+		return { QRect(side, 0, std::max(right - side, 0), height()), action };
+	}
+
 	QString _title;
 	Ui::AbstractButton *_action = nullptr;
+};
+
+class PlaylistCover final : public Ui::RpWidget {
+public:
+	PlaylistCover(QWidget *parent, const std::vector<Track> &tracks) : RpWidget(parent) {
+		setAttribute(Qt::WA_TransparentForMouseEvents);
+		for (const auto &track : tracks) {
+			if (track.artworkUrl.isEmpty()) continue;
+			const auto url = ArtUrl(track.artworkUrl, u"t200x200"_q);
+			if (std::find(_urls.begin(), _urls.end(), url) != _urls.end()) continue;
+			const auto index = int(_urls.size());
+			_urls.push_back(url);
+			LoadImage(url, crl::guard(this, [=](QImage image) {
+				_art[index] = std::move(image);
+				if (!_art[index].isNull() && isVisible() && !anim::Disabled()
+					&& !PowerSaving::On(PowerSaving::kAnimations)) {
+					_artFade[index].start([=] { update(); }, 0., 1., 220, anim::easeOutCubic);
+				}
+				update();
+			}));
+			if (_urls.size() == _art.size()) break;
+		}
+	}
+
+protected:
+	void paintEvent(QPaintEvent *) override {
+		auto p = QPainter(this);
+		const auto hq = PainterHighQualityEnabler(p);
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto cover = rect();
+		const auto side = cover.width();
+		auto path = QPainterPath();
+		const auto coverRadius = MusicControlRadius(s(9));
+		path.addRoundedRect(cover, coverRadius, coverRadius);
+		p.save();
+		p.setClipPath(path);
+		const auto material = Appearance::UseMaterial3();
+		p.fillRect(cover, material ? QColor(49, 57, 70) : st::windowBgOver->c);
+		if (_urls.empty()) {
+			p.setPen(material ? QColor(181, 199, 221) : st::windowSubTextFg->c);
+			auto font = st::semiboldFont->f;
+			font.setPixelSize(s(30));
+			p.setFont(font);
+			DrawMusicLabel(this, p, cover, Qt::AlignCenter, QString::fromUtf8("♫"));
+		} else {
+			const auto count = (_urls.size() == 1) ? 1 : 4;
+			for (auto i = 0; i != count; ++i) {
+				const auto &image = _art[i % _urls.size()];
+				const auto x = count == 1 ? 0 : i % 2;
+				const auto y = count == 1 ? 0 : i / 2;
+				const auto cell = count == 1 ? cover : QRect(
+					cover.x() + x * (side / 2), cover.y() + y * (side / 2),
+					x ? side - side / 2 : side / 2, y ? side - side / 2 : side / 2);
+				p.fillRect(cell, material
+					? ((i % 2) ? QColor(57, 65, 79) : QColor(68, 78, 94))
+					: ((i % 2) ? st::windowBgRipple->c : st::windowBgOver->c));
+				if (!image.isNull()) {
+					p.save();
+					p.setOpacity((anim::Disabled() || PowerSaving::On(PowerSaving::kAnimations))
+						? 1. : _artFade[i % _urls.size()].value(1.));
+					const auto dimension = std::min(image.width(), image.height());
+					const auto source = QRect((image.width() - dimension) / 2,
+						(image.height() - dimension) / 2, dimension, dimension);
+					p.drawImage(cell, image, source);
+					p.restore();
+				}
+			}
+		}
+		p.restore();
+	}
+
+private:
+	std::vector<QString> _urls;
+	std::array<QImage, 4> _art;
+	std::array<Ui::Animations::Simple, 4> _artFade;
+};
+
+class SearchSuggestionRow final : public Ui::RpWidget {
+public:
+	struct Item {
+		QString label;
+		Fn<void()> choose;
+		QPixmap cover;
+		PeerData *peer = nullptr;
+	};
+
+	SearchSuggestionRow(QWidget *parent, std::vector<Item> items, bool centered)
+	: RpWidget(parent)
+	, _centered(centered) {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		for (auto &item : items) {
+			const auto button = Ui::CreateChild<QToolButton>(this);
+			button->setCursor(Qt::PointingHandCursor);
+			button->setFocusPolicy(Qt::StrongFocus);
+			button->setFont(st::semiboldFont->f);
+			button->setAccessibleName(item.label);
+			button->setToolTip(item.label);
+			button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+			button->setIconSize(QSize(s(28), s(28)));
+			if (item.peer) {
+				Data::PeerUserpicImageValue(item.peer, s(28) * style::DevicePixelRatio()
+				) | rpl::on_next([=](const QImage &image) {
+					button->setIcon(QIcon(QPixmap::fromImage(image)));
+				}, lifetime());
+			} else if (!item.cover.isNull()) {
+				const auto side = s(24);
+				const auto ratio = style::DevicePixelRatio();
+				const auto size = QSize(side, side);
+				const auto sourceSide = std::min(item.cover.width(), item.cover.height());
+				const auto source = QRect(
+					(item.cover.width() - sourceSide) / 2,
+					(item.cover.height() - sourceSide) / 2,
+					sourceSide,
+					sourceSide);
+				auto thumbnail = QPixmap(size * ratio);
+				thumbnail.setDevicePixelRatio(ratio);
+				thumbnail.fill(Qt::transparent);
+				{
+					auto p = QPainter(&thumbnail);
+					const auto hq = PainterHighQualityEnabler(p);
+					const auto target = QRect(QPoint(), size);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+					PaintViewCover(p, target, item.cover.toImage().copy(source), s(6));
+#else
+					auto clip = QPainterPath();
+					clip.addRoundedRect(target, s(6), s(6));
+					p.setClipPath(clip);
+					p.setRenderHint(QPainter::SmoothPixmapTransform);
+					p.drawPixmap(target, item.cover, source);
+#endif
+				}
+				button->setIconSize(size);
+				button->setIcon(QIcon(thumbnail));
+				button->setStyleSheet(u"QToolButton { padding: 0 %1px; }"_q.arg(s(8)));
+			}
+			connect(button, &QToolButton::clicked, this, std::move(item.choose), Qt::QueuedConnection);
+			_items.push_back({ button, std::move(item.label), item.peer || !item.cover.isNull() });
+		}
+		const auto updateColors = [=] {
+			setStyleSheet(u"QToolButton {background:%1; color:%2; border:%3px solid transparent; border-radius:%4px;} QToolButton:hover,QToolButton:pressed {background:%5;} QToolButton:focus {border-color:%6;}"_q
+				.arg(MusicCardColor().name(), st::windowFg->c.name())
+				.arg(s(1)).arg(int(MusicControlRadius(s(20))))
+				.arg(st::windowBgOver->c.name(), st::windowActiveTextFg->c.name()));
+		};
+		updateColors();
+		style::PaletteChanged() | rpl::on_next(updateColors, lifetime());
+	}
+
+protected:
+	int resizeGetHeight(int width) override {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto height = s(40);
+		const auto gap = s(8);
+		auto x = 0, y = 0;
+		auto first = size_t(0);
+		const auto finishLine = [&](size_t end) {
+			const auto offset = _centered ? (width - x + gap) / 2 : 0;
+			for (auto i = first; i != end; ++i) {
+				const auto button = _items[i].button;
+				const auto left = _items[i].left + offset;
+				button->move(rtl() ? width - left - button->width() : left, y);
+			}
+			first = end;
+		};
+		for (auto i = size_t(0); i != _items.size(); ++i) {
+			auto &[button, label, art, left] = _items[i];
+			const auto padding = s(24) + (art ? s(36) : 0);
+			const auto w = std::min(width, st::semiboldFont->width(label) + padding);
+			if (x && x + w > width) {
+				finishLine(i);
+				x = 0;
+				y += height + gap;
+			}
+			button->resize(w, height);
+			button->setText(st::semiboldFont->elided(label, std::max(0, w - padding))
+				.replace(u'&', u"&&"_q));
+			left = x;
+			x += w + gap;
+		}
+		finishLine(_items.size());
+		return y + height;
+	}
+
+private:
+	struct Chip {
+		QToolButton *button;
+		QString label;
+		bool art;
+		int left = 0;
+	};
+	std::vector<Chip> _items;
+	bool _centered = false;
 };
 
 class PlaylistRow final : public Ui::AbstractButton {
@@ -3924,10 +5677,18 @@ public:
 			_hover.start([=] { update(); }, from, active ? 1. : 0., 160, anim::easeOutCubic);
 		}
 	}
-	PlaylistRow(QWidget *parent, not_null<Window::SessionController*> controller, Playlist playlist, Fn<void(QString)> open)
-	: AbstractButton(parent), _controller(controller), _playlist(std::move(playlist)) {
+	PlaylistRow(
+		QWidget *parent,
+		not_null<Window::SessionController*> controller,
+		Playlist playlist,
+		bool selected,
+		Fn<void(QString)> open)
+	: AbstractButton(parent)
+	, _controller(controller)
+	, _playlist(std::move(playlist))
+	, _selected(selected) {
 		const auto s = [](int v) { return style::ConvertScale(v); };
-		resize(width(), s(92));
+		resize(width(), s(76));
 		setPointerCursor(true);
 		setFocusPolicy(Qt::TabFocus);
 		setAccessibleName(_playlist.name);
@@ -3939,28 +5700,15 @@ public:
 		connect(_menuButton, &QToolButton::clicked, this, [=] {
 			showMenu(_menuButton->mapToGlobal(_menuButton->rect().bottomLeft()));
 		});
-		for (const auto &track : _playlist.tracks) {
-			if (track.artworkUrl.isEmpty()) continue;
-			const auto url = ArtUrl(track.artworkUrl, u"t200x200"_q);
-			if (std::find(_urls.begin(), _urls.end(), url) != _urls.end()) continue;
-			const auto index = int(_urls.size());
-			_urls.push_back(url);
-			LoadImage(url, crl::guard(this, [=](QImage image) {
-				_art[index] = std::move(image);
-				if (!_art[index].isNull() && isVisible() && !anim::Disabled()
-					&& !PowerSaving::On(PowerSaving::kAnimations)) {
-					_artFade[index].start([=] { update(); }, 0., 1., 220, anim::easeOutCubic);
-				}
-				update();
-			}));
-			if (_urls.size() == _art.size()) break;
-		}
+		_cover = Ui::CreateChild<PlaylistCover>(this, _playlist.tracks);
 		paintRequest() | rpl::on_next([=](QRect) { paint(); }, lifetime());
 	}
 protected:
 	void resizeEvent(QResizeEvent *event) override {
 		AbstractButton::resizeEvent(event);
 		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto side = s(54);
+		_cover->setGeometry(s(16), (height() - side) / 2, side, side);
 		_menuButton->setGeometry(width() - s(54), (height() - s(32)) / 2, s(32), s(32));
 	}
 	void contextMenuEvent(QContextMenuEvent *event) override {
@@ -3995,68 +5743,28 @@ private:
 			? (isOver() || isDown() ? 1. : 0.)
 			: _hover.value(isOver() || isDown() ? 1. : 0.);
 		const auto radius = MusicControlRadius(s(12));
-		if (hover > 0.) {
+		if (_selected || hover > 0.) {
 			p.save();
-			p.setOpacity(hover);
+			p.setOpacity(_selected ? 1. : hover);
 			p.setPen(Qt::NoPen);
 			p.setBrush(st::windowBgOver);
-			p.drawRoundedRect(card, radius, radius);
+			PaintMusicRoundedRect(this, p, card, radius);
 			p.restore();
 		}
 		if (hasFocus()) {
 			p.setPen(QPen(st::windowActiveTextFg->c, s(2)));
 			p.setBrush(Qt::NoBrush);
-			p.drawRoundedRect(card.adjusted(s(1), s(1), -s(1), -s(1)), radius, radius);
+			PaintMusicRoundedRect(this, p, card.adjusted(s(1), s(1), -s(1), -s(1)), radius);
 		}
-		const auto side = s(68);
-		const auto cover = QRect(s(16), (height() - side) / 2, side, side);
-		auto path = QPainterPath();
-		const auto coverRadius = MusicControlRadius(s(9));
-		path.addRoundedRect(cover, coverRadius, coverRadius);
-		p.save();
-		p.setClipPath(path);
-		const auto material = Appearance::UseMaterial3();
-		p.fillRect(cover, material ? QColor(49, 57, 70) : st::windowBgOver->c);
-		if (_urls.empty()) {
-			p.setPen(material ? QColor(181, 199, 221) : st::windowSubTextFg->c);
-			auto font = st::semiboldFont->f;
-			font.setPixelSize(s(30));
-			p.setFont(font);
-			p.drawText(cover, Qt::AlignCenter, QString::fromUtf8("♫"));
-		} else {
-			const auto count = (_urls.size() == 1) ? 1 : 4;
-			for (auto i = 0; i != count; ++i) {
-				const auto &image = _art[i % _urls.size()];
-				const auto x = count == 1 ? 0 : i % 2;
-				const auto y = count == 1 ? 0 : i / 2;
-				const auto cell = count == 1 ? cover : QRect(
-					cover.x() + x * (side / 2), cover.y() + y * (side / 2),
-					x ? side - side / 2 : side / 2, y ? side - side / 2 : side / 2);
-				p.fillRect(cell, material
-					? ((i % 2) ? QColor(57, 65, 79) : QColor(68, 78, 94))
-					: ((i % 2) ? st::windowBgRipple->c : st::windowBgOver->c));
-				if (!image.isNull()) {
-					p.save();
-					p.setOpacity((anim::Disabled() || PowerSaving::On(PowerSaving::kAnimations))
-						? 1. : _artFade[i % _urls.size()].value(1.));
-					const auto dimension = std::min(image.width(), image.height());
-					const auto source = QRect((image.width() - dimension) / 2,
-						(image.height() - dimension) / 2, dimension, dimension);
-					p.drawImage(cell, image, source);
-					p.restore();
-				}
-			}
-		}
-		p.restore();
-		const auto left = cover.right() + s(18);
+		const auto left = _cover->geometry().right() + s(18);
 		const auto textWidth = std::max(width() - left - s(70), 0);
 		p.setFont(st::semiboldFont);
 		p.setPen(st::windowFg);
-		p.drawText(QRect(left, height() / 2 - s(21), textWidth, s(23)), Qt::AlignVCenter,
+		DrawMusicLabel(this, p, QRect(left, height() / 2 - s(21), textWidth, s(23)), Qt::AlignVCenter,
 			p.fontMetrics().elidedText(_playlist.name, Qt::ElideRight, textWidth));
 		p.setFont(st::normalFont);
 		p.setPen(st::windowSubTextFg);
-		p.drawText(QRect(left, height() / 2 + s(3), textWidth, s(20)), Qt::AlignVCenter,
+		DrawMusicLabel(this, p, QRect(left, height() / 2 + s(3), textWidth, s(20)), Qt::AlignVCenter,
 			PlaylistText("Треков: %1").arg(int(_playlist.tracks.size())));
 	}
 	void showMenu(QPoint position) {
@@ -4082,9 +5790,8 @@ private:
 	}
 	const not_null<Window::SessionController*> _controller;
 	Playlist _playlist;
-	std::vector<QString> _urls;
-	std::array<QImage, 4> _art;
-	std::array<Ui::Animations::Simple, 4> _artFade;
+	bool _selected = false;
+	PlaylistCover *_cover = nullptr;
 	Ui::Animations::Simple _hover;
 	bool _hoverTarget = false;
 	QToolButton *_menuButton = nullptr;
@@ -4117,8 +5824,16 @@ void Row::updateAnimation() {
 }
 
 void Row::keyPressEvent(QKeyEvent *e) {
-	if (e->key() == Qt::Key_Menu
-		|| (e->key() == Qt::Key_F10 && e->modifiers() == Qt::ShiftModifier)) {
+	const auto nativeContext = (e->key() == Qt::Key_Menu
+		|| (e->key() == Qt::Key_F10 && e->modifiers() == Qt::ShiftModifier));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	const auto context = UsesRustCompactPlayerView(this)
+		? CompactContextActionFor(e) == RustPlayerView::CompactContextAction::Center
+		: nativeContext;
+#else
+	const auto context = nativeContext;
+#endif
+	if (context) {
 		auto event = QContextMenuEvent(
 			QContextMenuEvent::Keyboard,
 			rect().center(),
@@ -4171,28 +5886,16 @@ private:
 			p.setPen(Qt::NoPen);
 			p.setBrush(st::windowBgOver);
 			const auto radius = MusicControlRadius(12);
-			p.drawRoundedRect(rect().marginsRemoved({ 8, 4, 8, 4 }), radius, radius);
+			PaintMusicRoundedRect(this, p, rect().marginsRemoved({ 8, 4, 8, 4 }), radius);
 		}
 		if (hasFocus()) {
 			p.setPen(QPen(st::windowActiveTextFg->c, 2));
 			p.setBrush(Qt::NoBrush);
 			const auto radius = MusicControlRadius(8);
-			p.drawRoundedRect(rect().adjusted(8, 4, -8, -4), radius, radius);
+			PaintMusicRoundedRect(this, p, rect().adjusted(8, 4, -8, -4), radius);
 		}
 		const auto art = QRect(20, (height() - kArtSize) / 2, kArtSize, kArtSize);
-		auto path = QPainterPath();
-		const auto coverRadius = MusicControlRadius(10);
-		path.addRoundedRect(art, coverRadius, coverRadius);
-		if (_art.isNull()) {
-			p.setPen(Qt::NoPen);
-			p.setBrush(st::windowBgOver);
-			p.drawPath(path);
-		} else {
-			p.save();
-			p.setClipPath(path);
-			p.drawImage(art, _art);
-			p.restore();
-		}
+		PaintMusicCover(this, p, art, _art, MusicControlRadius(10), st::windowBgOver->c);
 		const auto left = art.right() + 16;
 		const auto right = width() - 24;
 		// Стрелка «открыть».
@@ -4206,7 +5909,7 @@ private:
 		const auto textWidth = right - 20 - left;
 		p.setFont(st::semiboldFont);
 		p.setPen(st::windowFg);
-		p.drawText(
+		DrawMusicLabel(this, p,
 			QRect(left, height() / 2 - 24, textWidth, 22),
 			Qt::AlignVCenter | Qt::AlignLeft,
 			st::semiboldFont->elided(_album.title, textWidth));
@@ -4215,7 +5918,7 @@ private:
 		const auto subtitle = _album.artist
 			+ u" · "_q
 			+ QString::fromUtf8(Mokagram::Lang::Tr("треков: %1")).arg(_album.trackCount);
-		p.drawText(
+		DrawMusicLabel(this, p,
 			QRect(left, height() / 2 + 2, textWidth, 20),
 			Qt::AlignVCenter | Qt::AlignLeft,
 			st::normalFont->elided(subtitle, textWidth));
@@ -4225,6 +5928,20 @@ private:
 	QImage _art;
 
 };
+
+[[nodiscard]] QString HomeReleaseDateText(const QString &value) {
+	const auto year = QDate::currentDate().year();
+	const auto date = QDate::fromString(value, Qt::ISODate);
+	if (!date.isValid()) {
+		return (value == QString::number(year)) ? QString() : value;
+	}
+	const auto month = ::Lang::MonthDay(date.month())(tr::now);
+	const auto day = QString::number(date.day());
+	return (date.year() == year)
+		? tr::lng_month_day(tr::now, lt_month, month, lt_day, day)
+		: tr::lng_month_day_year(
+			tr::now, lt_month, month, lt_day, day, lt_year, QString::number(date.year()));
+}
 
 [[nodiscard]] QString HomeReleaseKindText(ReleaseKind kind) {
 	switch (kind) {
@@ -4264,7 +5981,7 @@ public:
 					update();
 				}
 			};
-			HomePlaybackChanges() | rpl::on_next(refreshPlayback, lifetime());
+			SongPlaybackChanges() | rpl::on_next(refreshPlayback, lifetime());
 			QueueState().changes.events(
 			) | rpl::on_next(refreshPlayback, lifetime());
 			refreshPlayback();
@@ -4292,26 +6009,25 @@ protected:
 	void paintEvent(QPaintEvent *e) override {
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
-		const auto s = [](int v) { return style::ConvertScale(v); };
-		const auto art = HomeCardArtRect(width());
-		PaintHomeSurface(p, rect(), _hoverFade.value(), isDown(), hasFocus(), _playback.current);
-		PaintHomeCover(p, art, _art);
+		const auto layout = HomeCardLayout(this, width(), height());
+		PaintHomeSurface(this, p, rect(), _hoverFade.value(), isDown(), hasFocus(), _playback.current);
+		PaintHomeCover(this, p, layout.artwork, _art);
 		if (_play) {
 			_play->setPresentation(_playback,
 				(hasFocus() || _playback.current) ? 1. : _hoverFade.value());
 		}
 		p.setFont(st::semiboldFont);
 		p.setPen(st::windowFg);
-		p.drawText(QRect(art.left(), art.bottom() + s(8), art.width(), s(22)),
-			Qt::AlignVCenter | Qt::AlignLeft, st::semiboldFont->elided(_album.title, art.width()));
+		DrawMusicLabel(this, p, layout.title,
+			Qt::AlignVCenter | Qt::AlignLeft, st::semiboldFont->elided(_album.title, layout.title.width()));
 		p.setFont(st::normalFont);
 		p.setPen(MusicSecondaryColor());
 		const auto kind = HomeReleaseKindText(_album.releaseKind);
 		const auto details = _album.releaseYear > 0
 			? QString::number(_album.releaseYear) + u" · "_q + kind
 			: kind + u" · "_q + _album.artist;
-		p.drawText(QRect(art.left(), art.bottom() + s(30), art.width(), s(22)),
-			Qt::AlignVCenter | Qt::AlignLeft, st::normalFont->elided(details, art.width()));
+		DrawMusicLabel(this, p, layout.subtitle,
+			Qt::AlignVCenter | Qt::AlignLeft, st::normalFont->elided(details, layout.subtitle.width()));
 	}
 
 private:
@@ -4331,46 +6047,118 @@ public:
 		update();
 	}
 
-	HomeRecentTile(QWidget *parent, not_null<Window::SessionController*> controller, RecentItem item, Fn<void()> activate, Fn<void()> play)
+	HomeRecentTile(
+		QWidget *parent,
+		not_null<Window::SessionController*> controller,
+		RecentItem item,
+		const QStringList &visibleAlbums,
+		Fn<void()> activate,
+		Fn<void()> play)
 	: AbstractButton(parent)
-	, _item(std::move(item)) {
+	, _item(std::move(item))
+	, _subtitle(_item.isAlbum
+		? HomeReleaseKindText(_item.album.releaseKind)
+			+ (_item.album.artist.isEmpty() ? QString() : u" · "_q + _item.album.artist)
+		: _item.track.artist) {
 		setPointerCursor(true);
 		setFocusPolicy(Qt::TabFocus);
 		const auto title = _item.isAlbum ? _item.album.title : _item.track.title;
-		const auto artist = _item.isAlbum ? _item.album.artist : _item.track.artist;
-		setAccessibleName((_item.isAlbum
-			? QString::fromUtf8(Mokagram::Lang::Tr("Альбом")) + u": "_q
-			: QString()) + title + u" - "_q + artist);
+		setAccessibleName(title + (_subtitle.isEmpty() ? QString() : u" · "_q + _subtitle));
+		const auto playbackState = [=] {
+			if (_item.isAlbum) {
+				return HomeAlbumPlayback(_item.album.id);
+			}
+			const auto playback = HomeTrackPlayback(_item.track.id);
+			const auto &release = QueueState().album.release;
+			return (playback.current && release && visibleAlbums.contains(release->id)
+				&& HomeAlbumPlayback(release->id).current)
+				? HomeTrackPlaybackState()
+				: playback;
+		};
 		setClickedCallback([=] {
-			if (actionRect().contains(mapFromGlobal(QCursor::pos()))) {
-				if (!_item.isAlbum
-					&& HomeTrackPlayback(_item.track.id).current) {
-					Media::Player::instance()->playPause(AudioMsgId::Type::Song);
-				} else {
-					play();
+			using Action = RustPlayerView::HomeRecentClick;
+			const auto action = actionRect();
+			const auto pointer = mapFromGlobal(QCursor::pos());
+			const auto current = !_item.isAlbum && playbackState().current;
+			const auto route = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				if (UsesRustPlayerView(this)) {
+					return RustPlayerView::mokagram_home_recent_click({
+						action.x(), action.y(), action.width(), action.height(),
+					}, { pointer.x(), pointer.y() }, _item.isAlbum, current);
 				}
-			} else {
-				activate();
+#endif
+				return !action.contains(pointer) ? Action::Open
+					: current ? Action::TogglePlayback
+					: Action::Play;
+			}();
+			switch (route) {
+			case Action::Open: activate(); break;
+			case Action::Play: play(); break;
+			case Action::TogglePlayback:
+				Media::Player::instance()->playPause(AudioMsgId::Type::Song);
+				break;
 			}
 		});
 		const auto refreshPlayback = [=] {
-			const auto playback = _item.isAlbum
-				? HomeAlbumPlayback(_item.album.id)
-				: HomeTrackPlayback(_item.track.id);
+			const auto playback = playbackState();
 			if (_current != playback.current || _playing != playback.playing) {
 				_current = playback.current;
 				_playing = playback.playing;
+				updateEqualizer();
 				update();
 			}
 		};
-		HomePlaybackChanges() | rpl::on_next(refreshPlayback, lifetime());
+		_equalizerTimer.setInterval(33);
+		connect(&_equalizerTimer, &QTimer::timeout, this, [=] {
+			update(actionRect());
+		});
+		connect(qApp, &QGuiApplication::applicationStateChanged, this, [=] {
+			updateEqualizer();
+		});
+		PowerSaving::Changes(
+		) | rpl::on_next([=] { updateEqualizer(); }, lifetime());
+		SongPlaybackChanges() | rpl::on_next(refreshPlayback, lifetime());
 		QueueState().changes.events(
 		) | rpl::on_next(refreshPlayback, lifetime());
 		refreshPlayback();
 		const auto recentItem = _item;
 		InstallMusicContextMenu(this, [=](not_null<Ui::PopupMenu*> menu) {
-			const auto pause = recentItem.isAlbum && HomeAlbumPlayback(recentItem.album.id).playing;
-			menu->addAction(PlaylistText(pause ? "Пауза" : "Воспроизвести"), play, &st::menuIconSoundOn);
+			const auto pause = playbackState().playing;
+			const auto playOrToggle = [=] {
+				if (!recentItem.isAlbum && playbackState().current) {
+					Media::Player::instance()->playPause(AudioMsgId::Type::Song);
+				} else {
+					play();
+				}
+			};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (UsesRustPlayerView(this)) {
+				using Kind = RustPlayerView::HomeMenuKind;
+				AppendHomeMenu({
+					.kind = recentItem.isAlbum ? Kind::RecentAlbum : Kind::RecentTrack,
+					.forward = !recentItem.isAlbum && CanForwardTrack(recentItem.track),
+				}, [&](HomeMenuItem item) {
+					switch (item) {
+					case HomeMenuItem::Play:
+						AddCompactPopupAction(menu, PlaylistText(pause ? "Пауза" : "Воспроизвести"),
+							playOrToggle, &st::menuIconSoundOn);
+						break;
+					case HomeMenuItem::OpenAlbum:
+						AddCompactPopupAction(menu, PlaylistText("Открыть альбом"), activate, &st::menuIconSearch);
+						break;
+					case HomeMenuItem::AlbumPlaylist:
+						AddAlbumToPlaylistMenu(menu, controller, recentItem.album, true);
+						break;
+					default:
+						AppendHomeTrackAction(menu, controller, this, recentItem.track, item);
+						break;
+					}
+				});
+				return;
+			}
+#endif
+			menu->addAction(PlaylistText(pause ? "Пауза" : "Воспроизвести"), playOrToggle, &st::menuIconSoundOn);
 			if (recentItem.isAlbum) {
 				menu->addAction(PlaylistText("Открыть альбом"), activate, &st::menuIconSearch);
 				AddAlbumToPlaylistMenu(menu, controller, recentItem.album);
@@ -4404,45 +6192,92 @@ public:
 	}
 
 protected:
+	void showEvent(QShowEvent *e) override {
+		AbstractButton::showEvent(e);
+		updateEqualizer();
+	}
+
+	void hideEvent(QHideEvent *e) override {
+		_equalizerTimer.stop();
+		AbstractButton::hideEvent(e);
+	}
+
 	void paintEvent(QPaintEvent *e) override {
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
-		const auto s = [](int v) { return style::ConvertScale(v); };
-		PaintHomeSurface(p, rect(), _hoverFade.value(), isDown(), hasFocus(), _current);
-		const auto inset = s(kHomeCardInset);
-		const auto side = std::max(std::min(s(44), width() - 2 * inset), 0);
-		const auto art = QRect(inset, (height() - side) / 2, side, side);
-		PaintHomeCover(p, art, _art);
-		const auto action = actionRect();
-		PaintHomeCardAction(p, action,
-			(hasFocus() || _current) ? 1. : _hoverFade.value(), _playing);
-		const auto left = art.left() + art.width() + s(12);
-		const auto available = std::max(action.left() - s(8) - left, 0);
-		const auto textHeight = s(22);
-		const auto top = height() / 2 - textHeight;
+		const auto layout = HomeCardLayout(this, width(), height(), true);
+		PaintHomeSurface(this, p, rect(), _hoverFade.value(), isDown(), hasFocus(), _current);
+		PaintHomeCover(this, p, layout.artwork, _art);
+		paintAction(p, layout.play);
 		const auto &title = _item.isAlbum ? _item.album.title : _item.track.title;
-		const auto &artist = _item.isAlbum ? _item.album.artist : _item.track.artist;
 		p.setFont(st::semiboldFont);
 		p.setPen(st::windowFg);
-		p.drawText(QRect(left, top, available, textHeight), Qt::AlignLeft | Qt::AlignVCenter,
-			st::semiboldFont->elided(title, available));
+		DrawMusicLabel(this, p, layout.title, Qt::AlignLeft | Qt::AlignVCenter,
+			st::semiboldFont->elided(title, layout.title.width()));
 		p.setFont(st::normalFont);
 		p.setPen(MusicSecondaryColor());
-		p.drawText(QRect(left, top + textHeight, available, textHeight),
-			Qt::AlignLeft | Qt::AlignVCenter, st::normalFont->elided(artist, available));
+		DrawMusicLabel(this, p, layout.subtitle,
+			Qt::AlignLeft | Qt::AlignVCenter, st::normalFont->elided(_subtitle, layout.subtitle.width()));
 	}
 
 private:
+	void updateEqualizer() {
+		const auto animate = _playing
+			&& isVisible()
+			&& QGuiApplication::applicationState() == Qt::ApplicationActive
+			&& !PowerSaving::On(PowerSaving::kAnimations);
+		if (animate && !_equalizerTimer.isActive()) {
+			_equalizerClock.start();
+			_equalizerTimer.start();
+		} else if (!animate && _equalizerTimer.isActive()) {
+			_equalizerTimer.stop();
+		}
+		update(actionRect());
+	}
+
+	void paintAction(QPainter &p, const QRect &button) const {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto shown = (hasFocus() || _current) ? 1. : _hoverFade.value();
+		if (button.width() < s(24) || shown <= 0.) {
+			return;
+		}
+		const auto center = QRectF(button).center();
+		if (!_playing) {
+			p.save();
+			p.setOpacity(p.opacity() * shown);
+			PaintIslandGlyph(p, IslandGlyphs::kGlyphPlay, center, s(16), st::windowFg->c);
+			p.restore();
+			return;
+		}
+		const auto phase = _equalizerTimer.isActive()
+			? _equalizerClock.elapsed() / 1000.
+			: 0.;
+		const auto bottom = center.y() + s(10);
+		const auto barWidth = s(4);
+		const auto step = s(8);
+		const auto radius = barWidth / 2.;
+		p.setPen(Qt::NoPen);
+		p.setBrush(st::windowActiveTextFg);
+		for (auto i = 0; i != 3; ++i) {
+			const auto wave = std::sin(phase * (5. + i) + i * 2.1);
+			const auto height = s(6) + s(14) * (wave + 1.) / 2.;
+			const auto left = center.x() + (i - 1) * step - radius;
+			p.drawRoundedRect(QRectF(left, bottom - height, barWidth, height),
+				radius, radius);
+		}
+	}
+
 	[[nodiscard]] QRect actionRect() const {
-		const auto side = style::ConvertScale(38);
-		return QRect(width() - style::ConvertScale(16) - side,
-			(height() - side) / 2, side, side);
+		return HomeCardLayout(this, width(), height(), true).play;
 	}
 
 	RecentItem _item;
+	QString _subtitle;
 	QImage _art;
 	bool _current = false;
 	bool _playing = false;
+	QTimer _equalizerTimer;
+	QElapsedTimer _equalizerClock;
 
 	HoverFade _hoverFade;
 
@@ -4473,9 +6308,27 @@ protected:
 	void paintEvent(QPaintEvent *) override {
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
-		const auto s = [](int v) { return style::ConvertScale(v); };
-		PaintHomeSurface(p, rect(), _hoverFade.value(), isDown(), hasFocus());
-		const auto art = HomeCardArtRect(width());
+		PaintHomeSurface(this, p, rect(), _hoverFade.value(), isDown(), hasFocus());
+		const auto layout = HomeCardLayout(this, width(), height());
+		paintArtwork(p, layout.artwork);
+		p.setFont(st::semiboldFont);
+		p.setPen(st::windowFg);
+		DrawMusicLabel(this, p, layout.title, Qt::AlignVCenter,
+			st::semiboldFont->elided(_track.artist, layout.title.width()));
+		p.setFont(st::normalFont);
+		p.setPen(MusicSecondaryColor());
+		DrawMusicLabel(this, p, layout.subtitle, Qt::AlignVCenter,
+			QString::fromUtf8(Mokagram::Lang::Tr("Исполнитель")));
+	}
+
+private:
+	void paintArtwork(QPainter &p, const QRect &art) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			PaintMusicCover(this, p, art, _art, art.width() / 2., st::windowBgOver->c);
+			return;
+		}
+#endif
 		p.save();
 		auto clip = QPainterPath();
 		clip.addEllipse(art);
@@ -4490,16 +6343,8 @@ protected:
 			p.drawImage(art, _scaledArt, QRect((_scaledArt.width() - art.width()) / 2, (_scaledArt.height() - art.height()) / 2, art.width(), art.height()));
 		}
 		p.restore();
-		p.setFont(st::semiboldFont);
-		p.setPen(st::windowFg);
-		p.drawText(QRect(art.left(), art.bottom() + s(8), art.width(), s(22)),
-			Qt::AlignVCenter, st::semiboldFont->elided(_track.artist, art.width()));
-		p.setFont(st::normalFont);
-		p.setPen(MusicSecondaryColor());
-		p.drawText(QRect(art.left(), art.bottom() + s(30), art.width(), s(22)),
-			Qt::AlignVCenter, QString::fromUtf8(Mokagram::Lang::Tr("Исполнитель")));
 	}
-private:
+
 	Track _track;
 	QImage _art;
 	QImage _scaledArt;
@@ -4507,32 +6352,47 @@ private:
 	HoverFade _hoverFade;
 };
 
-[[nodiscard]] std::vector<Track> HomeRecommendationArtists(const std::vector<Track> &tracks) {
+[[nodiscard]] std::vector<Track> HomeRecommendationArtists(
+		const std::vector<Track> &tracks,
+		const ArtistInfo *current = nullptr) {
+	const auto currentName = current ? current->name.trimmed() : QString();
+	const auto excluded = [&](const Track &track, const QString &name) {
+		return current && ((!current->id.isEmpty() && track.artistId == current->id)
+			|| (!currentName.isEmpty() && name.compare(currentName, Qt::CaseInsensitive) == 0));
+	};
 	auto result = std::vector<Track>();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	auto ids = std::map<QString, size_t>();
+	auto candidates = std::vector<RustPlayerView::HomeArtistCandidate>();
+	candidates.reserve(tracks.size());
+	for (const auto &track : tracks) {
+		const auto name = track.artist.trimmed();
+		const auto valid = !name.isEmpty() && !track.artistId.isEmpty() && track.artistId != u"0"_q;
+		const auto key = valid ? ids.try_emplace(name.toCaseFolded(), ids.size() + 1).first->second : 0;
+		candidates.push_back({ key, excluded(track, name) });
+	}
+	auto selected = std::vector<size_t>(candidates.size());
+	auto seen = std::vector<std::uint8_t>(candidates.size());
+	const auto count = RustPlayerView::mokagram_home_select_artists(
+		candidates.data(), candidates.size(), seen.data(), selected.data());
+	result.reserve(count);
+	for (auto i = size_t(0); i != count; ++i) {
+		result.push_back(tracks[selected[i]]);
+	}
+#else
 	auto names = std::set<QString>();
 	for (const auto &track : tracks) {
 		const auto name = track.artist.trimmed();
 		if (!name.isEmpty() && !track.artistId.isEmpty() && track.artistId != u"0"_q
-			&& names.insert(name.toCaseFolded()).second) {
+			&& names.insert(name.toCaseFolded()).second && !excluded(track, name)) {
 			result.push_back(track);
 		}
 	}
+#endif
 	return result;
 }
 
-[[nodiscard]] std::vector<Track> HomeSimilarArtists(
-		const ArtistInfo &artist,
-		const std::vector<Track> &tracks) {
-	auto result = HomeRecommendationArtists(tracks);
-	const auto artistName = artist.name.trimmed();
-	std::erase_if(result, [&](const Track &candidate) {
-		return (!artist.id.isEmpty() && candidate.artistId == artist.id)
-			|| (!artistName.isEmpty()
-				&& candidate.artist.trimmed().compare(artistName, Qt::CaseInsensitive) == 0);
-	});
-	return result;
-}
-
+#ifndef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
 [[nodiscard]] bool SameHomeTrack(const Track &a, const Track &b) {
 	if (!a.id.isEmpty() && a.id == b.id) {
 		return true;
@@ -4554,6 +6414,7 @@ private:
 		});
 	});
 }
+#endif
 
 // Каталог профиля с дополнением YouTube Music, если оно разрешено настройками.
 [[nodiscard]] std::vector<Track> HomeArtistPopular(
@@ -4563,6 +6424,43 @@ private:
 	if (Settings::Bool(u"player.hide_youtube_fallback"_q)) {
 		return result;
 	}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (youtube.empty()) {
+		return result;
+	}
+	auto keys = std::map<QString, size_t>();
+	const auto keyFor = [&](QString text) {
+		return keys.try_emplace(std::move(text), keys.size() + 1).first->second;
+	};
+	const auto folded = [](const QString &text) { return text.simplified().toCaseFolded(); };
+	auto catalog = std::vector<RustPlayerView::HomeCatalogTrack>();
+	auto credits = std::vector<size_t>();
+	catalog.reserve(tracks.size() + youtube.size());
+	const auto append = [&](const Track &track) {
+		const auto start = credits.size();
+		for (const auto &credit : TrackArtistNames(track)) {
+			credits.push_back(keyFor(folded(credit)));
+		}
+		catalog.push_back({
+			track.id.isEmpty() ? 0 : keyFor(track.id),
+			keyFor(folded(track.title)),
+			start,
+			credits.size() - start,
+			track.durationMs,
+		});
+	};
+	for (const auto &track : tracks) append(track);
+	for (const auto &track : youtube) append(track);
+	auto kept = std::vector<std::uint8_t>(catalog.size());
+	RustPlayerView::mokagram_home_merge_catalog(
+		catalog.data(), catalog.size(), tracks.size(),
+		credits.data(), credits.size(), kept.data());
+	for (auto i = size_t(0); i != youtube.size(); ++i) {
+		if (kept[tracks.size() + i]) {
+			result.push_back(youtube[i]);
+		}
+	}
+#else
 	for (const auto &track : youtube) {
 		const auto known = std::ranges::any_of(result, [&](const Track &other) {
 			return SameHomeTrack(track, other);
@@ -4571,8 +6469,20 @@ private:
 			result.push_back(track);
 		}
 	}
+#endif
 	return result;
 }
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+template <typename Widget>
+void PlaceHomeCards(
+		const std::vector<Widget*> &widgets,
+		const std::vector<RustPlayerView::Rect> &rects) {
+	for (auto i = size_t(0); i != widgets.size(); ++i) {
+		widgets[i]->setGeometry(ViewRect(rects[i]));
+	}
+}
+#endif
 
 class HomeRecentGrid final : public Ui::RpWidget {
 public:
@@ -4584,22 +6494,28 @@ public:
 		Fn<void(Track)> openTrack)
 	: RpWidget(parent) {
 		const auto tracks = std::make_shared<std::vector<Track>>();
+		const auto count = std::min(int(recent.size()), 8);
+		auto visibleAlbums = QStringList();
+		for (auto i = 0; i != count; ++i) {
+			if (recent[i].isAlbum) {
+				visibleAlbums.push_back(recent[i].album.id);
+			}
+		}
 		for (const auto &item : recent) {
 			if (!item.isAlbum) tracks->push_back(item.track);
 		}
 		auto trackIndex = 0;
-		const auto count = std::min(int(recent.size()), 8);
 		for (auto i = 0; i != count; ++i) {
 			const auto item = recent[i];
 			if (item.isAlbum) {
-				_items.push_back(Ui::CreateChild<HomeRecentTile>(this, controller, item,
+				_items.push_back(Ui::CreateChild<HomeRecentTile>(this, controller, item, visibleAlbums,
 					[=] { open(item.album); }, [=] { PlayHomeAlbum(controller, item.album); }));
 			} else {
 				const auto index = trackIndex++;
-				_items.push_back(Ui::CreateChild<HomeRecentTile>(this, controller, item,
+				_items.push_back(Ui::CreateChild<HomeRecentTile>(this, controller, item, visibleAlbums,
 					[=] { openTrack(item.track); }, [=] {
 					QueueState().results = *tracks;
-					QueueState().custom = false;
+					QueueState().setCustom(false);
 					PlayFromResults(index);
 				}));
 			}
@@ -4608,10 +6524,25 @@ public:
 
 protected:
 	int resizeGetHeight(int newWidth) override {
-		const auto count = int(_items.size());
 		const auto s = [](int v) { return style::ConvertScale(v); };
 		const auto gap = s(kHomeCardGap);
 		const auto side = s(BoxParts::kOuterSide);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			_cardRects.resize(_items.size());
+			auto layout = RustPlayerView::HomeGridLayout();
+			RustPlayerView::mokagram_home_grid_layout(
+				RustPlayerView::HomeGridKind::Recent,
+				newWidth,
+				{ side, gap, s(240), s(64), 0 },
+				_cardRects.data(),
+				_cardRects.size(),
+				layout);
+			PlaceHomeCards(_items, _cardRects);
+			return layout.height;
+		}
+#endif
+		const auto count = int(_items.size());
 		const auto available = std::max(newWidth - 2 * side, 1);
 		const auto columns = std::clamp((available + gap) / (s(240) + gap), 1, 4);
 		const auto itemWidth = (available - (columns - 1) * gap) / columns;
@@ -4624,6 +6555,9 @@ protected:
 
 private:
 	std::vector<HomeRecentTile*> _items;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	std::vector<RustPlayerView::Rect> _cardRects;
+#endif
 
 };
 
@@ -4640,19 +6574,131 @@ protected:
 	void paintEvent(QPaintEvent *e) override {
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
-		const auto s = [](int v) { return style::ConvertScale(v); };
-		PaintHomeSurface(p, rect(), isOver() ? 1. : 0., isDown(), hasFocus());
-		// Lucide chevron-right, https://lucide.dev/icons/chevron-right (ISC).
-		constexpr auto chevron = R"svg(<svg viewBox="0 0 24 24" fill="none"><path d="m9 18 6-6-6-6" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>)svg";
-		const auto center = QRectF(rect()).center();
-		p.translate(center);
-		if (!_forward) p.scale(-1., 1.);
-		PaintIslandGlyph(p, chevron, QPointF(), s(24), st::windowFg->c);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			auto paint = RustPlayerView::HomeCarouselArrowPaint{};
+			RustPlayerView::mokagram_home_carousel_arrow_paint(
+				{ width(), height() }, _forward, isOver(), paint);
+			paintArrow(p, { paint.centerX, paint.centerY }, paint.hover, paint.mirrorGlyph);
+			return;
+		}
+#endif
+		paintArrow(p, QRectF(rect()).center(), isOver() ? 1. : 0., !_forward);
 	}
 
 private:
+	void paintArrow(QPainter &p, QPointF center, double hover, bool mirror) {
+		PaintHomeSurface(this, p, rect(), hover, isDown(), hasFocus());
+		// Lucide chevron-right, https://lucide.dev/icons/chevron-right (ISC).
+		constexpr auto chevron = R"svg(<svg viewBox="0 0 24 24" fill="none"><path d="m9 18 6-6-6-6" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>)svg";
+		p.translate(center);
+		if (mirror) {
+			p.scale(-1., 1.);
+		}
+		PaintIslandGlyph(p, chevron, QPointF(), style::ConvertScale(24), st::windowFg->c);
+	}
+
 	const bool _forward;
 
+};
+
+[[nodiscard]] std::shared_ptr<HistoryView::StickerPlayer> MusicStickerPlayer(
+	not_null<Data::DocumentMedia*> media,
+	QSize box);
+
+class HomeWrappedCard final : public Ui::AbstractButton {
+public:
+	struct Content {
+		Fn<void()> open;
+		rpl::producer<std::vector<DocumentData*>> mascots;
+	};
+
+	HomeWrappedCard(QWidget *parent, Content content)
+	: AbstractButton(parent) {
+		setPointerCursor(true);
+		setFocusPolicy(Qt::TabFocus);
+		setAccessibleName(_title + u" · "_q + _subtitle);
+		setClickedCallback(std::move(content.open));
+		std::move(content.mascots) | rpl::filter([](const std::vector<DocumentData*> &docs) {
+			return !docs.empty();
+		}) | rpl::take(1) | rpl::on_next([this](const std::vector<DocumentData*> &docs) {
+			const auto doc = docs.back();
+			const auto media = doc->createMediaView();
+			media->checkStickerLarge();
+			rpl::single() | rpl::then(
+				doc->session().downloaderTaskFinished()
+			) | rpl::filter([=] {
+				return media->loaded();
+			}) | rpl::take(1) | rpl::on_next([=] {
+				if (!media->owner()->sticker()) return;
+				const auto side = style::ConvertScale(160);
+				_mascot = MusicStickerPlayer(media.get(), QSize(side, side));
+				_mascot->setRepaintCallback(crl::guard(this, [this] {
+					if (_poster.isNull() || animateMascot()) {
+						update(HomeCardLayout(this, width(), height()).artwork);
+					}
+				}));
+				update();
+			}, lifetime());
+		}, lifetime());
+	}
+
+	void onStateChanged(State was, StateChangeSource source) override {
+		_hoverFade.set(isOver() || isDown(), [=] { update(); });
+		update();
+	}
+
+protected:
+	void paintEvent(QPaintEvent *) override {
+		auto p = QPainter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		const auto layout = HomeCardLayout(this, width(), height());
+		PaintHomeSurface(this, p, rect(), _hoverFade.value(), isDown(), hasFocus());
+		const auto cover = layout.artwork;
+		auto gradient = QLinearGradient(cover.topLeft(), cover.bottomRight());
+		gradient.setColorAt(0., st::premiumButtonBg1->c);
+		gradient.setColorAt(.5, st::premiumButtonBg2->c);
+		gradient.setColorAt(1., st::premiumButtonBg3->c);
+		p.setPen(Qt::NoPen);
+		p.setBrush(gradient);
+		p.drawRoundedRect(cover, HomeCoverRadius(), HomeCoverRadius());
+		if (_mascot && _mascot->ready() && !cover.isEmpty()) {
+			const auto inset = cover.width() / 10;
+			const auto target = cover.adjusted(inset, inset, -inset, -inset);
+			const auto moving = animateMascot();
+			if (moving || _poster.isNull() || _posterSize != target.size()) {
+				const auto frame = _mascot->frame(target.size(), Qt::transparent,
+					false, crl::now(), !moving).image;
+				if (!frame.isNull()) {
+					_poster = frame;
+					_posterSize = target.size();
+					if (moving) _mascot->markFrameShown();
+				}
+			}
+			p.drawImage(target, _poster);
+		}
+		p.setFont(st::semiboldFont);
+		p.setPen(st::windowFg);
+		DrawMusicLabel(this, p, layout.title, Qt::AlignVCenter | Qt::AlignLeft,
+			st::semiboldFont->elided(_title, layout.title.width()));
+		p.setFont(st::normalFont);
+		p.setPen(MusicSecondaryColor());
+		DrawMusicLabel(this, p, layout.subtitle, Qt::AlignVCenter | Qt::AlignLeft,
+			st::normalFont->elided(_subtitle, layout.subtitle.width()));
+	}
+
+private:
+	[[nodiscard]] bool animateMascot() const {
+		return (isOver() || hasFocus()) && isVisible() && window()->isActiveWindow()
+			&& !anim::Disabled() && !PowerSaving::On(PowerSaving::kAnimations);
+	}
+
+	QImage _poster;
+	QSize _posterSize;
+	std::shared_ptr<HistoryView::StickerPlayer> _mascot;
+	const QString _title = PlaylistText("mokaWrapped");
+	const QString _subtitle = PlaylistText("Моя музыка в цифрах");
+	HoverFade _hoverFade;
 };
 
 class HomeMixedGrid final : public Ui::RpWidget {
@@ -4668,7 +6714,8 @@ public:
 		std::shared_ptr<int> offset,
 		std::vector<Track> artists = {},
 		Fn<void(Track)> openArtist = nullptr,
-		bool homePlaybackControls = true)
+		bool homePlaybackControls = true,
+		std::optional<HomeWrappedCard::Content> wrapped = std::nullopt)
 	: RpWidget(parent)
 	, _expanded(expanded)
 	, _homePlaybackControls(homePlaybackControls)
@@ -4679,7 +6726,36 @@ public:
 			const auto makeEdge = [=](bool right) {
 				const auto edge = Ui::CreateChild<Ui::RpWidget>(this);
 				edge->setAttribute(Qt::WA_TransparentForMouseEvents);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				struct FadeCache {
+					QImage strip;
+					QRgb color = 0;
+				};
+				const auto cache = edge->lifetime().make_state<FadeCache>();
+#endif
 				edge->paintOn([=](QPainter &p) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+					if (UsesRustPlayerView(edge)) {
+						const auto width = int(base::SafeRound(edge->width() * edge->devicePixelRatioF()));
+						const auto color = st::boxBg->c.rgba();
+						if (cache->strip.width() != width || cache->color != color) {
+							auto strip = QImage(width, 1, QImage::Format_ARGB32_Premultiplied);
+							if (!strip.isNull() && RustPlayerView::mokagram_home_carousel_fade({
+								reinterpret_cast<std::uint32_t*>(strip.bits()),
+								std::size_t(width), 1,
+							}, color, right)) {
+								cache->strip = std::move(strip);
+								cache->color = color;
+							} else {
+								cache->strip = QImage();
+							}
+						}
+						if (!cache->strip.isNull()) {
+							p.drawImage(edge->rect(), cache->strip);
+							return;
+						}
+					}
+#endif
 					const auto outer = right ? edge->width() : 0;
 					const auto inner = right ? 0 : edge->width();
 					auto fade = QLinearGradient(outer, 0, inner, 0);
@@ -4697,22 +6773,41 @@ public:
 				if (delta.isNull()) {
 					delta = event->angleDelta() / 2;
 				}
-				if (event->modifiers().testFlag(Qt::ShiftModifier)
-					&& std::abs(delta.y()) > std::abs(delta.x())) {
-					delta = QPoint(delta.y(), 0);
+				const auto shift = event->modifiers().testFlag(Qt::ShiftModifier);
+				const auto left = _scroll->scrollLeft();
+				auto target = left;
+				auto horizontal = false;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				if (UsesRustPlayerView(this)) {
+					using Phase = RustPlayerView::HomeWheelPhase;
+					const auto qtPhase = event->phase();
+					const auto phase = (qtPhase == Qt::NoScrollPhase) ? Phase::Discrete
+						: (qtPhase == Qt::ScrollBegin) ? Phase::Begin
+						: (qtPhase == Qt::ScrollEnd) ? Phase::End
+						: Phase::Update;
+					horizontal = RustPlayerView::mokagram_home_wheel(
+						_homeWheelAxis, phase, { delta.x(), delta.y() }, shift, left, target);
+				} else
+#endif
+				{
+					if (shift && std::abs(delta.y()) > std::abs(delta.x())) {
+						delta = QPoint(delta.y(), 0);
+					}
+					const auto axis = _wheelDirectionLock.update(
+						event->phase(), delta).value_or(
+							std::abs(delta.x()) > std::abs(delta.y())
+								? Qt::Horizontal
+								: Qt::Vertical);
+					horizontal = (axis == Qt::Horizontal);
+					target = left - delta.x();
 				}
-				const auto axis = _wheelDirectionLock.update(
-					event->phase(), delta).value_or(
-						std::abs(delta.x()) > std::abs(delta.y())
-							? Qt::Horizontal
-							: Qt::Vertical);
-				if (axis != Qt::Horizontal) {
+				if (!horizontal) {
 					// Skip QScrollArea's fallback and let the Home feed scroll.
 					event->ignore();
 					return true;
 				}
 				_slide.stop();
-				_scroll->scrollToX(_scroll->scrollLeft() - delta.x());
+				_scroll->scrollToX(target);
 				event->accept();
 				return true;
 			});
@@ -4720,48 +6815,86 @@ public:
 				if (!_restoring && _offset) *_offset = _scroll->scrollLeft();
 				updateScrollEdges();
 			}, lifetime());
-			const auto slide = [=](int delta) {
+			const auto slide = [=](bool forward) {
 				const auto from = _scroll->scrollLeft();
-				const auto to = std::clamp(from + delta, 0, _scroll->scrollLeftMax());
+				const auto max = _scroll->scrollLeftMax();
+				const auto width = _scroll->width();
+				const auto to = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+					if (UsesRustPlayerView(this)) {
+						return RustPlayerView::mokagram_home_carousel_step(
+							width, from, max, forward);
+					}
+#endif
+					return std::clamp(from + (forward ? width : -width) * 3 / 4, 0, max);
+				}();
 				_slide.start([=](float64 value) {
 					_scroll->scrollToX(int(base::SafeRound(value)));
 				}, from, to, 320, anim::easeOutCubic);
 			};
 			_previous = Ui::CreateChild<HomeCarouselArrow>(this, false, [=] {
-				slide(-_scroll->width() * 3 / 4);
+				slide(false);
 			});
 			_next = Ui::CreateChild<HomeCarouselArrow>(this, true, [=] {
-				slide(_scroll->width() * 3 / 4);
+				slide(true);
 			});
 		} else {
 			_content = this;
 		}
+		if (wrapped) {
+			_items.push_back(Ui::CreateChild<HomeWrappedCard>(_content, std::move(*wrapped)));
+		}
+		const auto firstMedia = _items.size();
 		const auto results = std::make_shared<std::vector<Track>>(tracks);
-		auto trackIndex = 0;
-		auto albumIndex = 0;
-		auto artistIndex = 0;
 		const auto limit = _expanded ? tracks.size() + albums.size() + artists.size() : size_t(12);
 		const auto artistKey = (artists.empty() ? 0ULL : artists.front().artistId.toULongLong())
 			+ (tracks.empty() ? 0ULL : tracks.front().id.toULongLong());
-		const auto artistSlot = 1 + int(artistKey % 4);
-		while (_items.size() < limit
-			&& (trackIndex < int(tracks.size()) || albumIndex < int(albums.size()) || artistIndex < int(artists.size()))) {
-			if (artistIndex < int(artists.size()) && openArtist
-				&& ((_items.size() % 4) == artistSlot || (trackIndex >= int(tracks.size()) && albumIndex >= int(albums.size())))) {
-				_items.push_back(Ui::CreateChild<HomeArtistCard>(_content, artists[artistIndex++], openArtist));
-			} else if (albumIndex < int(albums.size())
-				&& ((_items.size() % 3) == 2 || (trackIndex >= int(tracks.size()) && artistIndex >= int(artists.size())))) {
-				const auto album = albums[albumIndex++];
+		using Card = RustPlayerView::HomeCardKind;
+		const auto addCard = [&](Card kind, size_t index) {
+			switch (kind) {
+			case Card::Artist:
+				_items.push_back(Ui::CreateChild<HomeArtistCard>(
+					_content, artists[index], openArtist));
+				break;
+			case Card::Album: {
+				const auto album = albums[index];
 				_items.push_back(Ui::CreateChild<HomeAlbumCard>(
 					_content, controller, album, [=] { open(album); }));
-			} else if (trackIndex < int(tracks.size())) {
-				const auto index = trackIndex++;
+			} break;
+			case Card::Track:
 				_items.push_back(Ui::CreateChild<Row>(
-					_content, controller, tracks[index], index, RowMode::Home,
+					_content, controller, tracks[index], int(index), RowMode::Home,
 					results, -1, openTrack, QString(), _homePlaybackControls));
-			} else if (albumIndex < int(albums.size())) {
-				const auto album = albums[albumIndex++];
-				_items.push_back(Ui::CreateChild<HomeAlbumCard>(_content, controller, album, [=] { open(album); }));
+				break;
+			}
+		};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			auto cards = std::vector<RustPlayerView::HomeCardRef>(limit);
+			const auto count = RustPlayerView::mokagram_home_card_order(
+				{ tracks.size(), albums.size(), artists.size(), artistKey, bool(openArtist) },
+				cards.data(),
+				cards.size());
+			for (auto i = size_t(0); i != count; ++i) {
+				addCard(cards[i].kind, cards[i].index);
+			}
+			return;
+		}
+#endif
+		auto trackIndex = size_t(0);
+		auto albumIndex = size_t(0);
+		auto artistIndex = size_t(0);
+		const auto artistSlot = 1 + int(artistKey % 4);
+		while (_items.size() - firstMedia < limit
+			&& (trackIndex < tracks.size() || albumIndex < albums.size() || artistIndex < artists.size())) {
+			if (artistIndex < artists.size() && openArtist
+				&& (((_items.size() - firstMedia) % 4) == artistSlot || (trackIndex >= tracks.size() && albumIndex >= albums.size()))) {
+				addCard(Card::Artist, artistIndex++);
+			} else if (albumIndex < albums.size()
+				&& (((_items.size() - firstMedia) % 3) == 2 || trackIndex >= tracks.size())) {
+				addCard(Card::Album, albumIndex++);
+			} else if (trackIndex < tracks.size()) {
+				addCard(Card::Track, trackIndex++);
 			} else {
 				break;
 			}
@@ -4773,6 +6906,32 @@ protected:
 		const auto s = [](int v) { return style::ConvertScale(v); };
 		const auto gap = s(kHomeCardGap);
 		const auto side = s(BoxParts::kOuterSide);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			using Kind = RustPlayerView::HomeGridKind;
+			_cardRects.resize(_items.size());
+			auto layout = RustPlayerView::HomeGridLayout();
+			RustPlayerView::mokagram_home_grid_layout(
+				_expanded ? Kind::Expanded : Kind::Carousel,
+				newWidth,
+				{ side, gap, s(_expanded ? 180 : 200),
+					s(kHomeCardDetailsHeight), s(40) },
+				_cardRects.data(),
+				_cardRects.size(),
+				layout);
+			if (!_expanded) {
+				_scroll->setGeometry(0, 0, newWidth, layout.height);
+				_content->resize(layout.content.width, layout.content.height);
+			}
+			PlaceHomeCards(_items, _cardRects);
+			if (!_expanded) {
+				_previous->setGeometry(ViewRect(layout.previous));
+				_next->setGeometry(ViewRect(layout.next));
+				refreshCarouselGeometry();
+			}
+			return layout.height;
+		}
+#endif
 		const auto available = std::max(newWidth - 2 * side, 1);
 		if (_expanded) {
 			const auto columns = std::clamp((available + gap) / (s(180) + gap), 1, 8);
@@ -4796,6 +6955,12 @@ protected:
 		_previous->setGeometry(side, (cardWidth - arrow) / 2, arrow, arrow);
 		_next->setGeometry(std::max(newWidth - side - arrow, 0),
 			(cardWidth - arrow) / 2, arrow, arrow);
+		refreshCarouselGeometry();
+		return cardHeight + gap;
+	}
+
+private:
+	void refreshCarouselGeometry() {
 		_previous->raise();
 		_next->raise();
 		if (!_restoreQueued) {
@@ -4807,28 +6972,42 @@ protected:
 			});
 		}
 		updateScrollEdges();
-		return cardHeight + gap;
 	}
 
-private:
 	void updateScrollEdges() {
 		if (!_previous || !_next) return;
 		const auto left = _scroll->scrollLeft();
-		const auto right = _scroll->scrollLeftMax() - left;
+		const auto max = _scroll->scrollLeftMax();
 		const auto width = _scroll->width();
-		const auto height = _scroll->height() - style::ConvertScale(kHomeCardGap);
-		const auto fade = std::min(style::ConvertScale(48), width / 2);
-		const auto updateEdge = [&](Ui::RpWidget *edge, int overflow, bool right) {
-			const auto extent = std::clamp(overflow, 0, fade);
-			if (extent > 0 && height > 0) {
-				edge->setGeometry(right ? width - extent : 0, 0, extent, height);
+		const auto gap = style::ConvertScale(kHomeCardGap);
+		const auto fadeLimit = style::ConvertScale(48);
+		const auto updateEdge = [](Ui::RpWidget *edge, QRect geometry) {
+			if (!geometry.isEmpty()) {
+				edge->setGeometry(geometry);
 				edge->show();
 			} else {
 				edge->hide();
 			}
 		};
-		updateEdge(_leftEdge, left, false);
-		updateEdge(_rightEdge, right, true);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			auto edges = RustPlayerView::HomeCarouselEdges();
+			RustPlayerView::mokagram_home_carousel_edges(
+				{ width, _scroll->height() }, left, max, gap, fadeLimit, edges);
+			updateEdge(_leftEdge, ViewRect(edges.left));
+			updateEdge(_rightEdge, ViewRect(edges.right));
+			_previous->setVisible(edges.previous);
+			_next->setVisible(edges.next);
+			return;
+		}
+#endif
+		const auto right = max - left;
+		const auto height = _scroll->height() - gap;
+		const auto fade = std::min(fadeLimit, width / 2);
+		const auto leftExtent = std::clamp(left, 0, fade);
+		const auto rightExtent = std::clamp(right, 0, fade);
+		updateEdge(_leftEdge, QRect(0, 0, leftExtent, height));
+		updateEdge(_rightEdge, QRect(width - rightExtent, 0, rightExtent, height));
 		_previous->setVisible(left > 0);
 		_next->setVisible(right > 0);
 	}
@@ -4847,6 +7026,10 @@ private:
 	Ui::Animations::Simple _slide;
 	Ui::ScrollDirectionLock _wheelDirectionLock;
 	std::vector<Ui::RpWidget*> _items;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	std::vector<RustPlayerView::Rect> _cardRects;
+	RustPlayerView::HomeWheelAxis _homeWheelAxis = RustPlayerView::HomeWheelAxis::Unlocked;
+#endif
 
 };
 
@@ -4925,7 +7108,7 @@ protected:
 		const auto hq = PainterHighQualityEnabler(p);
 		const auto s = [](int value) { return style::ConvertScale(value); };
 		if (_play) {
-			PaintHomeSurface(p, rect(), isOver() ? 1. : 0., isDown(), hasFocus());
+			PaintHomeSurface(this, p, rect(), isOver() ? 1. : 0., isDown(), hasFocus());
 		} else {
 			PaintTrackListState(p, *this, false);
 		}
@@ -4953,21 +7136,10 @@ protected:
 			}
 			p.restore();
 		}
-		auto clip = QPainterPath();
-		if (_artworkStyle == CatalogArtwork::Artist) {
-			clip.addEllipse(art);
-		} else {
-			const auto radius = MusicControlRadius(s(release ? 12 : 8));
-			clip.addRoundedRect(art, radius, radius);
-		}
-		p.save();
-		p.setClipPath(clip);
-		if (_art.isNull()) {
-			p.fillRect(art, _play ? st::windowBgOver : st::windowBg);
-		} else {
-			p.drawImage(art, _art);
-		}
-		p.restore();
+		const auto radius = (_artworkStyle == CatalogArtwork::Artist)
+			? art.width() / 2.
+			: MusicControlRadius(s(release ? 12 : 8));
+		PaintMusicCover(this, p, art, _art, radius, (_play ? st::windowBgOver : st::windowBg)->c);
 
 		const auto left = art.x() + art.width() + s(kGroupedTrackTextGap);
 		const auto right = _play ? _play->x() : width();
@@ -4979,13 +7151,13 @@ protected:
 		const auto top = (height() - titleHeight - subtitleHeight) / 2;
 		p.setFont(titleFont);
 		p.setPen(st::windowFg);
-		p.drawText(
+		DrawMusicLabel(this, p,
 			QRect(left, top, available, titleHeight),
 			Qt::AlignVCenter,
 			QFontMetrics(titleFont).elidedText(_title, Qt::ElideRight, available));
 		p.setFont(st::normalFont);
 		p.setPen(MusicSecondaryColor());
-		p.drawText(
+		DrawMusicLabel(this, p,
 			QRect(left, top + titleHeight, available, subtitleHeight),
 			Qt::AlignVCenter,
 			st::normalFont->elided(_subtitle, available));
@@ -5023,10 +7195,10 @@ public:
 			const auto available = playRect().left() - 38;
 			p.setFont(st::semiboldFont);
 			p.setPen(st::windowFg);
-			p.drawText(QRect(26, 0, available, height()), Qt::AlignVCenter | Qt::AlignLeft,
+			DrawMusicLabel(this, p, QRect(26, 0, available, height()), Qt::AlignVCenter | Qt::AlignLeft,
 				st::semiboldFont->elided(_title, available));
 			p.setPen(onPlay ? st::windowFg : st::windowActiveTextFg);
-			p.drawText(playRect(), Qt::AlignVCenter | Qt::AlignRight,
+			DrawMusicLabel(this, p, playRect(), Qt::AlignVCenter | Qt::AlignRight,
 				QString::fromUtf8(Mokagram::Lang::Tr("Слушать альбом")));
 		}, lifetime());
 	}
@@ -5077,6 +7249,104 @@ private:
 	}
 	return facts.join(u" · "_q);
 }
+
+class PlaylistPreviewHeader final : public Ui::RpWidget {
+public:
+	PlaylistPreviewHeader(QWidget *parent, const Playlist &playlist)
+	: RpWidget(parent)
+	, _title(playlist.name)
+	, _source(playlist.remote ? u"SoundCloud"_q : PlaylistText("Плейлист"))
+	, _facts(HomeReleaseFacts(0, int(playlist.tracks.size()), playlist.tracks, true))
+	, _cover(Ui::CreateChild<PlaylistCover>(this, playlist.tracks))
+	, _play(Ui::CreateChild<Ui::RoundButton>(this,
+		rpl::single(PlaylistText("Слушать")), BoxParts::PillActive()))
+	, _shuffle(Ui::CreateChild<Ui::RoundButton>(this,
+		rpl::single(PlaylistText("Перемешать")), BoxParts::PillLight())) {
+		setAccessibleName(_title);
+		for (const auto &track : playlist.tracks) {
+			if (CanPlayTrack(track)) _playable.push_back(track);
+		}
+		if (_facts.isEmpty()) _facts = PlaylistText("Треков: %1").arg(0);
+		for (const auto button : { _play, _shuffle }) {
+			button->setFocusPolicy(Qt::TabFocus);
+			button->setDisabled(_playable.empty());
+		}
+		_play->setClickedCallback([=] {
+			if (playback().current) {
+				Media::Player::instance()->playPause(AudioMsgId::Type::Song);
+			} else {
+				PlayAll(_playable, true);
+			}
+		});
+		_shuffle->setClickedCallback([=] {
+			if (_playable.empty()) return;
+			Core::App().settings().setPlayerOrderMode(Media::OrderMode::Shuffle);
+			Core::App().saveSettingsDelayed();
+			PlayAll(_playable, true, nullptr, base::RandomIndex(int(_playable.size())));
+		});
+		const auto refresh = [=] {
+			_play->setText(rpl::single(PlaylistText(playback().playing ? "Пауза" : "Слушать")));
+		};
+		SongPlaybackChanges() | rpl::on_next(refresh, lifetime());
+		QueueState().changes.events() | rpl::on_next(refresh, lifetime());
+		refresh();
+	}
+
+protected:
+	int resizeGetHeight(int newWidth) override {
+		const auto s = [](int value) { return style::ConvertScale(value); };
+		const auto compact = newWidth < s(420);
+		const auto side = s(compact ? 76 : 132);
+		_cover->setGeometry(s(16), s(12), side, side);
+		const auto left = compact ? s(16) : _cover->geometry().right() + s(20);
+		const auto y = compact ? _cover->geometry().bottom() + s(12) : s(92);
+		const auto available = std::max(newWidth - left - s(24), 0);
+		const auto first = std::min(s(104), available / 2);
+		_play->setFullWidth(first);
+		_shuffle->setFullWidth(std::min(s(136), available - first));
+		_play->move(left, y);
+		_shuffle->move(left + first + s(8), y);
+		return std::max(_cover->geometry().bottom(), y + _play->height()) + s(16);
+	}
+	void paintEvent(QPaintEvent *) override {
+		auto p = QPainter(this);
+		const auto s = [](int value) { return style::ConvertScale(value); };
+		const auto left = _cover->geometry().right() + s(20);
+		const auto available = std::max(width() - left - s(16), 0);
+		const auto line = [&](const QString &text, int y, int h) {
+			DrawMusicLabel(this, p, QRect(left, s(y), available, s(h)),
+				Qt::AlignVCenter | Qt::AlignLeft, p.fontMetrics().elidedText(text, Qt::ElideRight, available));
+		};
+		p.setPen(MusicSecondaryColor());
+		p.setFont(st::normalFont);
+		line(_source, 12, 19);
+		auto font = st::semiboldFont->f;
+		font.setPixelSize(s(25));
+		p.setPen(st::windowFg);
+		p.setFont(font);
+		line(_title, 32, 32);
+		p.setPen(MusicSecondaryColor());
+		p.setFont(st::normalFont);
+		line(_facts, 65, 20);
+	}
+
+private:
+	HomeTrackPlaybackState playback() const {
+		const auto &queue = QueueState();
+		if (queue.index < 0 || queue.index >= int(_playable.size())
+			|| !std::ranges::equal(queue.tracks, _playable, {}, &Track::id, &Track::id)) {
+			return {};
+		}
+		return HomeTrackPlayback(_playable[queue.index].id);
+	}
+	QString _title;
+	QString _source;
+	QString _facts;
+	PlaylistCover *_cover;
+	Ui::RoundButton *_play;
+	Ui::RoundButton *_shuffle;
+	std::vector<Track> _playable;
+};
 
 [[nodiscard]] bool WaffleMotionEnabled() {
 	return !anim::Disabled() && !PowerSaving::On(PowerSaving::kAnimations);
@@ -5148,6 +7418,17 @@ private:
 	Ui::Animations::Simple _press;
 };
 
+[[nodiscard]] QString ArtistLink(const ArtistInfo &artist) {
+	const auto prefix = u"moka://artist?"_q;
+	if (artist.id.startsWith(u"yt:"_q)) {
+		// Local link targets are case folded. Preserve the channel ID in hex.
+		return prefix + u"yt_"_q + QString::fromLatin1(artist.id.mid(3).toUtf8().toHex());
+	}
+	// Keep the decimal ID out of Telegram's automatic phone detection.
+	if (artist.id.toULongLong()) return prefix + u"sc"_q + artist.id;
+	return prefix + u"name_"_q + QString::fromLatin1(artist.name.trimmed().toUtf8().toHex());
+}
+
 class HomeAlbumHeader final : public Ui::RpWidget {
 public:
 	HomeAlbumHeader(
@@ -5187,8 +7468,7 @@ public:
 			const auto radius = _isArtist ? _cover->width() / 2 : MusicControlRadius(s(16));
 			p.setBrush(Qt::NoBrush);
 			p.setPen(QPen(st::windowActiveTextFg->c, s(2)));
-			p.drawRoundedRect(_cover->rect().adjusted(s(1), s(1), -s(1), -s(1)),
-				radius, radius);
+			PaintMusicRoundedRect(this, p, _cover->rect().adjusted(s(1), s(1), -s(1), -s(1)), radius);
 		});
 
 		if (!_isArtist && !_album.artist.trimmed().isEmpty()) {
@@ -5225,7 +7505,7 @@ public:
 				font.setUnderline(_artist->isOver() || _artist->isDown() || _artist->hasFocus());
 				p.setFont(font);
 				p.setPen(st::windowFg);
-				p.drawText(text, Qt::AlignVCenter | Qt::AlignLeft,
+				DrawMusicLabel(this, p, text, Qt::AlignVCenter | Qt::AlignLeft,
 					st::semiboldFont->elided(_album.artist, text.width()));
 			});
 		}
@@ -5247,6 +7527,20 @@ public:
 		if (waffleTrack) {
 			setupWaffles(*waffleTrack);
 		}
+	}
+
+	void setArtistDetails(QString stats, bool verified) {
+		if (!stats.isEmpty()) _kind = std::move(stats);
+		else if (verified) _kind = PlaylistText("Профиль подтверждён");
+	}
+
+	void setArtistShare(Fn<void()> callback) {
+		_share = Ui::CreateChild<HomeShelfAction>(this, PlaylistText("Поделиться"),
+			_album.title, std::move(callback));
+		_shareWidth = _share->width();
+		_share->show();
+		resizeToWidth(width());
+		positionActions();
 	}
 
 	void setArtistIdentityOpacity(double opacity) {
@@ -5277,20 +7571,17 @@ protected:
 
 	void resizeEvent(QResizeEvent *e) override {
 		RpWidget::resizeEvent(e);
-		_layout = geometryForWidth(width());
+		positionActions();
 		_cover->setGeometry(_layout.art);
 		if (_artist) _artist->setGeometry(_layout.author);
 		if (_waffles.front()) {
-			const auto side = waffleSide(width());
-			const auto edge = style::ConvertScale(BoxParts::kOuterSide);
 			for (auto i = 0; i != int(_waffles.size()); ++i) {
 				const auto button = _waffles[i];
-				if (side > 0) {
-					const auto left = (i < 2) ? edge : width() - edge - side;
-					const auto center = _layout.card.height() * (1 + 2 * (i % 2)) / 4;
-					button->setGeometry(left, center - side / 2, side, side);
+				const auto visible = _layout.waffles[i].width() > 0;
+				if (visible) {
+					button->setGeometry(_layout.waffles[i]);
 				}
-				button->setVisible(side > 0);
+				button->setVisible(visible);
 			}
 			updateWaffleMotion();
 		}
@@ -5306,7 +7597,7 @@ protected:
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
 		const auto s = [](int v) { return style::ConvertScale(v); };
-		PaintMusicCard(p, layout.card);
+		PaintMusicCard(this, p, layout.card);
 		if (!layout.banner.isEmpty()) {
 			auto path = QPainterPath();
 			const auto radius = BoxParts::CardRadius();
@@ -5361,7 +7652,7 @@ protected:
 		const auto paintText = [&](const QRect &rect, const QFont &font, const QString &text) {
 			if (rect.isEmpty()) return;
 			p.setFont(font);
-			p.drawText(rect, Qt::AlignVCenter | Qt::AlignLeft,
+			DrawMusicLabel(this, p, rect, Qt::AlignVCenter | Qt::AlignLeft,
 				QFontMetrics(font).elidedText(text, Qt::ElideRight, rect.width()));
 		};
 		p.setPen(MusicSecondaryColor());
@@ -5438,14 +7729,83 @@ private:
 		QRect author;
 		QRect separator;
 		QRect facts;
+		std::array<QRect, 4> waffles;
 		int titleSize = 0;
 		bool inlineFacts = false;
 	};
 
-	[[nodiscard]] HeaderLayout geometryForWidth(int width) const {
+	[[nodiscard]] HeaderLayout geometryForWidth(int width, bool place = false) const {
+		auto result = baseGeometry(width);
+		if (!_share) return result;
 		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto right = result.card.x() + result.card.width() - s(16);
+		const auto w = std::min(_shareWidth, std::max(0, result.card.width() - 2 * s(16)));
+		const auto h = s(40);
+		const auto x = right - w;
+		const auto alongside = x - result.title.left() >= s(180);
+		const auto y = alongside ? result.art.center().y() - h / 2 : result.card.height();
+		if (alongside) {
+			result.title.setRight(x - s(8));
+			result.kind.setRight(x - s(8));
+		} else {
+			result.card.setHeight(y + h + s(8));
+		}
+		if (place) _share->setGeometry(x, y, w, h);
+		return result;
+	}
+
+	void positionActions() {
+		_layout = geometryForWidth(width(), true);
+	}
+
+	[[nodiscard]] HeaderLayout baseGeometry(int width) const {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			const auto metrics = RustPlayerView::HomeAlbumHeroMetrics{
+				s(BoxParts::kOuterSide), s(4), s(6), s(8), s(12), s(16), s(20),
+				s(480), s(420), s(112), s(220), s(64), s(88), s(128), s(200),
+				s(28), s(36), s(32), s(60), s(28), s(40), s(48), s(24), s(48),
+				s(560), s(440), s(48), s(80),
+			};
+			auto plan = RustPlayerView::HomeAlbumHeroPlan{};
+			RustPlayerView::mokagram_home_album_hero_plan(
+				width, metrics, _isArtist, !_banner.isNull(), _waffles.front() != nullptr, plan);
+			auto text = RustPlayerView::HomeAlbumHeroText{};
+			text.kindHeight = _kind.isEmpty() ? 0 : s(20);
+			if (!_isArtist) {
+				auto titleFont = st::semiboldFont->f;
+				titleFont.setPixelSize(plan.titleSize);
+				const auto titleMetrics = QFontMetrics(titleFont);
+				text.titleHeight = titleMetrics.height();
+				text.titleWidth = titleMetrics.horizontalAdvance(_album.title);
+				text.authorWidth = _authorWidth + _avatarSpace;
+				text.factsWidth = st::normalFont->width(_facts);
+			}
+			auto layout = RustPlayerView::HomeAlbumHeroLayout{};
+			RustPlayerView::mokagram_home_album_hero_layout(plan, metrics, text, layout);
+			auto result = HeaderLayout{
+				.card = ViewRect(layout.card),
+				.banner = ViewRect(layout.banner),
+				.art = ViewRect(layout.art),
+				.kind = ViewRect(layout.kind),
+				.title = ViewRect(layout.title),
+				.author = ViewRect(layout.author),
+				.separator = ViewRect(layout.separator),
+				.facts = ViewRect(layout.facts),
+				.waffles = {},
+				.titleSize = layout.titleSize,
+				.inlineFacts = layout.inlineFacts,
+			};
+			for (auto i = 0; i != int(result.waffles.size()); ++i) {
+				result.waffles[i] = ViewRect(layout.waffles[i]);
+			}
+			return result;
+		}
+#endif
 		const auto waffle = waffleSide(width);
-		const auto side = s(BoxParts::kOuterSide) + (waffle ? waffle + s(8) : 0);
+		const auto edge = s(BoxParts::kOuterSide);
+		const auto side = edge + (waffle ? waffle + s(8) : 0);
 		const auto cardWidth = std::max(width - 2 * side, 0);
 		const auto inset = std::min(s(16), cardWidth / 2);
 		const auto left = side + inset;
@@ -5515,6 +7875,13 @@ private:
 			result.facts = QRect(factsLeft, factsTop, right - factsLeft, factsWidth ? s(24) : 0);
 			result.card = QRect(side, 0, cardWidth, body + row + inset);
 		}
+		if (waffle > 0) {
+			for (auto i = 0; i != int(result.waffles.size()); ++i) {
+				const auto x = (i < 2) ? edge : width - edge - waffle;
+				const auto center = result.card.height() * (1 + 2 * (i % 2)) / 4;
+				result.waffles[i] = QRect(x, center - waffle / 2, waffle, waffle);
+			}
+		}
 		return result;
 	}
 
@@ -5569,6 +7936,8 @@ private:
 	QString _kind;
 	QString _facts;
 	HeaderLayout _layout;
+	HomeShelfAction *_share = nullptr;
+	int _shareWidth = 0;
 	QImage _art;
 	QImage _artistAvatar;
 	QImage _banner;
@@ -5584,18 +7953,19 @@ private:
 	Ui::Animations::Basic _waffleMotion;
 };
 
-class HomeArtistLikesCard final : public HomeTonalControl {
+class HomeArtistSummaryCard final : public HomeTonalControl {
 public:
-	HomeArtistLikesCard(
+	HomeArtistSummaryCard(
 		QWidget *parent,
 		QString artworkUrl,
 		QString counts,
-		bool expanded,
+		QString title,
+		QString action,
 		Fn<void()> toggle)
 	: HomeTonalControl(parent)
+	, _title(std::move(title))
 	, _counts(std::move(counts))
-	, _action(PlaylistText(expanded ? "Свернуть" : "Показать все")) {
-		_title = PlaylistText("Вам нравится");
+	, _action(std::move(action)) {
 		_actionWidth = st::semiboldFont->width(_action);
 		setAccessibleName(_title + u" · "_q + _counts + u" · "_q + _action);
 		setClickedCallback(std::move(toggle));
@@ -5613,38 +7983,67 @@ protected:
 	void paintEvent(QPaintEvent *) override {
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
-		const auto s = [](int value) { return style::ConvertScale(value); };
-		PaintHomeSurface(p, rect(), isOver() ? 1. : 0., isDown(), hasFocus());
-		const auto artwork = QRect(s(14), s(14), s(56), s(56));
-		PaintHomeCover(p, myrtlrect(artwork), _art);
-
-		const auto left = artwork.right() + s(15);
-		const auto stacked = compact(width());
-		const auto actionInset = s(kHomeShelfActionInset);
-		const auto actionWidth = std::min(_actionWidth, std::max(width() - 2 * actionInset, 0));
-		const auto action = QRect(width() - actionInset - actionWidth,
-			stacked ? s(78) : s(22), actionWidth, s(40));
-		const auto right = stacked ? width() - s(14) : action.x() - s(12);
-		const auto available = std::max(right - left, 0);
+		PaintHomeSurface(this, p, rect(), isOver() ? 1. : 0., isDown(), hasFocus());
+		const auto layout = likesLayout(width());
+		PaintHomeCover(this, p, myrtlrect(layout.artwork), _art);
 		const auto leading = Qt::AlignVCenter | Qt::AlignAbsolute
 			| (rtl() ? Qt::AlignRight : Qt::AlignLeft);
 		p.setFont(st::semiboldFont);
 		p.setPen(st::windowFg);
-		p.drawText(myrtlrect(QRect(left, s(16), available, s(24))),
-			leading, st::semiboldFont->elided(_title, available));
+		DrawMusicLabel(this, p, myrtlrect(layout.title),
+			leading, st::semiboldFont->elided(_title, layout.title.width()));
 		p.setFont(st::normalFont);
 		p.setPen(st::windowSubTextFg);
-		p.drawText(myrtlrect(QRect(left, s(43), available, s(22))),
-			leading, st::normalFont->elided(_counts, available));
+		DrawMusicLabel(this, p, myrtlrect(layout.counts),
+			leading, st::normalFont->elided(_counts, layout.counts.width()));
 		p.setFont(st::semiboldFont);
 		p.setPen(st::windowFg);
-		p.drawText(myrtlrect(action), Qt::AlignCenter,
-			st::semiboldFont->elided(_action, actionWidth));
+		DrawMusicLabel(this, p, myrtlrect(layout.action), Qt::AlignCenter,
+			st::semiboldFont->elided(_action, layout.action.width()));
 	}
 
 private:
+	struct LikesGeometry {
+		QRect artwork, title, counts, action;
+	};
+
+	[[nodiscard]] LikesGeometry likesLayout(int width) const {
+		const auto s = [](int value) { return style::ConvertScale(value); };
+		const auto side = s(14);
+		const auto coverSide = s(56);
+		const auto actionInset = s(kHomeShelfActionInset);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			auto layout = RustPlayerView::HomeArtistLikesLayout{};
+			RustPlayerView::mokagram_home_artist_likes_layout(width, {
+				{ side, side, coverSide, coverSide },
+				_actionWidth, s(244), s(15), actionInset, s(12),
+				s(22), s(78), s(40), s(16), s(24), s(43), s(22),
+			}, layout);
+			return { ViewRect(layout.artwork), ViewRect(layout.title),
+				ViewRect(layout.counts), ViewRect(layout.action) };
+		}
+#endif
+		const auto artwork = QRect(side, side, coverSide, coverSide);
+		const auto left = artwork.right() + s(15);
+		const auto stacked = compact(width);
+		const auto actionWidth = std::min(_actionWidth, std::max(width - 2 * actionInset, 0));
+		const auto action = QRect(width - actionInset - actionWidth,
+			stacked ? s(78) : s(22), actionWidth, s(40));
+		const auto right = stacked ? width - side : action.x() - s(12);
+		const auto available = std::max(right - left, 0);
+		return { artwork, QRect(left, s(16), available, s(24)),
+			QRect(left, s(43), available, s(22)), action };
+	}
+
 	[[nodiscard]] bool compact(int width) const {
-		return width < _actionWidth + style::ConvertScale(244);
+		const auto reserve = style::ConvertScale(244);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			return RustPlayerView::mokagram_home_artist_likes_compact(width, _actionWidth, reserve);
+		}
+#endif
+		return width < _actionWidth + reserve;
 	}
 
 	QString _title;
@@ -5654,18 +8053,20 @@ private:
 	QImage _art;
 };
 
-enum class DiscographyFilter {
-	All,
-	Albums,
-	SinglesAndEps,
-};
+using DiscographyFilter = RustPlayerView::DiscographyFilter;
 
 class MusicChoiceChip final : public HomeTonalControl {
 public:
-	MusicChoiceChip(QWidget *parent, QString label, bool selected)
+	void setSelected(bool selected) {
+		_selected = selected;
+		update();
+	}
+
+	MusicChoiceChip(QWidget *parent, QString label, bool selected, bool pill = false)
 	: HomeTonalControl(parent)
 	, _label(std::move(label))
-	, _selected(selected) {
+	, _selected(selected)
+	, _pill(pill) {
 		setAccessibleName(_label);
 		setNaturalWidth(st::semiboldFont->width(_label) + style::ConvertScale(24));
 	}
@@ -5682,8 +8083,29 @@ protected:
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
 		const auto s = [](int v) { return style::ConvertScale(v); };
-		const auto shape = rect().adjusted(s(1), s(4), -s(1), -s(4));
 		const auto material = Appearance::UseMaterial3();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		auto paint = RustPlayerView::HomeChoiceChipPaint{};
+		RustPlayerView::mokagram_home_choice_chip_paint(
+			{ width(), height() }, { s(1), s(4) }, s(16), material,
+			_selected, isOver(), isDown(), hasFocus(), paint);
+		const auto shape = QRect(
+			paint.shape.x, paint.shape.y, paint.shape.width, paint.shape.height);
+		if (material) {
+			const auto base = paint.selectionTint > 0.
+				? anim::color(st::windowBg->c, st::windowBgActive->c, paint.selectionTint)
+				: st::windowBg->c;
+			p.setBrush(anim::color(base, st::windowFg->c, paint.stateTint));
+		} else {
+			using Fill = RustPlayerView::HomeChipFill;
+			p.setBrush(paint.legacyFill == Fill::Ripple ? st::windowBgRipple
+				: paint.legacyFill == Fill::Hover ? st::windowBgOver : st::windowBg);
+		}
+		const auto focus = paint.focusRing;
+		const auto emphasize = paint.emphasizeLabel;
+		const auto labelWidth = paint.labelWidth;
+#else
+		const auto shape = rect().adjusted(s(1), s(4), -s(1), -s(4));
 		if (material) {
 			const auto base = _selected
 				? anim::color(st::windowBg->c, st::windowBgActive->c, .24)
@@ -5693,21 +8115,1358 @@ protected:
 			p.setBrush(isDown() ? st::windowBgRipple
 				: (_selected || isOver()) ? st::windowBgOver : st::windowBg);
 		}
-		p.setPen(hasFocus()
+		const auto focus = hasFocus();
+		const auto emphasize = !material && _selected;
+		const auto labelWidth = std::max(shape.width() - s(16), 0);
+#endif
+		p.setPen(focus
 			? QPen(st::windowActiveTextFg->c, s(2))
 			: QPen(Qt::NoPen));
-		const auto radius = MusicControlRadius(s(8));
-		p.drawRoundedRect(shape, radius, radius);
+		if (_pill && _selected) {
+			p.setBrush(isDown() || isOver() ? st::activeButtonBgOver : st::activeButtonBg);
+			if (focus) p.setPen(QPen(st::activeButtonFg->c, s(2)));
+		}
+		const auto radius = _pill ? shape.height() / 2. : MusicControlRadius(s(8));
+		PaintMusicRoundedRect(this, p, shape, radius);
 		const auto font = st::semiboldFont;
 		p.setFont(font);
-		p.setPen(!material && _selected ? st::windowActiveTextFg : st::windowFg);
-		p.drawText(shape, Qt::AlignCenter,
-			font->elided(_label, std::max(shape.width() - s(16), 0)));
+		p.setPen((_pill && _selected) ? st::activeButtonFg : emphasize ? st::windowActiveTextFg : st::windowFg);
+		DrawMusicLabel(this, p, shape, Qt::AlignCenter,
+			font->elided(_label, labelWidth));
 	}
 
 private:
 	QString _label;
 	bool _selected = false;
+	const bool _pill;
+};
+
+[[nodiscard]] std::shared_ptr<HistoryView::StickerPlayer> MusicStickerPlayer(
+		not_null<Data::DocumentMedia*> media,
+		QSize box) {
+	const auto document = media->owner();
+	const auto info = document->sticker();
+	if (info->isLottie()) {
+		return std::make_shared<HistoryView::LottiePlayer>(
+			ChatHelpers::LottiePlayerFromDocument(
+				media,
+				ChatHelpers::StickerLottieSize::ChatIntroHelloSticker,
+				box,
+				Lottie::Quality::High));
+	} else if (info->isWebm()) {
+		return std::make_shared<HistoryView::WebmPlayer>(
+			document->location(), media->bytes(), box);
+	}
+	return std::make_shared<HistoryView::StaticStickerPlayer>(
+		document->location(), media->bytes(), box);
+}
+
+class WavePlayButton final : public QToolButton {
+public:
+	explicit WavePlayButton(QWidget *parent) : QToolButton(parent) {
+		setCursor(Qt::PointingHandCursor);
+		setFocusPolicy(Qt::TabFocus);
+		setAttribute(Qt::WA_NoMousePropagation);
+		connect(this, &QToolButton::pressed, this, [this] { animateFeedback(); });
+		connect(this, &QToolButton::released, this, [this] { animateFeedback(); });
+	}
+
+	void setPlayback(bool playing, bool loading) {
+		if (_playing == playing && isEnabled() == !loading && !accessibleName().isEmpty()) return;
+		_playing = playing;
+		setEnabled(!loading);
+		const auto label = PlaylistText(loading ? "Подбираю музыку под ваш вкус…"
+			: playing ? "Пауза" : "Воспроизвести");
+		setAccessibleName(label + u": "_q + PlaylistText("mokaWave"));
+		setToolTip(label);
+		animateFeedback();
+		update();
+	}
+
+protected:
+	void enterEvent(QEnterEvent *event) override {
+		QToolButton::enterEvent(event);
+		animateFeedback();
+	}
+
+	void leaveEvent(QEvent *event) override {
+		QToolButton::leaveEvent(event);
+		animateFeedback();
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		using namespace IslandGlyphs;
+		auto p = QPainter(this);
+		const auto hq = PainterHighQualityEnabler(p);
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto feedback = _feedback.value(_target);
+		const auto hover = std::max(0., feedback);
+		const auto press = std::max(0., -feedback);
+		const auto inset = s(2) * (1. - hover) + s(3) * press;
+		const auto face = QRectF(rect()).adjusted(inset, inset, -inset, -inset);
+		const auto fill = anim::color(st::activeButtonBg->c, st::activeButtonBgOver->c, hover);
+		const auto ink = Ui::CountContrast(fill, st::activeButtonFg->c) >= 3.
+			? st::activeButtonFg->c : ContrastingForeground(fill);
+		p.setOpacity(isEnabled() ? 1. : .5);
+		p.setPen(Qt::NoPen);
+		p.setBrush(anim::color(fill, ink, .14 * press));
+		const auto radius = _playing && Appearance::UseMaterial3()
+			? face.height() * .34 : face.height() / 2.;
+		p.drawRoundedRect(face, radius, radius);
+		const auto center = face.center() + QPointF(_playing ? 0 : s(1), 0);
+		PaintIslandGlyph(p, _playing ? kGlyphPause : kGlyphPlay, center,
+			_playing ? s(22) : s(26), ink);
+		if (hasFocus()) {
+			const auto gap = s(3);
+			p.setPen(QPen(ink, s(2)));
+			p.setBrush(Qt::NoBrush);
+			p.drawRoundedRect(face.adjusted(gap, gap, -gap, -gap), radius - gap, radius - gap);
+		}
+	}
+
+private:
+	void animateFeedback() {
+		const auto next = !isEnabled() ? 0. : isDown() ? -1. : underMouse() ? 1. : 0.;
+		if (_target == next) return;
+		const auto from = _feedback.value(_target);
+		_target = next;
+		if (anim::Disabled() || PowerSaving::On(PowerSaving::kAnimations)) {
+			_feedback.stop();
+			update();
+		} else {
+			_feedback.start([this] { update(); }, from, next,
+				isDown() ? 90 : 160, anim::easeOutCubic);
+		}
+	}
+
+	Ui::Animations::Simple _feedback;
+	double _target = 0.;
+	bool _playing = false;
+};
+
+class HomeWave final : public Ui::RpWidget {
+public:
+	HomeWave(
+		QWidget *parent,
+		not_null<Window::SessionController*> controller,
+		rpl::producer<std::vector<DocumentData*>> mascots)
+	: RpWidget(parent)
+	, _play(Ui::CreateChild<WavePlayButton>(this)) {
+		connect(_play, &QToolButton::clicked, this, [=] {
+			if (playback().current) {
+				Media::Player::instance()->playPause(AudioMsgId::Type::Song);
+			} else {
+				StartWave(controller);
+			}
+		});
+		const auto labels = std::array{ "Микс", "Спокойно", "Энергично", "Новинки" };
+		for (auto i = 0; i != int(labels.size()); ++i) {
+			const auto mode = WaveMode(i);
+			_modes[i] = Ui::CreateChild<MusicChoiceChip>(this, PlaylistText(labels[i]), false, true);
+			_modes[i]->setClickedCallback([=] {
+				auto &queue = QueueState();
+				if (queue.waveChoice == mode) return;
+				const auto restart = queue.pendingWave || playback().playing;
+				queue.waveChoice = mode;
+				queue.waveError.clear();
+				if (restart) {
+					StartWave(controller);
+				} else {
+					refresh();
+				}
+			});
+		}
+		std::move(mascots) | rpl::on_next([this](const std::vector<DocumentData*> &docs) {
+			_docs = docs;
+			selectMascot();
+		}, lifetime());
+		_timer.setInterval(40);
+		connect(&_timer, &QTimer::timeout, this, [this] {
+			if (!visibleRegion().isEmpty()) update();
+		});
+		connect(qApp, &QGuiApplication::applicationStateChanged, this, [this] {
+			updateMotion();
+		}, Qt::QueuedConnection);
+		anim::Disables() | rpl::on_next([this] { updateMotion(); }, lifetime());
+		PowerSaving::Changes() | rpl::on_next([this] { updateMotion(); }, lifetime());
+		SongPlaybackChanges() | rpl::on_next([this] { refresh(); }, lifetime());
+		QueueState().changes.events() | rpl::on_next([this] { refresh(); }, lifetime());
+		refresh();
+	}
+
+protected:
+	int resizeGetHeight(int newWidth) override {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto side = s(BoxParts::kOuterSide);
+		const auto left = side + s(16);
+		const auto available = std::max(0, newWidth - 2 * left);
+		_play->setGeometry(left, s(16), s(56), s(56));
+		auto total = -s(8);
+		for (const auto chip : _modes) total += chip->naturalWidth() + s(8);
+		const auto stacked = available < total + s(400);
+		auto x = stacked ? 0 : available - total;
+		auto y = stacked ? s(80) : s(24);
+		const auto end = stacked ? available : x - s(16);
+		const auto art = std::clamp(end - s(340), std::min(end, s(72)), end);
+		const auto size = std::min(s(72), art);
+		const auto center = std::clamp(available / 2, end - art / 2, end - size / 2);
+		_mascotRect = QRect(left + center - size / 2, s(44) - size / 2, size, size);
+		_wing = std::min(s(300), std::max(0, std::min(end - center,
+			center - s(340)) - size / 2 - s(8)));
+		_textWidth = std::max(0, center - size / 2 - _wing - s(88));
+		for (const auto chip : _modes) {
+			const auto w = std::min(available, chip->naturalWidth());
+			if (x && x + w > available) {
+				x = 0;
+				y += s(40);
+			}
+			chip->setGeometry(left + x, y, w, s(40));
+			x += w + s(8);
+		}
+		return stacked ? y + s(52) : s(88);
+	}
+
+	void showEvent(QShowEvent *event) override {
+		RpWidget::showEvent(event);
+		updateMotion();
+	}
+
+	void hideEvent(QHideEvent *event) override {
+		_timer.stop();
+		RpWidget::hideEvent(event);
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		auto p = QPainter(this);
+		auto hq = PainterHighQualityEnabler(p);
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto side = s(BoxParts::kOuterSide);
+		const auto card = rect().adjusted(side, 0, -side, 0);
+		const auto surface = MusicCardColor();
+		const auto [accent, end] = gradientColors();
+		const auto time = _timer.isActive() ? crl::now() / 1000. : 0.;
+		const auto middle = double(_mascotRect.center().x() - side) / std::max(1, card.width());
+		auto gradient = QLinearGradient(card.topLeft(), card.bottomRight());
+		gradient.setColorAt(0., anim::color(surface, accent, .18));
+		gradient.setColorAt(std::clamp(middle, 0., 1.), anim::color(surface, accent, .32));
+		gradient.setColorAt(1., anim::color(surface, end, .16));
+		p.setPen(Qt::NoPen);
+		p.setBrush(gradient);
+		const auto radius = MusicControlRadius(s(BoxParts::kCardRadius));
+		p.drawRoundedRect(card, radius, radius);
+		paintMascot(p, time, surface, accent);
+		const auto x = side + s(88);
+		auto font = st::semiboldFont->f;
+		font.setPixelSize(s(22));
+		p.setFont(font);
+		p.setPen(st::windowFg);
+		DrawMusicLabel(this, p, QRect(x, s(18), _textWidth, s(28)),
+			Qt::AlignVCenter | Qt::AlignLeft,
+			QFontMetrics(font).elidedText(PlaylistText("mokaWave"), Qt::ElideRight, _textWidth));
+		p.setFont(st::normalFont);
+		p.setPen(anim::color(st::windowFg->c, surface, .19));
+		DrawMusicLabel(this, p, QRect(x, s(48), _textWidth, s(22)),
+			Qt::AlignVCenter | Qt::AlignLeft, st::normalFont->elided(_subtitle, _textWidth));
+	}
+
+private:
+	struct GradientColors {
+		QColor accent;
+		QColor end;
+	};
+
+	[[nodiscard]] GradientColors gradientColors() {
+		auto accent = st::windowBgActive->c;
+		auto end = accent;
+		switch (_gradientMode) {
+		case WaveMode::Mix:
+			break;
+		case WaveMode::Chill:
+			accent = anim::color(st::msgFile2Bg->c, st::msgFile1Bg->c, .35);
+			end = st::msgFile1Bg->c;
+			break;
+		case WaveMode::Energy:
+			accent = st::msgFile3Bg->c;
+			end = st::msgFile4Bg->c;
+			break;
+		case WaveMode::Fresh:
+			accent = st::premiumButtonBg2->c;
+			end = st::premiumButtonBg3->c;
+			break;
+		}
+		const auto progress = _gradientFade.value(1.);
+		if (progress >= 1.) return { accent, end };
+		return {
+			anim::color(_gradientFrom.accent, accent, progress),
+			anim::color(_gradientFrom.end, end, progress),
+		};
+	}
+
+	void selectMascot() {
+		if (_docs.empty()) return;
+		const auto doc = _docs[int(QueueState().waveChoice) % _docs.size()];
+		if (_document == doc) return;
+		_document = doc;
+		_download.destroy();
+		_player.reset();
+		const auto media = doc->createMediaView();
+		media->checkStickerLarge();
+		rpl::single() | rpl::then(
+			doc->session().downloaderTaskFinished()
+		) | rpl::filter([=] {
+			return media->loaded();
+		}) | rpl::take(1) | rpl::on_next([=] {
+			if (!media->owner()->sticker()) return;
+			const auto side = style::ConvertScale(72);
+			_player = MusicStickerPlayer(media.get(), QSize(side, side));
+			_player->setRepaintCallback(crl::guard(this, [this] { update(_mascotRect); }));
+			update(_mascotRect);
+		}, _download);
+	}
+
+	void paintMascot(QPainter &p, double time, QColor surface, QColor accent) {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto center = QRectF(_mascotRect).center();
+		const auto step = s(9);
+		const auto bar = s(4);
+		const auto count = _wing / step;
+		for (auto i = 0; i < count; ++i) {
+			const auto fade = 1. - i / double(count);
+			const auto pulse = .5 + .3 * std::sin(i * .83 - time * 3.8)
+				+ .2 * std::sin(i * 1.71 + time * 2.4);
+			const auto h = bar + s(44) * pulse * fade;
+			const auto dx = _mascotRect.width() / 2. + s(8) + i * step;
+			p.setBrush(anim::color(surface, accent, .23 + fade * .56));
+			for (const auto sign : { -1, 1 }) {
+				p.drawRoundedRect(QRectF(center.x() + sign * dx - bar / 2.,
+					center.y() - h / 2., bar, h), bar / 2., bar / 2.);
+			}
+		}
+		if (!_player || !_player->ready() || _mascotRect.isEmpty()) return;
+		const auto moving = _timer.isActive();
+		const auto frame = _player->frame(_mascotRect.size(), Qt::transparent,
+			false, crl::now(), !moving).image;
+		if (frame.isNull()) return;
+		p.drawImage(_mascotRect, frame);
+		if (moving) _player->markFrameShown();
+	}
+
+	HomeTrackPlaybackState playback() const {
+		const auto &queue = QueueState();
+		if (queue.wave != queue.waveChoice) return {};
+		const auto state = Media::Player::instance()->getState(AudioMsgId::Type::Song);
+		return UsesQueue(state.id) ? HomePlaybackState(state.state) : HomeTrackPlaybackState();
+	}
+
+	void refresh() {
+		const auto &queue = QueueState();
+		if (_gradientMode != queue.waveChoice) {
+			_gradientFrom = gradientColors();
+			_gradientMode = queue.waveChoice;
+			_gradientFade.stop();
+			if (isVisible() && !anim::Disabled() && !PowerSaving::On(PowerSaving::kAnimations)) {
+				_gradientFade.start([this] { update(); }, 0., 1., 300, anim::easeOutCubic);
+			}
+		}
+		const auto state = playback();
+		for (auto i = 0; i != int(_modes.size()); ++i) {
+			_modes[i]->setSelected(queue.waveChoice == WaveMode(i));
+		}
+		selectMascot();
+		_play->setPlayback(state.playing, bool(queue.pendingWave));
+		_subtitle = queue.pendingWave ? PlaylistText("Подбираю музыку под ваш вкус…")
+			: !queue.waveError.isEmpty() ? queue.waveError
+			: state.current ? queue.current.title
+			: PlaylistText("Музыка по вашему вкусу без остановки");
+		setToolTip(_subtitle);
+		updateMotion();
+		update();
+	}
+
+	void updateMotion() {
+		if (anim::Disabled() || PowerSaving::On(PowerSaving::kAnimations)) {
+			_gradientFade.stop();
+		}
+		if (isVisible() && playback().playing && !anim::Disabled()
+			&& !PowerSaving::On(PowerSaving::kAnimations)
+			&& QGuiApplication::applicationState() == Qt::ApplicationActive) {
+			if (!_timer.isActive()) _timer.start();
+		} else {
+			_timer.stop();
+			update();
+		}
+	}
+
+	WaveMode _gradientMode = QueueState().waveChoice;
+	GradientColors _gradientFrom;
+	Ui::Animations::Simple _gradientFade;
+	WavePlayButton *_play;
+	std::array<MusicChoiceChip*, 4> _modes = {};
+	QString _subtitle;
+	int _textWidth = 0;
+	QRect _mascotRect;
+	int _wing = 0;
+	std::vector<DocumentData*> _docs;
+	DocumentData *_document = nullptr;
+	std::shared_ptr<HistoryView::StickerPlayer> _player;
+	rpl::lifetime _download;
+	QTimer _timer;
+};
+
+class WrappedView final : public Ui::RpWidget {
+	enum class Export { Share, Combined, Separate, Current };
+	enum class Page { Time, Activity, Tracks, Artists, Summary };
+	static constexpr auto kDuration = 7000;
+	static constexpr auto kWidth = 360;
+	static constexpr auto kHeight = 640;
+
+public:
+	WrappedView(
+		QWidget *parent,
+		not_null<Window::SessionController*> controller,
+		not_null<Ui::ScrollArea*> viewport,
+		Fn<void()> dismiss)
+	: RpWidget(parent)
+	, _controller(controller)
+	, _viewport(viewport)
+	, _dismiss(std::move(dismiss)) {
+		for (auto i = 0; i != 2; ++i) {
+			const auto button = _modes[i] = Ui::CreateChild<MusicChoiceChip>(
+				this, PlaylistText(i ? "Сводка" : "Сторис"), i == 0);
+			button->setClickedCallback([=] {
+				if (_overview == bool(i)) return;
+				cancelExport();
+				_overview = bool(i);
+				_modes[0]->setSelected(!_overview);
+				_modes[1]->setSelected(_overview);
+				_share->setVisible(!_overview && !_pages.empty());
+				_download->setVisible(!_overview && !_pages.empty());
+				pause(_overview || _pages.empty() || !motion());
+				resizeToWidth(width());
+				update();
+			});
+		}
+		const auto labels = std::array{
+			QString::number(_today.year()), PlaylistText("Этот месяц"),
+			PlaylistText("Прошлый месяц"), QString::number(_today.year() - 1),
+		};
+		for (auto i = 0; i != int(labels.size()); ++i) {
+			auto button = _periods[i] = Ui::CreateChild<MusicChoiceChip>(
+				this, labels[i], i == 0);
+			button->setClickedCallback([=] {
+				_periods[_selected]->setSelected(false);
+				_selected = i;
+				_periods[i]->setSelected(true);
+				refresh();
+				resizeToWidth(width());
+			});
+		}
+		_share->setClickedCallback([=] {
+			if (_exporting) cancelExport();
+			else chooseAudio(Export::Share);
+		});
+
+		_download->setClickedCallback([=] {
+			if (_exporting) return cancelExport();
+			pause(true);
+			_saveMenu = base::make_unique_q<Ui::PopupMenu>(this);
+			const auto add = [&](const char *label, Export mode) {
+				_saveMenu->addAction(PlaylistText(label), crl::guard(this, [=] {
+					crl::on_main(this, [=] { chooseAudio(mode); });
+				}));
+			};
+			add("Все сторис одним видео", Export::Combined);
+			add("Каждую сторис отдельно", Export::Separate);
+			add("Только эту сторис", Export::Current);
+			_saveMenu->popup(_download->mapToGlobal(QPoint()));
+		});
+		_download->setFocusPolicy(Qt::TabFocus);
+		_share->setFocusPolicy(Qt::TabFocus);
+		setFocusPolicy(Qt::StrongFocus);
+		QObject::connect(&_timer, &QTimer::timeout, this, [=] {
+			const auto now = crl::now();
+			const auto delta = std::clamp<crl::time>(now - _last, 0, 100);
+			_last = now;
+			if (!active()) return;
+			_elapsed += delta;
+			if (_elapsed >= kDuration) {
+				if (_index + 1 == int(_pages.size())) {
+					pause(true);
+				} else {
+					step(1);
+				}
+			}
+			update(_card);
+		});
+		refresh();
+		_viewport->heightValue() | rpl::on_next([=] {
+			if (width()) resizeToWidth(width());
+		}, lifetime());
+	}
+
+	~WrappedView() override {
+		if (_exporting) _exporting->store(true);
+	}
+
+protected:
+	int resizeGetHeight(int newWidth) override {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto w = std::min(newWidth, s(480));
+		const auto left = (newWidth - w) / 2;
+		auto x = 0;
+		const auto modeWidth = std::min(w / 2 - s(4), s(128));
+		for (auto i = 0; i != 2; ++i) {
+			_modes[i]->setGeometry(newWidth / 2 + (i ? s(4) : -modeWidth - s(4)),
+				0, modeWidth, s(40));
+		}
+		auto y = s(44);
+		for (const auto button : _periods) {
+			const auto bw = std::min(w, button->naturalWidth());
+			if (x && x + bw > w) {
+				x = 0;
+				y += s(40);
+			}
+			button->setGeometry(left + x, y, bw, s(40));
+			x += bw + s(8);
+		}
+		y += s(48);
+		if (_overview) {
+			_card = {};
+			const auto panel = std::min(newWidth, s(1000));
+			_content = QRect((newWidth - panel) / 2, y, panel, 0);
+			y = layoutReport(nullptr);
+		} else if (_report.plays) {
+			const auto stacked = w < s(360);
+			const auto available = _viewport->height() - y - s(stacked ? 176 : 128);
+			const auto side = std::min(w, std::clamp(
+				available * 9 / 16, s(260), s(440)));
+			_card = QRect((newWidth - side) / 2, y, side, side * 16 / 9);
+			y += _card.height() + s(8);
+			const auto saveWidth = stacked ? w : s(128);
+			_share->setFullWidth(stacked ? w : w - saveWidth - s(8));
+			_share->move(left, y);
+			_download->setFullWidth(saveWidth);
+			if (stacked) y += _share->height() + s(8);
+			_download->move(left + w - saveWidth, y);
+			y += std::max(_share->height(), _download->height()) + s(12);
+		} else {
+			_card = {};
+		}
+		_note->resizeToWidth(std::max(w, 1));
+		_note->move(left, y);
+		return y + _note->height() + s(20);
+	}
+
+	void mousePressEvent(QMouseEvent *e) override {
+		if (_exporting) return;
+		if (e->button() == Qt::LeftButton && _card.contains(e->pos())) {
+			setFocus();
+			const auto offset = e->pos().x() - _card.left();
+			if (offset < _card.width() / 3) {
+				step(-1);
+			} else if (offset >= _card.width() * 2 / 3) {
+				step(1);
+			} else {
+				pause(!_paused);
+			}
+		} else {
+			RpWidget::mousePressEvent(e);
+		}
+	}
+
+	void keyPressEvent(QKeyEvent *e) override {
+		if (!_exporting && !_overview && !_pages.empty() && e->modifiers() == Qt::NoModifier) {
+			if (e->key() == Qt::Key_Left) return step(-1);
+			if (e->key() == Qt::Key_Right) return step(1);
+			if (e->key() == Qt::Key_Space) return pause(!_paused);
+		}
+		RpWidget::keyPressEvent(e);
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		if (_overview) {
+			auto p = QPainter(this);
+			auto hq = PainterHighQualityEnabler(p);
+			layoutReport(&p);
+			return;
+		}
+		if (_card.isEmpty() || _pages.empty()) return;
+		auto p = QPainter(this);
+		auto clip = QPainterPath();
+		const auto radius = MusicControlRadius(style::ConvertScale(BoxParts::kCardRadius));
+		clip.addRoundedRect(_card, radius, radius);
+		p.setClipPath(clip);
+		p.translate(_card.topLeft());
+		const auto story = snapshot(_pages[_index], motion() && active());
+		drawStory(p, _card.size(), story, motion() ? _elapsed / 1000. : 1.5);
+		const auto ink = story.ink;
+		const auto bg = story.background;
+		const auto count = int(_pages.size());
+		const auto width = (kWidth - 36.) / count;
+		for (auto i = 0; i != count; ++i) {
+			const auto bar = QRectF(20 + i * width, 16, width - 4, 3);
+			p.fillRect(bar, anim::color(bg, ink, .25));
+			const auto fraction = (i == _index)
+				? std::min(1., _elapsed / double(kDuration)) : (i < _index ? 1. : 0.);
+			p.fillRect(QRectF(bar.x(), bar.y(), bar.width() * fraction, bar.height()), ink);
+		}
+	}
+
+private:
+	[[nodiscard]] bool motion() const {
+		return !anim::Disabled() && !PowerSaving::On(PowerSaving::kAnimations);
+	}
+
+	[[nodiscard]] bool active() const {
+		return !_paused && isVisible() && window()->isActiveWindow()
+			&& !window()->isMinimized() && !_pages.empty();
+	}
+
+	void pause(bool paused) {
+		_paused = paused;
+		if (paused) {
+			_timer.stop();
+		} else {
+			if (_elapsed >= kDuration) _elapsed = 0;
+			_last = crl::now();
+			_timer.start(motion() ? 32 : 100);
+		}
+		update(_card);
+	}
+
+	void step(int direction) {
+		const auto count = int(_pages.size());
+		if (!count) return;
+		_index = (_index + direction + count) % count;
+		_elapsed = 0;
+		pause(_overview || !motion());
+		update();
+	}
+
+	void refresh() {
+		cancelExport();
+		const auto date = (_selected == 2) ? _today.addMonths(-1)
+			: (_selected == 3) ? _today.addYears(-1) : _today;
+		const auto month = (_selected == 1 || _selected == 2);
+		_period = date.toString(month ? u"MM.yyyy"_q : u"yyyy"_q);
+		++_generation;
+		_photos = {};
+		_report = MusicWrapped(date.year(), month ? date.month() : 0);
+		const auto has = (_report.plays > 0);
+		_pages.clear();
+		_share->setVisible(has && !_overview);
+		_download->setVisible(has && !_overview);
+		_note->setText(PlaylistText(has
+			? "По сохранённой истории на этом устройстве"
+			: "За этот период пока нет прослушиваний") + u"\n"_q
+			+ PlaylistText("Учитываем треки, которые играли от 30 секунд или до конца."));
+		if (!has) {
+			pause(true);
+			setAccessibleName(PlaylistText("За этот период пока нет прослушиваний"));
+			update();
+			return;
+		}
+		_values = { duration(_report.listenedMs), QString::number(_report.plays),
+			QString::number(_report.uniqueTracks), QString::number(_report.days) };
+		_pages = { Page::Time, Page::Activity };
+		if (!_report.tracks.empty()) _pages.push_back(Page::Tracks);
+		if (!_report.artists.empty()) _pages.push_back(Page::Artists);
+		_pages.push_back(Page::Summary);
+		_index = 0;
+		step(0);
+		loadPhotos();
+		loadMascots();
+		auto description = QStringList{ _period, duration(_report.listenedMs),
+			PlaylistText("Прослушиваний") + u" "_q + QString::number(_report.plays),
+			PlaylistText("Разных треков") + u" "_q + QString::number(_report.uniqueTracks),
+			PlaylistText("Дней с музыкой") + u" "_q + QString::number(_report.days) };
+		for (const auto list : { &_report.tracks, &_report.artists }) {
+			for (const auto &row : *list) {
+				description.push_back(row.name + u" "_q + row.artist + u" "_q + QString::number(row.plays));
+			}
+		}
+		setAccessibleName(description.join(u", "_q));
+	}
+
+	int layoutReport(QPainter *p) {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto left = _content.left();
+		const auto w = _content.width();
+		auto y = _content.top();
+		if (!_report.plays) return y;
+		const auto label = [&](QRect rect, const QString &text, int size,
+				bool muted = false, Qt::Alignment align = Qt::AlignLeft) {
+			if (!p || rect.width() <= 0) return;
+			auto font = (muted ? st::normalFont : st::semiboldFont)->f;
+			font.setPixelSize(s(size));
+			p->setFont(font);
+			p->setPen(muted ? MusicSecondaryColor() : st::windowFg->c);
+			DrawMusicLabel(this, *p, rect, align | Qt::AlignVCenter,
+				QFontMetrics(font).elidedText(text, Qt::ElideRight, rect.width()));
+		};
+		const auto columns = (w >= s(720)) ? 4 : (w >= s(340)) ? 2 : 1;
+		const auto step = (w + s(8)) / columns;
+		for (auto i = 0; i != 4; ++i) {
+			const auto cell = QRect(left + i % columns * step,
+				y + i / columns * s(104), step - s(8), s(96));
+			if (p) PaintHomeSurface(this, *p, cell, 0., false, false);
+			label(cell.adjusted(s(12), s(12), -s(12), -s(42)), _values[i],
+				(cell.width() < s(200)) ? 20 : 26, false, Qt::AlignHCenter);
+			label(cell.adjusted(s(8), s(54), -s(8), -s(12)), _labels[i], 14, true, Qt::AlignHCenter);
+		}
+		y += (4 / columns) * s(104);
+		const auto wide = w >= s(760);
+		const auto panelWidth = wide ? (w - s(16)) / 2 : w;
+		const auto panel = [&](int x, int top, const QString &title,
+				const std::vector<WrappedRank> &rows) {
+			if (rows.empty()) return top;
+			label({ x, top, panelWidth, s(52) }, title, 20);
+			top += s(52);
+			const auto height = s(64) * int(rows.size()) + s(16);
+			if (p) PaintHomeSurface(this, *p, { x, top, panelWidth, height }, 0., false, false);
+			for (auto i = 0; i != int(rows.size()); ++i) {
+				const auto &row = rows[i];
+				const auto line = top + s(8) + i * s(64);
+				label({ x + s(12), line, s(24), s(60) }, QString::number(i + 1), 16, true, Qt::AlignHCenter);
+				const auto name = row.artist.isEmpty() ? row.name : row.name + u" · "_q + row.artist;
+				label({ x + s(44), line + s(6), panelWidth - s(120), s(34) }, name, 15);
+				label({ x + panelWidth - s(74), line + s(6), s(58), s(34) },
+					QString::number(row.plays), 15, false, Qt::AlignRight);
+				if (p) {
+					const auto length = (panelWidth - s(60)) * (double(row.plays) / rows.front().plays);
+					p->setPen(Qt::NoPen);
+					p->setBrush(st::windowBgActive);
+					p->drawRoundedRect(QRectF(x + s(44), line + s(44), length, s(4)), s(2), s(2));
+				}
+			}
+			return top + height + s(16);
+		};
+		const auto tracks = panel(left, y, PlaylistText("Топ треков"), _report.tracks);
+		const auto artists = panel(wide ? left + panelWidth + s(16) : left,
+			wide ? y : tracks, PlaylistText("Топ исполнителей"), _report.artists);
+		return std::max(tracks, artists);
+	}
+
+	struct Photos {
+		std::array<QImage, 5> covers;
+		std::array<QImage, 5> portraits;
+	};
+	Photos _photos;
+	int _generation = 0;
+
+	void loadPhotos() {
+		const auto generation = _generation;
+		const auto load = [=](bool artist, int index, const QString &url) {
+			if (generation != _generation || url.isEmpty()) return;
+			LoadImage(ArtUrl(url, u"t500x500"_q), crl::guard(this, [=](QImage image) {
+				if (generation != _generation || image.isNull()) return;
+				(artist ? _photos.portraits : _photos.covers)[index] = std::move(image);
+				update(_card);
+			}));
+		};
+		auto known = std::map<QString, Track>();
+		for (const auto &item : RecentItems()) {
+			if (!item.isAlbum) known.emplace(item.track.id, item.track);
+		}
+		for (auto &track : LikedTracks()) {
+			if (std::ranges::any_of(_report.tracks, [&](const auto &row) {
+				return row.trackId == track.id;
+			})) known.emplace(track.id, track);
+		}
+		for (auto i = 0; i != int(_report.tracks.size()); ++i) {
+			const auto &id = _report.tracks[i].trackId;
+			if (IsTelegramId(id)) continue;
+			auto &cover = _photos.covers[i];
+			cover = CoverForDocument(DocumentIdForTrack(id));
+			if (!cover.isNull()) continue;
+			const auto it = known.find(id);
+			if (it != known.end() && !it->second.artworkUrl.isEmpty()) {
+				load(false, i, it->second.artworkUrl);
+			} else if (id.startsWith(u"yt:"_q)) {
+				const auto video = id.mid(3);
+				static const auto valid = QRegularExpression(u"^[a-zA-Z0-9_-]{11}$"_q);
+				if (valid.match(video).hasMatch()) {
+					load(false, i, u"https://i.ytimg.com/vi/"_q + video + u"/hqdefault.jpg"_q);
+				}
+			} else if (id.toULongLong()) {
+				auto seed = Track();
+				seed.id = id;
+				Resolve(seed, crl::guard(this, [=](Track track, const QString &) {
+					load(false, i, track.artworkUrl);
+				}));
+			}
+		}
+		for (auto i = 0; i != int(_report.artists.size()); ++i) {
+			const auto &row = _report.artists[i];
+			const auto done = crl::guard(this, [=](ArtistInfo info) {
+				load(true, i, info.avatarUrl);
+			});
+			const auto it = known.find(row.trackId);
+			const auto seed = (it != known.end()) ? it->second : Track();
+			if (row.trackId.startsWith(u"yt:"_q)) {
+				if (seed.artistId.startsWith(u"yt:"_q) && TrackArtistNames(seed).size() == 1) {
+					LoadYouTubeMusicArtistInfo(seed.artistId, done);
+				} else {
+					ResolveYouTubeMusicArtist(row.name, done);
+				}
+			} else if (row.trackId.toULongLong()) {
+				ResolveTrackArtist(seed, row.name, done);
+			}
+		}
+	}
+
+	[[nodiscard]] QSize mascotSize() const {
+		const auto side = style::ConvertScale(200);
+		return QSize(side, side);
+	}
+
+	void loadMascots() {
+		if (_loading || !_mascots.empty()) return;
+		_loading = true;
+		_controller->session().api().request(MTPmessages_GetStickerSet(
+			MTP_inputStickerSetShortName(MTP_string(u"mokoru"_q)), MTP_int(0)
+		)).done(crl::guard(this, [=](const MTPmessages_StickerSet &set) {
+			_loading = false;
+			auto &data = _controller->session().data();
+			set.match([&](const MTPDmessages_stickerSet &pack) {
+				for (const auto &raw : pack.vdocuments().v) {
+					const auto doc = data.processDocument(raw);
+					if (!doc->sticker()) continue;
+					const auto slot = _mascots.size();
+					_mascots.emplace_back();
+					_entities.emplace_back();
+					const auto media = doc->createMediaView();
+					media->checkStickerLarge();
+					rpl::single() | rpl::then(
+						_controller->session().downloaderTaskFinished()
+					) | rpl::filter([=] {
+						return media->loaded();
+					}) | rpl::take(1) | rpl::on_next([=] {
+						if (!media->owner()->sticker()) return;
+						const auto info = media->owner()->sticker();
+						if (info->isLottie() || info->isWebm()) {
+							using Kind = Media::Encode::AnimatedEntity::Kind;
+							auto &entity = _entities[slot];
+							entity.kind = info->isWebm() ? Kind::Webm : Kind::Lottie;
+							entity.bytes = media->bytes();
+							if (entity.bytes.isEmpty()) {
+								auto file = QFile(media->owner()->filepath(true));
+								if (file.open(QIODevice::ReadOnly)) entity.bytes = file.readAll();
+							}
+						}
+						auto &player = _mascots[slot];
+						player = MusicStickerPlayer(media.get(), mascotSize());
+						player->setRepaintCallback(crl::guard(this, [=] { update(_card); }));
+						update(_card);
+					}, lifetime());
+					if (_mascots.size() == 5) break;
+				}
+			}, [](const auto &) {});
+			update(_card);
+		})).fail(crl::guard(this, [=] { _loading = false; })).send();
+	}
+
+	[[nodiscard]] QString duration(qint64 ms) const {
+		const auto seconds = ms / 1000;
+		return (seconds >= 3600)
+			? PlaylistText("%1 ч %2 мин").arg(seconds / 3600).arg(seconds / 60 % 60)
+			: PlaylistText("%1 мин %2 с").arg(seconds / 60).arg(seconds % 60);
+	}
+
+	using Music = Media::Encode::MusicTrack;
+
+	[[nodiscard]] Music soundtrack(const Track &track) const {
+		if (track.id.isEmpty()) return {};
+		if (IsTelegramTrack(track)) {
+			const auto item = TrackMessage(track);
+			if (!item || !item->allowsForward() || !item->media()) return {};
+			const auto doc = item->media()->document();
+			if (!doc || doc->forbidsFileSave() || !doc->isSong()) return {};
+			return { .path = doc->filepath(true), .bytes = doc->createMediaView()->bytes() };
+		}
+		const auto numeric = track.id.toULongLong() > 0;
+		const auto youtube = track.id.startsWith(u"yt:"_q);
+		if (!numeric && !youtube) return {};
+		const auto doc = _controller->session().data().document(
+			DocumentId(DocumentIdForTrack(track.id)));
+		if (const auto path = doc->filepath(true); !path.isEmpty()) {
+			return { .path = path };
+		}
+		// After a restart a cached song may no longer have a document in memory.
+		const auto key = youtube ? track.id.mid(3) : track.id;
+		if (key.isEmpty() || !std::ranges::all_of(key, [](QChar c) {
+			return c.isLetterOrNumber() || c == '-' || c == '_';
+		})) return {};
+		const auto filters = youtube
+			? QStringList{ u"yt-v-"_q + key + u".*"_q }
+			: QStringList{ key + u".*"_q, u"yt-"_q + key + u".*"_q };
+		const auto files = QDir(CacheDir()).entryInfoList(
+			filters, QDir::Files | QDir::NoSymLinks, QDir::Time);
+		for (const auto &file : files) {
+			const auto ext = file.suffix();
+			if (file.size() && (ext == u"mp3" || ext == u"m4a"
+				|| ext == u"webm" || ext == u"opus" || ext == u"ogg")) {
+				return { .path = file.absoluteFilePath() };
+			}
+		}
+		return {};
+	}
+
+	void chooseAudio(Export mode) {
+		if (_pages.empty() || _overview || _exporting) return;
+		pause(true);
+		_musicMenu = base::make_unique_q<Ui::PopupMenu>(this);
+		const auto current = PlayingTrack();
+		const auto add = [&](const Track &track, const QString &name) {
+			const auto audio = soundtrack(track);
+			if (audio.empty()) return;
+			_musicMenu->addAction(name, crl::guard(this, [=] { chooseDestination(mode, audio); }));
+		};
+		if (!current.title.isEmpty()) {
+			add(current, PlaylistText("Сейчас играет · %1").arg(current.title));
+		}
+		for (const auto &rank : _report.tracks) {
+			if (rank.trackId == current.id) continue;
+			auto track = Track();
+			track.id = rank.trackId;
+			add(track, rank.artist.isEmpty() ? rank.name : rank.name + u" · "_q + rank.artist);
+		}
+		_musicMenu->addAction(PlaylistText("Выбрать аудиофайл"), crl::guard(this, [=] {
+			FileDialog::GetOpenPath(this, PlaylistText("Выберите музыку для сторис"),
+				PlaylistText("Музыка (*.mp3 *.m4a *.aac *.wav *.ogg *.flac *.opus *.webm);;")
+					+ FileDialog::AllFilesFilter(),
+				crl::guard(this, [=](FileDialog::OpenResult &&result) {
+					if (!result.paths.isEmpty()) chooseDestination(mode, { .path = result.paths.front() });
+				}));
+		}));
+		const auto anchor = (mode == Export::Share) ? _share : _download;
+		_musicMenu->popup(anchor->mapToGlobal(QPoint()));
+	}
+
+	// Only value data is used on the encoder thread.
+	struct Story {
+		Page page;
+		QString period;
+		WrappedReport report;
+		QFont font = st::semiboldFont->f;
+		QColor ink = st::videoPlayIconFg->c;
+		QColor background = st::imageBg->c;
+		Photos photos;
+		QImage frame;
+		QString brand = PlaylistText("mokaWrapped");
+		QString plays = PlaylistText("Прослушиваний");
+		QString days = PlaylistText("Дней с музыкой");
+		QString unique = PlaylistText("Разных треков");
+		QString tracks = PlaylistText("Топ треков");
+		QString artists = PlaylistText("Топ исполнителей");
+		QString summary = PlaylistText("Мои итоги");
+		QString time = PlaylistText("Время с музыкой");
+		QString hours = PlaylistText("%1 ч %2 мин");
+		QString minutes = PlaylistText("%1 мин %2 с");
+
+		// Coordinates in the 360 x 640 story canvas, shared with the encoder.
+		[[nodiscard]] QRectF mascot() const {
+			return { 184, 26, 48, 48 };
+		}
+	};
+
+	[[nodiscard]] Story snapshot(Page page, bool playing) const {
+		auto result = Story{ page, _period, _report };
+		result.photos = _photos;
+		if (!_mascots.empty()) {
+			const auto player = _mascots[int(result.page) % _mascots.size()].get();
+			if (player && player->ready()) {
+				result.frame = player->frame(mascotSize(), Qt::transparent,
+					false, crl::now(), !playing).image;
+				if (playing && !result.frame.isNull()) player->markFrameShown();
+			}
+		}
+		return result;
+	}
+
+	void chooseDestination(Export mode, Music audio) {
+		if (mode == Export::Share) return encode(mode, std::move(audio), {});
+		const auto folder = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+		const auto name = u"mokaWrapped-"_q + _period;
+		if (mode == Export::Separate) {
+			FileDialog::GetFolder(this, PlaylistText("Куда сохранить сторис?"), folder,
+				crl::guard(this, [=](QString &&path) {
+					if (!path.isEmpty()) encode(mode, audio, QDir(path).filePath(name));
+				}));
+			return;
+		}
+		const auto suffix = (mode == Export::Current)
+			? u"-%1.mp4"_q.arg(_index + 1, 2, 10, QChar('0')) : u".mp4"_q;
+		FileDialog::GetWritePath(this, PlaylistText("Сохранить сторис"),
+			PlaylistText("Видео MP4 (*.mp4)"), QDir(folder).filePath(name + suffix),
+			crl::guard(this, [=](QString &&path) {
+				if (path.isEmpty()) return;
+				if (!path.endsWith(u".mp4", Qt::CaseInsensitive)) {
+					path += u".mp4"_q;
+					if (QFileInfo::exists(path)) {
+						showStatus(PlaylistText("Не удалось сохранить файл"));
+						return;
+					}
+				}
+				encode(mode, audio, path);
+			}));
+	}
+
+	void showStatus(const QString &text) {
+		_note->setText(text);
+		resizeToWidth(width());
+	}
+
+	struct Scene {
+		Story story;
+		Media::Encode::AnimatedEntity mascot;
+	};
+
+	[[nodiscard]] Scene scene(Page page) const {
+		auto result = Scene{ snapshot(page, false), {} };
+		auto &story = result.story;
+		if (!_entities.empty()) {
+			auto &entity = result.mascot;
+			entity = _entities[int(page) % _entities.size()];
+			if (!entity.bytes.isEmpty()) {
+				const auto rect = story.mascot();
+				entity.geometry = QRectF(rect.topLeft() * 2, rect.size() * 2);
+				story.frame = {};
+			}
+		}
+		story.frame = story.frame.copy();
+		return result;
+	}
+
+	[[nodiscard]] static QByteArray renderVideo(
+			const std::vector<Scene> &scenes,
+			int first,
+			int count,
+			const Music &audio,
+			Fn<bool(double)> progress) {
+		const auto size = QSize(kWidth * 2, kHeight * 2);
+		auto source = Media::Encode::StillSource{
+			.base = QImage(size, QImage::Format_ARGB32_Premultiplied),
+			.duration = kDuration * count,
+			.fps = 30.,
+			.music = { audio },
+		};
+		auto layers = std::vector<Media::Encode::Layer>();
+		for (auto i = 0; i != count; ++i) {
+			// Keep the slot even when the mascot is a static frame.
+			layers.emplace_back(scenes[first + i].mascot);
+		}
+		return Media::Encode::RunAnimated(std::move(source), std::move(layers),
+			[&](QPainter &p, crl::time ms) {
+				const auto &story = scenes[first + ms / kDuration].story;
+				drawStory(p, size, story, (ms % kDuration) / 1000.);
+			}, std::move(progress), kDuration).bytes;
+	}
+
+	enum class Failure { None, Encode, Write };
+
+	void encode(Export mode, Music audio, QString path) {
+		if (_exporting || _overview || _pages.empty() || audio.empty()) return;
+		pause(true);
+		auto scenes = std::vector<Scene>();
+		if (mode == Export::Share || mode == Export::Current) {
+			scenes.push_back(scene(_pages[_index]));
+		} else {
+			for (const auto page : _pages) scenes.push_back(scene(page));
+		}
+		audio.loop = true;
+		const auto cancelled = _exporting = std::make_shared<std::atomic<bool>>(false);
+		const auto progress = crl::guard(this, [=](int value) {
+			if (_exporting == cancelled) {
+				_share->setText(rpl::single(PlaylistText("Создаю видео… %1%").arg(value)));
+			}
+		});
+		const auto done = crl::guard(this, [=](Failure error, QString saved, QByteArray bytes) {
+			if (_exporting != cancelled) return;
+			_exporting.reset();
+			resetActions();
+			if (error == Failure::Write) {
+				showStatus(PlaylistText("Не удалось сохранить файл"));
+			} else if (error == Failure::Encode) {
+				showStatus(PlaylistText("Не удалось создать видео со звуком. Выберите другой трек."));
+			} else if (mode == Export::Share) {
+				if (isVisible()) sendVideo(std::move(bytes));
+			} else {
+				showStatus(PlaylistText("Сохранено: ") + saved);
+			}
+		});
+		_download->setText(rpl::single(PlaylistText("Отмена")));
+		progress(0);
+		crl::async([scenes = std::move(scenes), audio = std::move(audio),
+				mode, path, cancelled, progress, done] {
+			const auto finish = [&](Failure error, QString saved = {}, QByteArray data = {}) {
+				crl::on_main([done, error, saved, data = std::move(data)]() mutable {
+					done(error, saved, std::move(data));
+				});
+			};
+			const auto separate = mode == Export::Separate;
+			const auto files = separate ? int(scenes.size()) : 1;
+			auto staging = std::unique_ptr<QTemporaryDir>();
+			if (separate) {
+				staging = std::make_unique<QTemporaryDir>(path + u"-XXXXXX"_q);
+				if (!staging->isValid()) return finish(Failure::Write);
+			}
+			auto last = 0;
+			for (auto i = 0; i != files; ++i) {
+				if (cancelled->load()) return;
+				auto bytes = renderVideo(scenes, i, separate ? 1 : int(scenes.size()), audio,
+					[&](double fraction) {
+						const auto value = int((i + fraction) * 100 / files);
+						if (value >= last + 5) {
+							last = value;
+							crl::on_main([=] { progress(value); });
+						}
+						return !cancelled->load();
+					});
+				if (cancelled->load()) return;
+				if (bytes.isEmpty()) return finish(Failure::Encode);
+				if (mode == Export::Share) {
+					return finish(Failure::None, {}, std::move(bytes));
+				}
+				const auto filePath = separate
+					? staging->filePath(u"mokaWrapped-%1.mp4"_q.arg(i + 1, 2, 10, QChar('0')))
+					: path;
+				auto file = QSaveFile(filePath);
+				if (!file.open(QIODevice::WriteOnly)
+					|| file.write(bytes) != bytes.size()
+					|| cancelled->load()
+					|| !file.commit()) {
+					return finish(Failure::Write);
+				}
+			}
+			if (!separate) return finish(Failure::None, path);
+			if (cancelled->load()) return;
+			auto target = path;
+			for (auto n = 2; QFileInfo::exists(target); ++n) {
+				target = path + u" (%1)"_q.arg(n);
+			}
+			if (!QDir().rename(staging->path(), target)) return finish(Failure::Write);
+			staging->setAutoRemove(false);
+			finish(Failure::None, target);
+		});
+	}
+
+	void resetActions() {
+		_share->setText(rpl::single(PlaylistText("Поделиться в Telegram")));
+		_download->setText(rpl::single(PlaylistText("Скачать")));
+	}
+
+	void sendVideo(QByteArray bytes) {
+		const auto path = Media::Encode::TempFileTemplate(u"mp4"_q);
+		if (!bytes.isEmpty() && !path.isEmpty()) {
+			auto file = std::make_shared<QTemporaryFile>(path);
+			if (file->open() && file->write(bytes) == bytes.size() && file->flush()) {
+				file->close();
+				const auto controller = _controller;
+				const auto dismiss = _dismiss;
+				Window::ShowChooseRecipientBox(controller, [=](not_null<Data::Thread*> thread) {
+					if (!controller->content()->sendPaths(thread, { file->fileName() })) return false;
+					// Telegram reads the file again after confirmation. Its private
+					// transcode directory already has stale-file cleanup.
+					file->setAutoRemove(false);
+					dismiss();
+					return true;
+				}, rpl::single(PlaylistText("Поделиться видео")));
+				return;
+			}
+		}
+		_note->setText(PlaylistText("Не удалось создать видео со звуком. Выберите другой трек."));
+		resizeToWidth(width());
+	}
+
+	void cancelExport() {
+		if (!_exporting) return;
+		_exporting->store(true);
+		_exporting.reset();
+		resetActions();
+	}
+
+	static void drawStory(QPainter &p, QSize size, const Story &story, double t) {
+		const auto page = story.page;
+		const auto &report = story.report;
+		const auto duration = [&](qint64 ms) {
+			const auto seconds = ms / 1000;
+			return (seconds >= 3600)
+				? story.hours.arg(seconds / 3600).arg(seconds / 60 % 60)
+				: story.minutes.arg(seconds / 60).arg(seconds % 60);
+		};
+		const auto ease = [&](double delay) {
+			const auto d = std::clamp((t - delay) / .64, 0., 1.);
+			return 1. - (1. - d) * (1. - d) * (1. - d);
+		};
+		const auto intro = ease(0.);
+		const auto ink = story.ink;
+		const auto bg = story.background;
+		const auto secondary = anim::color(bg, ink, .76);
+		p.setRenderHint(QPainter::Antialiasing);
+		p.setRenderHint(QPainter::SmoothPixmapTransform);
+		p.scale(size.width() / double(kWidth), size.height() / double(kHeight));
+		p.fillRect(0, 0, kWidth, kHeight, bg);
+		const auto text = [&](QRect rect, QString value, int fontSize, QColor color,
+				Qt::Alignment alignment = Qt::AlignHCenter) {
+			auto font = story.font;
+			font.setWeight(fontSize >= 26 ? QFont::Black : QFont::DemiBold);
+			font.setPixelSize(fontSize);
+			while (fontSize > 14 && QFontMetrics(font).horizontalAdvance(value) > rect.width()) {
+				font.setPixelSize(--fontSize);
+			}
+			p.setFont(font);
+			p.setPen(color);
+			p.drawText(rect, alignment | Qt::AlignVCenter,
+				QFontMetrics(font).elidedText(value, Qt::ElideRight, rect.width()));
+		};
+		const auto photo = [&](const QImage &image, QRectF target, bool round) {
+			if (image.isNull()) return;
+			const auto side = std::min(image.width(), image.height());
+			const auto crop = QRectF((image.width() - side) / 2.,
+				(image.height() - side) / 2., side, side);
+			p.save();
+			if (round) {
+				auto path = QPainterPath();
+				path.addEllipse(target);
+				p.setClipPath(path, Qt::IntersectClip);
+			}
+			p.drawImage(target, image, crop);
+			p.restore();
+		};
+		const auto collage = [&](double y, double side) {
+			auto images = std::array<const QImage*, 5>();
+			auto count = 0;
+			for (const auto &image : story.photos.covers) {
+				if (!image.isNull()) images[count++] = &image;
+			}
+			for (auto i = count - 1; i >= 0; --i) {
+				const auto offset = (i % 2 ? -1 : 1) * ((i + 1) / 2);
+				const auto progress = ease(.06 * i);
+				const auto size = side * (1. - .15 * std::abs(offset));
+				p.save();
+				p.translate(180. + offset * side * (count > 3 ? .39 : .56) * progress
+					+ (count % 2 ? 0. : side * .17), y + std::abs(offset) * side * .08);
+				p.rotate(offset * 12. * progress - 4.);
+				const auto target = QRectF(-size / 2., -size / 2., size, size);
+				p.fillRect(target.adjusted(-2, -2, 2, 2), ink);
+				photo(*images[i], target, false);
+				p.restore();
+			}
+			return count;
+		};
+		const auto ranking = page == Page::Tracks || page == Page::Artists;
+		if (!story.frame.isNull()) p.drawImage(story.mascot(), story.frame);
+		text({ 22, 30, 158, 38 }, story.brand, 19, ink, Qt::AlignLeft);
+		text({ 236, 30, 102, 38 }, story.period, 16, ink, Qt::AlignRight);
+		const auto metric = [&](int x, int y, const QString &label, int value) {
+			text({ x, y, 150, 58 }, QString::number(qRound(value * intro)), 46, ink, Qt::AlignLeft);
+			text({ x, y + 58, 150, 25 }, label, 15, secondary, Qt::AlignLeft);
+		};
+		if (ranking) {
+			const auto tracks = page == Page::Tracks;
+			const auto &rows = tracks ? report.tracks : report.artists;
+			const auto &images = tracks ? story.photos.covers : story.photos.portraits;
+			text({ 22, 82, 316, 48 }, tracks ? story.tracks : story.artists, 34, ink, Qt::AlignLeft);
+			for (auto i = 0; i != int(rows.size()); ++i) {
+				const auto &row = rows[i];
+				const auto progress = ease(.08 + i * .1);
+				const auto y = i ? 308 + (i - 1) * 78 : 150;
+				const auto h = i ? 56 : 132;
+				const auto hasPhoto = !images[i].isNull();
+				p.save();
+				p.setOpacity(progress);
+				p.translate(0., 18. * (1. - progress));
+				if (!i) {
+					const auto x = hasPhoto ? 168 : 22;
+					photo(images[i], QRectF(22, y, h, h), !tracks);
+					text({ x, y, 338 - x, 38 }, u"#1"_q, 28, secondary, Qt::AlignLeft);
+					text({ x, y + 40, 338 - x, 42 }, row.name, 32, ink, Qt::AlignLeft);
+					if (!row.artist.isEmpty()) {
+						text({ x, y + 82, 338 - x, 22 }, row.artist, 15, secondary, Qt::AlignLeft);
+					}
+					text({ x, y + 108, 338 - x, 24 }, QString::number(row.plays)
+						+ u" · "_q + story.plays, 15, secondary, Qt::AlignLeft);
+				} else {
+					text({ 20, y, 28, h }, QString::number(i + 1), 22, secondary, Qt::AlignLeft);
+					photo(images[i], QRectF(50, y, h, h), !tracks);
+					const auto x = hasPhoto ? 118 : 50;
+					const auto extra = !row.artist.isEmpty();
+					text({ x, y, 280 - x, extra ? 32 : h }, row.name, 20, ink, Qt::AlignLeft);
+					if (extra) text({ x, y + 32, 280 - x, 22 }, row.artist, 14, secondary, Qt::AlignLeft);
+					text({ 284, y, 54, h }, QString::number(row.plays), 18, ink, Qt::AlignRight);
+				}
+				p.restore();
+			}
+		} else if (page == Page::Summary) {
+			if (!collage(148, 112)) {
+				text({ 22, 110, 316, 52 }, story.summary, 38, ink, Qt::AlignLeft);
+			}
+			text({ 22, 232, 316, 74 }, duration(report.listenedMs), 56, ink, Qt::AlignLeft);
+			metric(22, 316, story.plays, report.plays);
+			metric(188, 316, story.days, report.days);
+			const auto best = [&](int y, const QString &label, const std::vector<WrappedRank> &rows) {
+				if (rows.empty()) return;
+				const auto artist = &rows == &report.artists;
+				const auto &image = artist ? story.photos.portraits[0] : story.photos.covers[0];
+				const auto x = image.isNull() ? 22 : 106;
+				photo(image, QRectF(22, y, 70, 70), artist);
+				text({ x, y, 338 - x, 24 }, label, 15, secondary, Qt::AlignLeft);
+				text({ x, y + 24, 338 - x, 46 }, rows.front().name, 32, ink, Qt::AlignLeft);
+			};
+			best(432, story.tracks, report.tracks);
+			best(524, story.artists, report.artists);
+		} else if (page == Page::Time) {
+			const auto y = collage(397, 238) ? 96 : 230;
+			text({ 20, y, 320, 36 }, story.time, 22, secondary);
+			text({ 16, y + 36, 328, 94 }, duration(qRound64(report.listenedMs * intro)), 74, ink);
+			if (!report.tracks.empty()) {
+				text({ 22, 554, 316, 34 }, report.tracks.front().name, 23, ink);
+				text({ 22, 588, 316, 24 }, report.tracks.front().artist, 16, secondary);
+			}
+		} else {
+			const auto y = collage(394, 140) ? 94 : 170;
+			text({ 20, y, 320, 138 }, QString::number(qRound(report.plays * intro)), 116, ink);
+			text({ 20, y + 138, 320, 38 }, story.plays, 25, secondary);
+			metric(22, 510, story.unique, report.uniqueTracks);
+			metric(188, 510, story.days, report.days);
+		}
+	}
+
+	base::unique_qptr<Ui::PopupMenu> _saveMenu;
+	base::unique_qptr<Ui::PopupMenu> _musicMenu;
+	std::shared_ptr<std::atomic<bool>> _exporting;
+	std::vector<Media::Encode::AnimatedEntity> _entities;
+	const not_null<Window::SessionController*> _controller;
+	const not_null<Ui::ScrollArea*> _viewport;
+	const Fn<void()> _dismiss;
+	bool _overview = false;
+	std::array<MusicChoiceChip*, 2> _modes = {};
+	QRect _content;
+	const std::array<QString, 4> _labels = {
+		PlaylistText("Время с музыкой"), PlaylistText("Прослушиваний"),
+		PlaylistText("Разных треков"), PlaylistText("Дней с музыкой"),
+	};
+	std::array<QString, 4> _values;
+	const QDate _today = QDate::currentDate();
+	std::array<MusicChoiceChip*, 4> _periods = {};
+	Ui::RoundButton * const _download = Ui::CreateChild<Ui::RoundButton>(this,
+		rpl::single(PlaylistText("Скачать")), BoxParts::PillLight());
+	Ui::RoundButton * const _share = Ui::CreateChild<Ui::RoundButton>(this,
+		rpl::single(PlaylistText("Поделиться в Telegram")), BoxParts::PillActive());
+	Ui::FlatLabel * const _note = Ui::CreateChild<Ui::FlatLabel>(this, QString(), st::boxDividerLabel);
+	int _selected = 0;
+	QString _period;
+	WrappedReport _report;
+	std::vector<Page> _pages;
+	int _index = 0;
+	QRect _card;
+	QTimer _timer;
+	crl::time _last = 0;
+	crl::time _elapsed = 0;
+	bool _paused = true;
+	bool _loading = false;
+	std::vector<std::shared_ptr<HistoryView::StickerPlayer>> _mascots;
 };
 
 class HomeDiscographyBar final : public Ui::RpWidget {
@@ -5745,6 +9504,35 @@ protected:
 	int resizeGetHeight(int newWidth) override {
 		const auto s = [](int value) { return style::ConvertScale(value); };
 		const auto rowHeight = s(44);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto metrics = RustPlayerView::HomeDiscographyMetrics{
+			.width = newWidth,
+			.toggleNaturalWidth = _toggle ? _toggle->naturalWidth() : 0,
+			.rowHeight = rowHeight,
+			.titleGap = s(8),
+			.chipHeight = s(40),
+			.chipGap = s(kHomeCardGap),
+			.chipWidths = {
+				_filters[0]->naturalWidth(),
+				_filters[1]->naturalWidth(),
+				_filters[2]->naturalWidth(),
+			},
+		};
+		auto layout = RustPlayerView::HomeDiscographyLayout{};
+		RustPlayerView::mokagram_home_discography_layout(metrics, layout);
+		_title->resizeToWidth(layout.titleWidth);
+		_title->moveToLeft(0, (rowHeight - _title->height()) / 2, newWidth);
+		if (_toggle) {
+			_toggle->resizeToWidth(layout.toggleWidth);
+			_toggle->moveToRight(0, (rowHeight - _toggle->height()) / 2, newWidth);
+		}
+		for (auto i = 0; i != int(_filters.size()); ++i) {
+			const auto &rect = layout.chips[i];
+			_filters[i]->resize(rect.width, rect.height);
+			_filters[i]->moveToLeft(rect.x, rect.y, newWidth);
+		}
+		return layout.height;
+#else
 		const auto toggleWidth = _toggle
 			? std::min(_toggle->naturalWidth(), newWidth / 2)
 			: 0;
@@ -5769,6 +9557,7 @@ protected:
 			x += width + gap;
 		}
 		return y + chipHeight;
+#endif
 	}
 
 private:
@@ -5803,7 +9592,22 @@ protected:
 	}
 
 	void mouseReleaseEvent(QMouseEvent *event) override {
-		if (event->button() == Qt::LeftButton && !targetRect().contains(event->pos())) {
+		if (event->button() != Qt::LeftButton) {
+			return;
+		}
+		const auto pointer = event->pos();
+		const auto target = previewGeometry().target;
+		const auto outside = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (UsesRustPlayerView(this)) {
+				return RustPlayerView::mokagram_home_cover_preview_outside(
+					{ target.x(), target.y(), target.width(), target.height() },
+					{ pointer.x(), pointer.y() });
+			}
+#endif
+			return !target.contains(pointer);
+		}();
+		if (outside) {
 			closePreview();
 		}
 	}
@@ -5821,34 +9625,72 @@ protected:
 		auto hq = PainterHighQualityEnabler(p);
 		const auto progress = _animation.value(_closing ? 0. : 1.);
 		p.fillRect(rect(), QColor(0, 0, 0, int(210 * progress)));
-		const auto target = targetRect();
+		const auto layout = previewGeometry();
 		const auto start = QRectF(_source);
+		// Keep the host compiler's floating-point contraction for the animation.
 		const auto current = QRectF(
-			start.x() + (target.x() - start.x()) * progress,
-			start.y() + (target.y() - start.y()) * progress,
-			start.width() + (target.width() - start.width()) * progress,
-			start.height() + (target.height() - start.height()) * progress);
+			start.x() + layout.movement.x() * progress,
+			start.y() + layout.movement.y() * progress,
+			start.width() + layout.movement.width() * progress,
+			start.height() + layout.movement.height() * progress);
 		p.setOpacity(progress);
 		p.setRenderHint(QPainter::SmoothPixmapTransform);
 		p.drawImage(current, _image);
 		p.setFont(st::semiboldFont);
 		p.setPen(Qt::white);
-		p.drawText(QRectF(target.left(), target.bottom() + style::ConvertScale(12),
-			target.width(), style::ConvertScale(32)), Qt::AlignCenter,
+		DrawMusicLabel(this, p, layout.label, Qt::AlignCenter,
 			QString::fromUtf8(Mokagram::Lang::Tr("Закрыть")));
 	}
 
 private:
-	[[nodiscard]] QRectF targetRect() const {
+	struct PreviewGeometry {
+		QRectF target, label, movement;
+	};
+
+	[[nodiscard]] PreviewGeometry previewGeometry() const {
 		const auto s = [](int v) { return style::ConvertScale(v); };
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			auto geometry = RustPlayerView::HomeCoverPreviewGeometry{};
+			RustPlayerView::mokagram_home_cover_preview_geometry(
+				{ width(), height() },
+				{ _source.x(), _source.y(), _source.width(), _source.height() },
+				{ s(48), s(100), s(600), s(40), s(12), s(32) },
+				geometry);
+			const auto box = [](const RustPlayerView::Selection &r) {
+				return QRectF(r.x, r.y, r.width, r.height);
+			};
+			return { box(geometry.target), box(geometry.label), box(geometry.movement) };
+		}
+#endif
 		const auto side = std::max(std::min({ width() - s(48), height() - s(100), s(600) }), 0);
-		return QRectF((width() - side) / 2., (height() - side - s(40)) / 2., side, side);
+		const auto target = QRectF(
+			(width() - side) / 2., (height() - side - s(40)) / 2., side, side);
+		const auto start = QRectF(_source);
+		return {
+			target,
+			QRectF(target.left(), target.bottom() + s(12), target.width(), s(32)),
+			QRectF(target.x() - start.x(), target.y() - start.y(),
+				target.width() - start.width(), target.height() - start.height()),
+		};
 	}
 
 	void closePreview() {
-		if (_closing) return;
+		using Close = RustPlayerView::HomeCoverPreviewClose;
+		const auto skipAnimation = !_closing && PowerSaving::On(PowerSaving::kAnimations);
+		const auto close = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (UsesRustPlayerView(this)) {
+				return RustPlayerView::mokagram_home_cover_preview_close(_closing, skipAnimation);
+			}
+#endif
+			return _closing ? Close::Keep : skipAnimation ? Close::Delete : Close::Animate;
+		}();
+		if (close == Close::Keep) {
+			return;
+		}
 		_closing = true;
-		if (PowerSaving::On(PowerSaving::kAnimations)) {
+		if (close == Close::Delete) {
 			deleteLater();
 			return;
 		}
@@ -5879,9 +9721,17 @@ public:
 protected:
 	int resizeGetHeight(int newWidth) override {
 		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto wrapInset = s(BoxParts::kOuterSide + 16);
+		const auto wrapWidth = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (UsesRustPlayerView(this)) {
+				return RustPlayerView::mokagram_home_retry_wrap_width(newWidth, wrapInset);
+			}
+#endif
+			return std::max(newWidth - 2 * wrapInset, 1);
+		}();
 		const auto text = QFontMetrics(st::normalFont->f).boundingRect(
-			QRect(0, 0, std::max(newWidth - 2 * s(BoxParts::kOuterSide + 16), 1), s(1000)),
-			Qt::TextWordWrap, _message);
+			QRect(0, 0, wrapWidth, s(1000)), Qt::TextWordWrap, _message);
 		return text.height() + s(64);
 	}
 
@@ -5890,16 +9740,31 @@ protected:
 		const auto s = [](int v) { return style::ConvertScale(v); };
 		auto hq = PainterHighQualityEnabler(p);
 		const auto side = s(BoxParts::kOuterSide);
-		const auto body = rect().adjusted(side, 0, -side, -s(8));
-		PaintHomeSurface(p, body, isOver() ? 1. : 0., isDown(), hasFocus());
-		const auto text = body.marginsRemoved(QMargins(s(16), s(12), s(16), s(8)));
+		auto body = QRect();
+		auto message = QRect();
+		auto action = QRect();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			auto layout = RustPlayerView::HomeRetryLayout{};
+			RustPlayerView::mokagram_home_retry_layout(
+				{ width(), height() }, { side, s(8), s(16), s(12), s(8), s(36), s(32) }, layout);
+			body = ViewRect(layout.body);
+			message = ViewRect(layout.message);
+			action = ViewRect(layout.action);
+		} else
+#endif
+		{
+			body = rect().adjusted(side, 0, -side, -s(8));
+			const auto text = body.marginsRemoved(QMargins(s(16), s(12), s(16), s(8)));
+			message = text.adjusted(0, 0, 0, -s(36));
+			action = QRect(text.left(), text.bottom() - s(32) + 1, text.width(), s(32));
+		}
+		PaintHomeSurface(this, p, body, isOver() ? 1. : 0., isDown(), hasFocus());
 		p.setFont(st::normalFont);
 		p.setPen(st::windowFg);
-		p.drawText(text.adjusted(0, 0, 0, -s(36)),
-			Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, _message);
+		DrawMusicLabel(this, p, message, Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, _message);
 		p.setFont(st::semiboldFont);
-		p.drawText(QRect(text.left(), text.bottom() - s(32) + 1, text.width(), s(32)),
-			Qt::AlignLeft | Qt::AlignVCenter, PlaylistText("Попробовать снова"));
+		DrawMusicLabel(this, p, action, Qt::AlignLeft | Qt::AlignVCenter, PlaylistText("Попробовать снова"));
 	}
 
 private:
@@ -5931,6 +9796,13 @@ public:
 
 protected:
 	int resizeGetHeight(int newWidth) override {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustPlayerView(this)) {
+			return (_layout == HomeLoadingLayout::TrackList)
+				? rustTrackPlan(newWidth).height
+				: rustShelfPlan(newWidth).height;
+		}
+#endif
 		const auto s = [](int v) { return style::ConvertScale(v); };
 		if (_layout == HomeLoadingLayout::TrackList) {
 			return s(56) + kTrackPlaceholders * s(kGroupedTrackHeight);
@@ -5943,21 +9815,23 @@ protected:
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
 		const auto s = [](int v) { return style::ConvertScale(v); };
-		const auto side = s(BoxParts::kOuterSide);
-		const auto available = std::max(width() - 2 * side, 1);
 		const auto &dirty = e->region();
-		const auto text = QRect(side, 0, available, s(24));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto rust = UsesRustPlayerView(this);
+#else
+		const auto rust = false;
+#endif
+		const auto [text, bar] = headerRects(rust);
 		if (dirty.intersects(text)) {
 			p.setFont(st::normalFont);
 			p.setPen(MusicSecondaryColor());
-			p.drawText(text, Qt::AlignVCenter | Qt::AlignLeft,
-				st::normalFont->elided(_text, available));
+			DrawMusicLabel(this, p, text, Qt::AlignVCenter | Qt::AlignLeft,
+				st::normalFont->elided(_text, text.width()));
 		}
-		const auto bar = progressBarRect();
 		p.setPen(Qt::NoPen);
 		if (dirty.intersects(bar)) {
 			p.setBrush(st::windowBgOver);
-			p.drawRoundedRect(bar, s(2), s(2));
+			PaintMusicRoundedRect(this, p, bar, s(2));
 			// Сегмент въезжает слева и уезжает вправо за край полоски, поэтому на
 			// стыке цикла нет скачка в начало.
 			const auto segment = bar.width() * 0.3;
@@ -5970,17 +9844,28 @@ protected:
 			clip.addRoundedRect(bar, s(2), s(2));
 			p.setClipPath(clip);
 			p.setBrush(st::windowActiveTextFg);
-			p.drawRoundedRect(QRectF(x, bar.top(), segment, bar.height()), s(2), s(2));
+			PaintMusicRoundedRect(this, p, QRectF(x, bar.top(), segment, bar.height()), s(2));
 			p.restore();
 		}
 		const auto cardsTop = s(56);
 		if (e->rect().bottom() < cardsTop) {
 			return;
 		}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (rust) {
+			if (_layout == HomeLoadingLayout::TrackList) {
+				paintRustTrackPlaceholders(p, dirty);
+			} else {
+				paintRustShelfPlaceholders(p, dirty);
+			}
+			return;
+		}
+#endif
 		if (_layout == HomeLoadingLayout::TrackList) {
 			paintTrackPlaceholders(p, dirty, cardsTop);
 			return;
 		}
+		const auto side = s(BoxParts::kOuterSide);
 		const auto cardWidth = HomeShelfCardWidth(width());
 		const auto cardHeight = cardWidth + s(kHomeCardDetailsHeight);
 		const auto step = cardWidth + s(kHomeCardGap);
@@ -5993,19 +9878,88 @@ protected:
 				continue;
 			}
 			p.setBrush(MusicCardColor());
-			p.drawRoundedRect(card, radius, radius);
+			PaintMusicRoundedRect(this, p, card, radius);
 			p.setBrush(st::windowBgOver);
-			p.drawRoundedRect(art.translated(card.topLeft()), coverRadius, coverRadius);
+			PaintMusicRoundedRect(this, p, art.translated(card.topLeft()), coverRadius);
 			const auto textLeft = left + art.left();
-			p.drawRoundedRect(QRect(textLeft, cardsTop + cardWidth + s(4),
-				art.width() * 3 / 4, s(10)), s(5), s(5));
-			p.drawRoundedRect(QRect(textLeft, cardsTop + cardWidth + s(28),
-				art.width() / 2, s(8)), s(4), s(4));
+			PaintMusicRoundedRect(this, p, QRect(textLeft, cardsTop + cardWidth + s(4),
+				art.width() * 3 / 4, s(10)), s(5));
+			PaintMusicRoundedRect(this, p, QRect(textLeft, cardsTop + cardWidth + s(28),
+				art.width() / 2, s(8)), s(4));
 		}
 	}
 
 private:
 	static constexpr auto kTrackPlaceholders = 3;
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	[[nodiscard]] static RustPlayerView::HomeLoadingShelfPlan rustShelfPlan(int width) {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		auto plan = RustPlayerView::HomeLoadingShelfPlan{};
+		RustPlayerView::mokagram_home_loading_shelf(width, {
+			s(BoxParts::kOuterSide), s(200), s(kHomeCardInset), s(56),
+			s(kHomeCardDetailsHeight), s(kHomeCardGap), s(4), s(10), s(28), s(8),
+		}, plan);
+		return plan;
+	}
+
+	[[nodiscard]] static RustPlayerView::HomeLoadingTrackPlan rustTrackPlan(int width) {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		auto plan = RustPlayerView::HomeLoadingTrackPlan{};
+		static_assert(std::size(plan.rows) == kTrackPlaceholders);
+		RustPlayerView::mokagram_home_loading_tracks(width, {
+			s(BoxParts::kOuterSide), s(56), s(kGroupedTrackHeight),
+			s(kGroupedTrackLeadWidth), s(kGroupedTrackLeadingInset), s(kGroupedTrackTextGap),
+			s(kGroupedTrackDurationInset), s(kGroupedTrackDurationColumn), s(kGroupedTrackActionSize),
+			s(8), s(320), s(12), s(8), s(4), s(10), s(5), s(28),
+		}, plan);
+		return plan;
+	}
+
+	void paintRustShelfPlaceholders(QPainter &p, const QRegion &dirty) const {
+		const auto plan = rustShelfPlan(width());
+		const auto first = ViewRect(plan.card);
+		const auto artwork = ViewRect(plan.artwork);
+		const auto title = ViewRect(plan.title);
+		const auto subtitle = ViewRect(plan.subtitle);
+		const auto radius = std::min(BoxParts::CardRadius(), first.width() / 2);
+		const auto coverRadius = HomeCoverRadius();
+		const auto titleRadius = style::ConvertScale(5);
+		const auto subtitleRadius = style::ConvertScale(4);
+		for (auto i = 0; i != plan.count; ++i) {
+			const auto offset = i * plan.step;
+			const auto card = first.translated(offset, 0);
+			if (!dirty.intersects(card)) {
+				continue;
+			}
+			p.setBrush(MusicCardColor());
+			PaintMusicRoundedRect(this, p, card, radius);
+			p.setBrush(st::windowBgOver);
+			PaintMusicRoundedRect(this, p, artwork.translated(offset, 0), coverRadius);
+			PaintMusicRoundedRect(this, p, title.translated(offset, 0), titleRadius);
+			PaintMusicRoundedRect(this, p, subtitle.translated(offset, 0), subtitleRadius);
+		}
+	}
+
+	void paintRustTrackPlaceholders(QPainter &p, const QRegion &dirty) const {
+		const auto plan = rustTrackPlan(width());
+		const auto panel = ViewRect(plan.panel);
+		if (!dirty.intersects(panel)) {
+			return;
+		}
+		PaintMusicCard(this, p, panel);
+		p.setBrush(st::windowBgOver);
+		const auto radius = style::ConvertScale(4);
+		for (const auto &row : plan.rows) {
+			if (!dirty.intersects(ViewRect(row.bounds))) {
+				continue;
+			}
+			PaintMusicRoundedRect(this, p, ViewRect(row.number), radius);
+			PaintMusicRoundedRect(this, p, ViewRect(row.text), radius);
+			PaintMusicRoundedRect(this, p, ViewRect(row.duration), radius);
+		}
+	}
+#endif
 
 	void paintTrackPlaceholders(QPainter &p, const QRegion &dirty, int top) const {
 		const auto s = [](int v) { return style::ConvertScale(v); };
@@ -6019,7 +9973,7 @@ private:
 		if (!dirty.intersects(panel)) {
 			return;
 		}
-		PaintMusicCard(p, panel);
+		PaintMusicCard(this, p, panel);
 		p.setBrush(st::windowBgOver);
 		const auto durationRight = panel.right() + 1 - s(kGroupedTrackDurationInset);
 		const auto textRight = durationRight - s(kGroupedTrackDurationColumn) - s(kGroupedTrackActionSize) - s(8);
@@ -6031,20 +9985,37 @@ private:
 			}
 			const auto center = rowTop + pitch / 2;
 			const auto radius = s(4);
-			p.drawRoundedRect(QRect(leadLeft + (leadWidth - s(12)) / 2,
-				center - s(4), s(12), s(8)), radius, radius);
-			p.drawRoundedRect(QRect(left, center - s(5),
-				textWidth * (4 - i) / 4, s(10)), radius, radius);
-			p.drawRoundedRect(QRect(durationRight - s(28),
-				center - s(4), s(28), s(8)), radius, radius);
+			PaintMusicRoundedRect(this, p, QRect(leadLeft + (leadWidth - s(12)) / 2,
+				center - s(4), s(12), s(8)), radius);
+			PaintMusicRoundedRect(this, p, QRect(left, center - s(5),
+				textWidth * (4 - i) / 4, s(10)), radius);
+			PaintMusicRoundedRect(this, p, QRect(durationRight - s(28),
+				center - s(4), s(28), s(8)), radius);
 		}
 	}
 
-	QRect progressBarRect() const {
+	[[nodiscard]] std::pair<QRect, QRect> headerRects([[maybe_unused]] bool rust) const {
 		const auto s = [](int v) { return style::ConvertScale(v); };
 		const auto side = s(BoxParts::kOuterSide);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (rust) {
+			auto header = RustPlayerView::HomeLoadingHeader{};
+			RustPlayerView::mokagram_home_loading_header(
+				width(), side, s(24), s(32), s(240), s(3), header);
+			return { ViewRect(header.text), ViewRect(header.progress) };
+		}
+#endif
 		const auto available = std::max(width() - 2 * side, 1);
-		return QRect(side, s(32), std::min(available, s(240)), s(3));
+		return { QRect(side, 0, available, s(24)),
+			QRect(side, s(32), std::min(available, s(240)), s(3)) };
+	}
+
+	[[nodiscard]] QRect progressBarRect() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		return headerRects(UsesRustPlayerView(this)).second;
+#else
+		return headerRects(false).second;
+#endif
 	}
 
 	QString _text;
@@ -6097,7 +10068,7 @@ private:
 			: 1.);
 		p.setPen(textColor);
 		p.setFont(st::normalFont);
-		p.drawText(
+		DrawMusicLabel(this, p,
 			QRect(24, 0, width() - 48, 24),
 			Qt::AlignLeft | Qt::AlignVCenter,
 			_text);
@@ -6106,7 +10077,7 @@ private:
 		const auto barRect = QRectF(24, 28, width() - 48, 4);
 		p.setPen(Qt::NoPen);
 		p.setBrush(skeleton);
-		p.drawRoundedRect(barRect, 2, 2);
+		PaintMusicRoundedRect(this, p, barRect, 2);
 		const auto phase = std::fmod(time / 1100., 1.);
 		const auto eased = 1. - std::pow(1. - phase, 2.);
 		const auto segment = barRect.width() * 0.32;
@@ -6118,7 +10089,7 @@ private:
 		clip.addRoundedRect(barRect, 2, 2);
 		p.setClipPath(clip);
 		p.setBrush(st::windowActiveTextFg->c);
-		p.drawRoundedRect(QRectF(x, barRect.top(), segment, barRect.height()), 2, 2);
+		PaintMusicRoundedRect(this, p, QRectF(x, barRect.top(), segment, barRect.height()), 2);
 		p.restore();
 
 		// Заглушки строк с бегущим бликом.
@@ -6444,30 +10415,10 @@ private:
 		) | rpl::filter([=] {
 			return media->loaded();
 		}) | rpl::take(1) | rpl::on_next([=] {
-			using namespace HistoryView;
-			const auto info = document->sticker();
 			const auto side = (_mode == Mode::MissingLyrics)
 				? style::ConvertScale(kMissingLyricsMaxSize)
 				: (_mode == Mode::Fullscreen) ? style::ConvertScale(kVideoMaxWidth) : kSide;
-			const auto box = QSize(side, side);
-			if (info->isLottie()) {
-				_player = std::make_shared<LottiePlayer>(
-					ChatHelpers::LottiePlayerFromDocument(
-						media.get(),
-						ChatHelpers::StickerLottieSize::ChatIntroHelloSticker,
-						box,
-						Lottie::Quality::High));
-			} else if (info->isWebm()) {
-				_player = std::make_shared<WebmPlayer>(
-					media->owner()->location(),
-					media->bytes(),
-					box);
-			} else {
-				_player = std::make_shared<StaticStickerPlayer>(
-					media->owner()->location(),
-					media->bytes(),
-					box);
-			}
+			_player = MusicStickerPlayer(media.get(), QSize(side, side));
 			_player->setRepaintCallback([=] { update(); });
 			update();
 		}, _playerLifetime);
@@ -6612,9 +10563,21 @@ private:
 
 };
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+[[nodiscard]] QString PlayerTimeLabel(const RustPlayerView::CompactTimeLabel &time) {
+	return QString::fromLatin1(time.ascii, time.length);
+}
+#endif
+
 [[nodiscard]] QString FormatSeekTime(qint64 seconds) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	auto result = RustPlayerView::CompactTimeLabel{};
+	RustPlayerView::mokagram_player_seek_label(seconds, result);
+	return PlayerTimeLabel(result);
+#else
 	const auto time = std::max<qint64>(seconds, 0);
 	return u"%1:%2"_q.arg(time / 60).arg(time % 60, 2, 10, QChar('0'));
+#endif
 }
 
 [[nodiscard]] QColor ContrastingForeground(const QColor &background) {
@@ -6631,7 +10594,10 @@ struct PlaybackBarColors {
 	QColor inactiveTrack;
 };
 
-[[nodiscard]] PlaybackBarColors MakePlaybackBarColors(QColor accent = {}, bool now = false) {
+[[nodiscard]] PlaybackBarColors MakePlaybackBarColors(
+		QColor accent = {},
+		bool now = false,
+		bool video = false) {
 	const auto readable = [](QColor background, QColor ink, QColor alternate) {
 		return (Ui::CountContrast(background, ink) >= 4.5) ? ink : alternate;
 	};
@@ -6640,9 +10606,15 @@ struct PlaybackBarColors {
 		return color;
 	};
 	const auto base = PlaybackSurfaceColor();
-	const auto surface = accent.isValid()
-		? anim::color(base, opaque(accent), IsLightMusicTheme() ? .16 : .32)
-		: base;
+	const auto videoTint = [&] {
+		const auto gray = qGray(accent.rgb());
+		const auto muted = anim::color(QColor(gray, gray, gray), opaque(accent), .46);
+		return anim::color(base, muted, .62);
+	};
+	const auto surface = !accent.isValid()
+		? base
+		: video ? videoTint()
+		: anim::color(base, opaque(accent), IsLightMusicTheme() ? .16 : .32);
 	const auto onSurface = readable(
 		surface, opaque(st::windowFg->c), ContrastingForeground(surface));
 	const auto material = Appearance::UseMaterial3();
@@ -6675,6 +10647,15 @@ struct PlaybackBarColors {
 	return std::max(.08 * hover, .12 * press);
 }
 
+void PaintSeekPreviewPill(QPainter &p, QRectF rect, double opacity = 1.) {
+	auto color = st::windowBgOver->c;
+	color.setAlphaF(color.alphaF() * opacity);
+	p.setPen(Qt::NoPen);
+	p.setBrush(color);
+	const auto radius = rect.height() / 2.;
+	p.drawRoundedRect(rect, radius, radius);
+}
+
 class SeekBar final : public Ui::RpWidget {
 public:
 	explicit SeekBar(QWidget *parent, const PlaybackBarColors *colors = nullptr)
@@ -6683,7 +10664,11 @@ public:
 		resize(width(), 28);
 		setCursor(style::cur_pointer);
 		Mokagram::Settings::Changed() | rpl::on_next([=](const QString &key) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (_seekState.expressive && key == u"player.expressive_seek"_q) {
+#else
 			if (_expressive && key == u"player.expressive_seek"_q) {
+#endif
 				updateWaveAnimation();
 				update();
 			}
@@ -6695,47 +10680,11 @@ public:
 				p.fillRect(area, _colors->surface);
 			}
 			auto hq = PainterHighQualityEnabler(p);
-			if (_thin) {
-				if (showsWave()) {
-					paintWave(p);
-					return;
-				}
-				// Тонкая полоса: толще на наведении и при перетаскивании.
-				const auto grow = _grow.value((_over || _dragging) ? 1. : 0.);
-				const auto h = (Appearance::UseMaterial3() ? 4. : st::mediaPlayerPlayback.lineWidth)
-					+ 2. * grow;
-				const auto line = QRectF(0, height() / 2. - h / 2., width(), h);
-				p.setPen(Qt::NoPen);
-				p.setBrush(_colors->inactiveTrack);
-				p.drawRoundedRect(line, h / 2., h / 2.);
-				const auto progress = _dragging ? _drag : _progress;
-				auto fill = line;
-				fill.setWidth(line.width() * progress);
-				if (progress > 0.) {
-					p.setBrush(_colors->primary);
-					p.drawRoundedRect(fill, h / 2., h / 2.);
-				}
-				if (grow > 0.) {
-					const auto radius = std::min(5. * grow, line.width() / 2.);
-					const auto x = std::clamp(line.width() * progress, radius, line.width() - radius);
-					p.setBrush(_colors->onSurface);
-					p.drawEllipse(QPointF(x, line.center().y()), radius, radius);
-				}
-				return;
+			if (showsWave()) {
+				paintWave(p);
+			} else {
+				paintTrack(p);
 			}
-			const auto line = QRectF(8, height() / 2. - 2, width() - 16, 4);
-			p.setPen(Qt::NoPen);
-			const auto material = Appearance::UseMaterial3();
-			p.setBrush(material ? st::windowBgOver : st::mediaPlayerInactiveFg);
-			p.drawRoundedRect(line, 3, 3);
-			const auto progress = _dragging ? _drag : _progress;
-			auto fill = line;
-			fill.setWidth(line.width() * progress);
-			p.setBrush(material ? st::windowFg : st::mediaPlayerActiveFg);
-			p.drawRoundedRect(fill, 2, 2);
-			const auto knob = QPointF(fill.right(), line.center().y());
-			p.setBrush(material ? QColor(Qt::white) : st::mediaPlayerActiveFg->c);
-			p.drawEllipse(knob, _dragging ? 8. : 6., _dragging ? 8. : 6.);
 		}, lifetime());
 	}
 
@@ -6744,20 +10693,23 @@ public:
 		_timePreview->setAttribute(Qt::WA_TransparentForMouseEvents);
 		_timePreview->paintOn([=](QPainter &p) {
 			auto hq = PainterHighQualityEnabler(p);
-			p.setPen(Qt::NoPen);
-			p.setBrush(st::windowBgOver);
-			const auto radius = MusicControlRadius(_timePreview->height() / 2.);
-			p.drawRoundedRect(_timePreview->rect(), radius, radius);
+			PaintSeekPreviewPill(p, _timePreview->rect());
 			p.setFont(st::semiboldFont);
 			p.setPen(st::windowFg);
-			p.drawText(_timePreview->rect(), Qt::AlignCenter, _previewTime);
+			PlayerText::DrawLabel(p, _timePreview->rect(), Qt::AlignCenter, _previewTime);
 		});
 		_timePreview->hide();
 	}
 
 	void setDuration(qint64 duration) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (!RustSeekWidget::mokagram_seek_widget_set_duration(_seekState, duration)) {
+			return;
+		}
+#else
 		if (_duration == duration) return;
 		_duration = duration;
+#endif
 		refreshTimePreview(mapFromGlobal(QCursor::pos()).x());
 	}
 
@@ -6769,21 +10721,37 @@ public:
 	}
 
 	void setExpressive(bool expressive, bool playing) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (!RustSeekWidget::mokagram_seek_widget_set_expressive(
+				_seekState, expressive, playing)) {
+			return;
+		}
+#else
 		if (_expressive == expressive && _wavePlaying == playing) {
 			return;
 		}
 		_expressive = expressive;
 		_wavePlaying = playing;
+#endif
 		updateWaveAnimation();
 		update();
 	}
 	void setThin(bool thin) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		RustSeekWidget::mokagram_seek_widget_set_thin(_seekState, thin);
+#else
 		_thin = thin;
+#endif
 		setMouseTracking(true);
 		updateWaveAnimation();
 		update();
 	}
 	void setProgress(float64 value) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (RustSeekWidget::mokagram_seek_widget_set_progress(_seekState, value)) {
+			update();
+		}
+#else
 		value = std::clamp(value, 0., 1.);
 		if (_progress == value) {
 			return;
@@ -6792,6 +10760,7 @@ public:
 		if (!_dragging) {
 			update();
 		}
+#endif
 	}
 	[[nodiscard]] bool waveAnimating() const {
 		return _waveAnimating.current();
@@ -6800,6 +10769,11 @@ public:
 		return _waveAnimating.changes();
 	}
 	void advanceWave(float64 elapsed) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (RustSeekWidget::mokagram_seek_widget_advance_wave(_seekState, elapsed)) {
+			_waveAnimating = false;
+		}
+#else
 		const auto wanted = _wavePlaying ? 1. : 0.;
 		_wavePhase += elapsed * 2. * wanted;
 		_waveAmp += (wanted - _waveAmp) * (1. - std::exp(-elapsed * 8.));
@@ -6807,6 +10781,7 @@ public:
 			_waveAmp = 0.;
 			_waveAnimating = false;
 		}
+#endif
 		update();
 	}
 	[[nodiscard]] rpl::producer<float64> sought() const {
@@ -6835,86 +10810,280 @@ protected:
 			e->ignore();
 			return;
 		}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		RustSeekWidget::mokagram_seek_widget_pointer(
+			_seekState, RustSeekWidget::PointerEvent::Press);
+#else
 		_dragging = true;
+#endif
 		startGrow();
 		moveTo(e->pos().x());
 		refreshTimePreview(e->pos().x());
 	}
 	void mouseMoveEvent(QMouseEvent *e) override {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_seekState.dragging) {
+#else
 		if (_dragging) {
+#endif
 			moveTo(e->pos().x());
 		}
 		refreshTimePreview(e->pos().x());
 	}
 	void mouseReleaseEvent(QMouseEvent *e) override {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (e->button() == Qt::LeftButton
+			&& RustSeekWidget::mokagram_seek_widget_pointer(
+				_seekState, RustSeekWidget::PointerEvent::Release, rect().contains(e->pos()))) {
+#else
 		if (_dragging && e->button() == Qt::LeftButton) {
 			_dragging = false;
 			_over = rect().contains(e->pos());
+#endif
 			startGrow();
 			moveTo(e->pos().x());
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			RustSeekWidget::mokagram_seek_widget_commit_drag(_seekState);
+#else
 			_progress = _drag;
+#endif
 			refreshTimePreview(e->pos().x());
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			_sought.fire_copy(_seekState.drag);
+#else
 			_sought.fire_copy(_drag);
+#endif
 		}
 	}
 
 private:
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	[[nodiscard]] RustSeekWidget::WaveMode waveMode() const {
+		using RustSeekWidget::WaveMode;
+		const auto mode = RustSeekWidget::mokagram_seek_widget_wave_mode(_seekState);
+		return (mode != WaveMode::Hidden
+			&& Mokagram::Settings::Bool(u"player.expressive_seek"_q))
+			? mode
+			: WaveMode::Hidden;
+	}
+#endif
 	[[nodiscard]] bool showsWave() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		return waveMode() != RustSeekWidget::WaveMode::Hidden;
+#else
 		return _thin && _expressive && !_over && !_dragging
 			&& Mokagram::Settings::Bool(u"player.expressive_seek"_q);
+#endif
 	}
 	void updateWaveAnimation() {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		_waveAnimating = isVisible() && waveMode() == RustSeekWidget::WaveMode::Moving;
+#else
 		_waveAnimating = isVisible() && showsWave()
 			&& (_wavePlaying || _waveAmp > 0.01);
+#endif
+	}
+	[[nodiscard]] float64 growTarget() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		return RustSeekWidget::mokagram_seek_widget_grow_target(_seekState);
+#else
+		return (_over || _dragging) ? 1. : 0.;
+#endif
+	}
+	void paintTrack(QPainter &p) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto thin = _seekState.thin;
+#else
+		const auto thin = _thin;
+#endif
+		// Тонкая полоса: толще на наведении и при перетаскивании.
+		const auto grow = thin ? _grow.value(growTarget()) : 0.;
+		const auto material = Appearance::UseMaterial3();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto baseHeight = thin ? (material ? 4. : st::mediaPlayerPlayback.lineWidth) : 0.;
+		const auto track = RustSeekWidget::mokagram_seek_widget_track(
+			_seekState, width(), height(), baseHeight, grow);
+		const auto line = QRectF(track.x, track.y, track.width, track.height);
+		const auto fillWidth = track.fillWidth;
+		const auto lineRadius = track.lineRadius;
+		const auto fillRadius = track.fillRadius;
+		const auto knob = QPointF(track.knobX, track.knobY);
+		const auto knobRadius = track.knobRadius;
+		const auto drawFill = track.drawFill;
+		const auto drawKnob = track.drawKnob;
+#else
+		const auto h = thin
+			? (material ? 4. : st::mediaPlayerPlayback.lineWidth) + 2. * grow
+			: 4.;
+		const auto line = thin
+			? QRectF(0, height() / 2. - h / 2., width(), h)
+			: QRectF(8, height() / 2. - 2, width() - 16, 4);
+		const auto progress = _dragging ? _drag : _progress;
+		const auto fillWidth = line.width() * progress;
+		const auto lineRadius = thin ? h / 2. : 3.;
+		const auto fillRadius = thin ? h / 2. : 2.;
+		const auto drawFill = !thin || progress > 0.;
+		const auto drawKnob = !thin || grow > 0.;
+		const auto knobRadius = !thin
+			? (_dragging ? 8. : 6.)
+			: (drawKnob ? std::min(5. * grow, line.width() / 2.) : 0.);
+		const auto knobX = !thin
+			? line.x() + fillWidth
+			: (drawKnob ? std::clamp(fillWidth, knobRadius, line.width() - knobRadius) : 0.);
+		const auto knob = QPointF(knobX, line.center().y());
+#endif
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (thin) {
+			PaintViewSolid(p, line, _colors->inactiveTrack, lineRadius);
+			if (drawFill) {
+				auto fill = line;
+				fill.setWidth(fillWidth);
+				PaintViewSolid(p, fill, _colors->primary, fillRadius);
+			}
+			if (drawKnob) {
+				PaintViewSolid(p, QRectF(knob - QPointF(knobRadius, knobRadius),
+					QSizeF(2 * knobRadius, 2 * knobRadius)), _colors->onSurface, knobRadius);
+			}
+			return;
+		}
+#endif
+		p.setPen(Qt::NoPen);
+		if (thin) {
+			p.setBrush(_colors->inactiveTrack);
+		} else {
+			p.setBrush(material ? st::windowBgOver : st::mediaPlayerInactiveFg);
+		}
+		p.drawRoundedRect(line, lineRadius, lineRadius);
+		if (drawFill) {
+			auto fill = line;
+			fill.setWidth(fillWidth);
+			if (thin) {
+				p.setBrush(_colors->primary);
+			} else {
+				p.setBrush(material ? st::windowFg : st::mediaPlayerActiveFg);
+			}
+			p.drawRoundedRect(fill, fillRadius, fillRadius);
+		}
+		if (drawKnob) {
+			p.setBrush(thin ? _colors->onSurface : (material ? QColor(Qt::white) : st::mediaPlayerActiveFg->c));
+			p.drawEllipse(knob, knobRadius, knobRadius);
+		}
 	}
 	void paintWave(QPainter &p) {
+		const auto paintInactive = [&](double from, double y) {
+			p.setPen(QPen(_colors->inactiveTrack, st::motionWaveStroke,
+				Qt::SolidLine, Qt::RoundCap));
+			p.drawLine(QPointF(from, y), QPointF(width(), y));
+		};
+		auto path = QPainterPath();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto wave = RustSeekWidget::mokagram_seek_widget_wave(
+			_seekState,
+			width(),
+			height(),
+			{
+				.length = st::motionWaveLength,
+				.amplitude = st::motionWaveAmplitude,
+				.sample = st::motionWaveSample,
+				.gap = st::motionWaveGap,
+				.handle = st::motionWaveHandle,
+				.handleHeight = st::motionWaveHandleHeight,
+			},
+			{
+				.context = &path,
+				.append = [](void *context, const RustSeekWidget::WavePoint *points, std::size_t count) {
+					auto &target = *static_cast<QPainterPath*>(context);
+					for (auto i = std::size_t(0); i != count; ++i) {
+						const auto &point = points[i];
+						if (point.x == 0.) target.moveTo(point.x, point.y);
+						else target.lineTo(point.x, point.y);
+					}
+				},
+			});
+		paintInactive(wave.inactiveFrom, wave.centerY);
+		const auto handle = QRectF(wave.handleX, wave.handleY, wave.handleWidth, wave.handleHeight);
+		const auto handleRadius = wave.handleRadius;
+#else
 		const auto y = height() / 2.;
 		const auto end = width() * _progress;
 		const auto phase = _wavePhase;
 		const auto amplitude = st::motionWaveAmplitude
 			* std::max(_waveAmp, _wavePlaying ? .65 : 0.);
-		p.setPen(QPen(_colors->inactiveTrack, st::motionWaveStroke,
-			Qt::SolidLine, Qt::RoundCap));
-		p.drawLine(QPointF(std::min(end + st::motionWaveGap, double(width())), y),
-			QPointF(width(), y));
-		auto path = QPainterPath();
+		paintInactive(std::min(end + st::motionWaveGap, double(width())), y);
 		for (auto x = 0.; x <= end; x += std::max(st::motionWaveSample, 1)) {
 			const auto envelope = std::clamp((end - x) / st::motionWaveLength, 0., 1.);
 			const auto point = QPointF(x, y + amplitude * envelope
 				* std::sin(x * 2. * M_PI / st::motionWaveLength - phase));
 			if (x == 0.) path.moveTo(point); else path.lineTo(point);
 		}
+		const auto handleWidth = st::motionWaveHandle;
+		const auto handleRadius = handleWidth / 2.;
+		const auto handle = QRectF(end - handleRadius,
+			y - st::motionWaveHandleHeight / 2., handleWidth, st::motionWaveHandleHeight);
+#endif
 		p.setPen(QPen(_colors->primary, st::motionWaveStroke, Qt::SolidLine, Qt::RoundCap));
 		p.drawPath(path);
 		p.setPen(Qt::NoPen);
 		p.setBrush(_colors->primary);
-		const auto handle = st::motionWaveHandle;
-		p.drawRoundedRect(QRectF(end - handle / 2.,
-			y - st::motionWaveHandleHeight / 2., handle, st::motionWaveHandleHeight),
-			handle / 2., handle / 2.);
+		p.drawRoundedRect(handle, handleRadius, handleRadius);
 	}
 
 	void setOver(bool over) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		using RustSeekWidget::PointerEvent;
+		if (RustSeekWidget::mokagram_seek_widget_pointer(
+				_seekState, over ? PointerEvent::Enter : PointerEvent::Leave)) {
+			startGrow();
+		}
+#else
 		if (_over != over) {
 			_over = over;
 			startGrow();
 		}
+#endif
 	}
 	void startGrow() {
 		updateWaveAnimation();
-		const auto to = (_over || _dragging) ? 1. : 0.;
+		const auto to = growTarget();
 		_grow.start([=] { update(); }, 1. - to, to, 180, anim::easeOutCubic);
 	}
+#ifndef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
 	[[nodiscard]] float64 progressAt(int x) const {
 		const auto pad = _thin ? 0 : 8;
 		return std::clamp((x - pad) / float64(std::max(width() - 2 * pad, 1)), 0., 1.);
 	}
+#endif
 	void moveTo(int x) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		RustSeekWidget::mokagram_seek_widget_move_drag(_seekState, width(), x);
+#else
 		_drag = progressAt(x);
+#endif
 		update();
 	}
 	void refreshTimePreview(int x) {
 		if (!_timePreview) return;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto seconds = RustSeekWidget::mokagram_seek_widget_preview_seconds(
+			_seekState, isVisible(), width(), x);
+		if (seconds < 0) {
+			_timePreview->hide();
+			return;
+		}
+		const auto s = [](int value) { return style::ConvertScale(value); };
+		const auto time = FormatSeekTime(seconds);
+		const auto geometry = RustSeekWidget::mokagram_seek_widget_preview_geometry(x, {
+			.widgetX = this->x(),
+			.widgetY = y(),
+			.widgetWidth = width(),
+			.parentWidth = parentWidget()->width(),
+			.textWidth = st::semiboldFont->width(time),
+			.padding = s(16),
+			.offset = s(21),
+			.height = s(22),
+		});
+		_timePreview->setGeometry(geometry.x, geometry.y, geometry.width, geometry.height);
+#else
 		if (!isVisible() || (!_over && !_dragging) || _duration <= 0) {
 			_timePreview->hide();
 			return;
@@ -6928,6 +11097,7 @@ private:
 		_timePreview->setGeometry(
 			std::clamp(left, 0, std::max(parentWidget()->width() - width, 0)),
 			y() - s(21), width, s(22));
+#endif
 		if (time != _previewTime) {
 			_previewTime = time;
 			_timePreview->update();
@@ -6939,9 +11109,14 @@ private:
 	const PlaybackBarColors *const _colors;
 	Ui::RpWidget *_timePreview = nullptr;
 	QString _previewTime;
+#ifndef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
 	qint64 _duration = 0;
+#endif
 	Ui::Animations::Simple _grow;
 	rpl::variable<bool> _waveAnimating = false;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	RustSeekWidget::State _seekState;
+#else
 	bool _expressive = false;
 	bool _wavePlaying = false;
 	float64 _wavePhase = 0.;
@@ -6951,38 +11126,63 @@ private:
 	float64 _progress = 0.;
 	float64 _drag = 0.;
 	bool _dragging = false;
+#endif
 	rpl::event_stream<float64> _sought;
 
 };
 
+struct IslandGlyphKey {
+	quintptr svg;
+	int size;
+	int ratio;
+	QRgb color;
+
+	friend bool operator==(const IslandGlyphKey &, const IslandGlyphKey &) = default;
+
+	friend size_t qHash(const IslandGlyphKey &key, size_t seed) noexcept {
+		return qHashMulti(seed, key.svg, key.size, key.ratio, key.color);
+	}
+};
+
 // Значки островка (SVG из mokagram_island_glyphs.h) в квадрат size по центру c.
-void PaintIslandGlyph(
-		QPainter &p,
+[[nodiscard]] QImage IslandGlyphImage(
 		const char *svg,
-		QPointF c,
 		int size,
 		QColor color) {
-	using Key = std::tuple<const void*, int, QRgb>;
-	static auto cache = base::flat_map<Key, QImage>();
+	// Clip palettes can generate new glyph colors throughout playback.
+	constexpr auto kCacheBytes = 512 * 1024;
+	static auto cache = QCache<IslandGlyphKey, QImage>(kCacheBytes);
 	const auto ratio = style::DevicePixelRatio();
-	const auto key = Key(svg, size, color.rgba());
-	auto i = cache.find(key);
-	if (i == end(cache)) {
-		auto image = QImage(
-			QSize(size, size) * ratio,
-			QImage::Format_ARGB32_Premultiplied);
-		image.setDevicePixelRatio(ratio);
-		image.fill(Qt::transparent);
-		auto q = QPainter(&image);
-		auto renderer = QSvgRenderer(QByteArray(svg));
-		renderer.render(&q, QRectF(0, 0, size, size));
-		q.setCompositionMode(QPainter::CompositionMode_SourceIn);
-		q.fillRect(QRectF(0, 0, size, size), color);
-		q.end();
-		i = cache.emplace(key, std::move(image)).first;
+	const auto key = IslandGlyphKey{ quintptr(svg), size, ratio, color.rgba() };
+	if (const auto cached = cache.object(key)) {
+		return *cached;
 	}
-	p.drawImage(QPointF(c.x() - size / 2., c.y() - size / 2.), i->second);
+	auto image = QImage(
+		QSize(size, size) * ratio,
+		QImage::Format_ARGB32_Premultiplied);
+	if (image.isNull()) {
+		return image;
+	}
+	image.setDevicePixelRatio(ratio);
+	image.fill(Qt::transparent);
+	auto q = QPainter(&image);
+	auto renderer = QSvgRenderer(QByteArray(svg));
+	renderer.render(&q, QRectF(0, 0, size, size));
+	q.setCompositionMode(QPainter::CompositionMode_SourceIn);
+	q.fillRect(QRectF(0, 0, size, size), color);
+	q.end();
+	const auto cost = image.sizeInBytes();
+	if (cost <= kCacheBytes) {
+		cache.insert(key, new QImage(image), cost);
+	}
+	return image;
 }
+
+void PaintIslandGlyph(QPainter &p, const char *svg, QPointF c, int size, QColor color) {
+	p.drawImage(c - QPointF(size / 2., size / 2.), IslandGlyphImage(svg, size, color));
+}
+
+namespace PlayerControls = RustPlayerControls;
 
 class VolumeSlider final : public Ui::ContinuousSlider {
 public:
@@ -6994,8 +11194,13 @@ public:
 	}
 
 	void setHovered(bool hovered) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		setHighlight(PlayerControls::mokagram_volume_hover(
+			_model, hovered, isChanging(), hasFocus()));
+#else
 		_hovered = hovered;
 		refreshHighlight();
+#endif
 	}
 
 protected:
@@ -7008,23 +11213,44 @@ protected:
 		const auto from = seek.left();
 		const auto to = seek.right();
 		const auto value = getCurrentValue();
-		const auto x = from + (to - from) * value;
 		const auto highlight = _highlight.value();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto visual = PlayerControls::mokagram_volume_paint(from, to, value, highlight);
+		const auto radius = thickness / 2.;
+		const auto line = [&](double end, QColor color) {
+			PaintViewSolid(p, QRectF(std::min(from, end) - radius, y - radius,
+				std::abs(end - from) + thickness, thickness), color, radius);
+		};
+		line(to, _colors.inactiveTrack);
+		if (visual.fill) {
+			line(visual.x, anim::color(_colors.onSurface, _colors.primary, highlight));
+		}
+		if (visual.knob) {
+			p.setOpacity(highlight);
+			const auto knob = style::ConvertScale(6);
+			PaintViewSolid(p, QRectF(visual.x - knob, y - knob, 2 * knob, 2 * knob),
+				_colors.onSurface, knob);
+		}
+#else
+		const auto visual = PlayerControls::VolumePaint{
+			from + (to - from) * value, value > 0., highlight > 0.,
+		};
 		p.setPen(QPen(_colors.inactiveTrack, thickness,
 			Qt::SolidLine, Qt::RoundCap));
 		p.drawLine(QPointF(from, y), QPointF(to, y));
-		if (value > 0.) {
+		if (visual.fill) {
 			const auto color = anim::color(_colors.onSurface, _colors.primary, highlight);
 			p.setPen(QPen(color, thickness, Qt::SolidLine, Qt::RoundCap));
-			p.drawLine(QPointF(from, y), QPointF(x, y));
+			p.drawLine(QPointF(from, y), QPointF(visual.x, y));
 		}
-		if (highlight > 0.) {
+		if (visual.knob) {
 			p.setOpacity(highlight);
 			p.setPen(Qt::NoPen);
 			p.setBrush(_colors.onSurface);
 			const auto radius = style::ConvertScale(6);
-			p.drawEllipse(QPointF(x, y), radius, radius);
+			p.drawEllipse(QPointF(visual.x, y), radius, radius);
 		}
+#endif
 	}
 
 	void mousePressEvent(QMouseEvent *e) override {
@@ -7069,12 +11295,24 @@ private:
 		return QSize(2 * style::ConvertScale(6), 0);
 	}
 	void refreshHighlight() {
-		_highlight.set(_hovered || isChanging() || hasFocus(), [=] { update(); });
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		setHighlight(PlayerControls::mokagram_volume_highlight(
+			_model, isChanging(), hasFocus()));
+#else
+		setHighlight(_hovered || isChanging() || hasFocus());
+#endif
+	}
+	void setHighlight(bool on) {
+		_highlight.set(on, [=] { update(); });
 	}
 
 	const PlaybackBarColors &_colors;
 	HoverFade _highlight;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	PlayerControls::VolumeSlider _model;
+#else
 	bool _hovered = false;
+#endif
 };
 
 class VolumeControl final : public Ui::RpWidget {
@@ -7097,9 +11335,16 @@ public:
 				p.drawEllipse(bounds.adjusted(inset, inset, -inset, -inset));
 			}
 			using namespace Mokagram::Music::IslandGlyphs;
-			PaintIslandGlyph(p, _muted ? kGlyphSpeaker : kGlyphOutput,
-				bounds.center(), style::ConvertScale(20),
-				_mute->isOver() || _mute->hasFocus() ? colors.onSurface : colors.onSurfaceVariant);
+			const auto glyph = muted() ? kGlyphSpeaker : kGlyphOutput;
+			const auto color = _mute->isOver() || _mute->hasFocus()
+				? colors.onSurface : colors.onSurfaceVariant;
+			const auto size = style::ConvertScale(20);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			PaintViewBitmap(p, QRectF(bounds.center() - QPointF(size / 2., size / 2.), QSizeF(size, size)),
+				IslandGlyphImage(glyph, size, color));
+#else
+			PaintIslandGlyph(p, glyph, bounds.center(), size, color);
+#endif
 		}, _mute->lifetime());
 
 		const auto setVolume = [](float64 value) {
@@ -7119,24 +11364,39 @@ public:
 		_mute->setClickedCallback([=] {
 			auto &settings = Core::App().settings();
 			const auto volume = settings.songVolume();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			const auto choice = PlayerControls::mokagram_volume_toggle(
+				volume, settings.rememberedSongVolume());
+			if (choice.remember) settings.setRememberedSongVolume(volume);
+			setVolume(choice.value);
+#else
 			if (volume > 0.) {
 				settings.setRememberedSongVolume(volume);
 				setVolume(0.);
 			} else {
 				setVolume(settings.rememberedSongVolume());
 			}
+#endif
 		});
 		const auto refresh = [=](float64 volume) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			const auto visual = PlayerControls::mokagram_volume_refresh(
+				_model, volume, _slider->isChanging());
+#else
 			const auto value = std::clamp(volume, 0., 1.);
-			_slider->setValue(value);
-			if (value > 0. && !_slider->isChanging()) {
-				Core::App().settings().setRememberedSongVolume(value);
-			}
 			const auto muted = (value == 0.);
-			if (_muted != muted || _mute->accessibleName().isEmpty()) {
-				_muted = muted;
+			const auto visual = PlayerControls::VolumeRefresh{
+				value, value > 0. && !_slider->isChanging(), _muted != muted, muted,
+			};
+			_muted = muted;
+#endif
+			_slider->setValue(visual.value);
+			if (visual.remember) {
+				Core::App().settings().setRememberedSongVolume(visual.value);
+			}
+			if (visual.muteChanged || _mute->accessibleName().isEmpty()) {
 				const auto text = QString::fromUtf8(Mokagram::Lang::Tr(
-					muted ? "Включить звук" : "Выключить звук"));
+					visual.muted ? "Включить звук" : "Выключить звук"));
 				_mute->setAccessibleName(text);
 				_mute->setToolTip(text);
 				_mute->update();
@@ -7167,9 +11427,21 @@ protected:
 	}
 
 private:
+	[[nodiscard]] bool muted() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		return _model.muted;
+#else
+		return _muted;
+#endif
+	}
+
 	const not_null<Ui::AbstractButton*> _mute;
 	const not_null<VolumeSlider*> _slider;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	PlayerControls::VolumeControl _model;
+#else
 	bool _muted = false;
+#endif
 };
 
 enum class Glyph { Previous, Next, Play, Add, Shuffle, Repeat, More, Block, Collapse, Queue, Filter };
@@ -7201,7 +11473,7 @@ class RoundGlyph final : public Ui::AbstractButton {
 public:
 	RoundGlyph(QWidget *parent, Glyph glyph, int size, Fn<QColor()> headerBackground = nullptr)
 	: AbstractButton(parent)
-	, _glyph(glyph)
+	, _role(resolveRole(glyph))
 	, _headerBackground(std::move(headerBackground)) {
 		resize(size, size);
 		setPointerCursor(true);
@@ -7212,84 +11484,286 @@ public:
 	}
 
 	void setPlaying(bool playing) {
-		if (_playing != playing) {
-			_playing = playing;
-			update();
-		}
+		applyAction(Action::Playing, playing);
 	}
 	void setLiked(bool liked) {
-		if (_liked != liked) {
-			_liked = liked;
-			if ((_overlay || _playbackColors) && liked) {
-				_pop.start([=] { update(); }, 0., 1., 360, anim::easeOutCubic);
-			}
-			update();
-		}
+		applyAction(Action::Liked, liked);
 	}
 	void animateLike(bool liked) {
-		setLiked(liked);
-		if (LikeAnimationsEnabled()) {
-			_likeAnimation.stop();
-			_likeAnimation.start([=] { update(); }, 0., 1., kLikeDuration);
-		}
+		applyAction(Action::AnimateLike, liked);
 	}
 	void setPlaybackColors(const PlaybackBarColors &colors) {
 		_playbackColors = &colors;
-		update();
+		applyAction(Action::Playback, true);
 	}
 	void setQueueOpen(bool open) {
-		_queueOpen = open;
-		update();
+		applyAction(Action::Queue, open);
 	}
 	// Кнопки полноэкранного плеера: белые значки, тёмный полупрозрачный круг.
 	void setOverlay(bool overlay) {
-		_overlay = overlay;
-		update();
+		applyAction(Action::Overlay, overlay);
 	}
 
 protected:
 	void onStateChanged(State was, StateChangeSource source) override {
 		AbstractButton::onStateChanged(was, source);
-		if ((_overlay || _playbackColors) && ((was & StateFlag::Over) != (state() & StateFlag::Over))) {
-			const auto over = isOver();
-			_hover.start([=] { update(); }, over ? 0. : 1., over ? 1. : 0., 180, anim::easeOutCubic);
+		using namespace RustButtonWidget;
+		const auto interaction = Interaction{ isOver(), isDown() };
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto edges = mokagram_round_button_interaction(_button, interaction);
+#else
+		_button.interaction = interaction;
+		auto edges = RoundEdges{};
+		if (_button.path != RoundPath::Body) {
+			if ((was & StateFlag::Over) != (state() & StateFlag::Over)) {
+				edges.hover = interaction.hovered ? Edge::Enter : Edge::Leave;
+			}
+			if ((was & StateFlag::Down) != (state() & StateFlag::Down)) {
+				edges.press = interaction.pressed ? Edge::Enter : Edge::Leave;
+			}
 		}
-		if ((_overlay || _playbackColors) && ((was & StateFlag::Down) != (state() & StateFlag::Down))) {
-			const auto down = isDown();
-			_press.start([=] { update(); }, down ? 0. : 1., down ? 1. : 0., 120, anim::easeOutCubic);
-		}
+#endif
+		const auto start = [&](Ui::Animations::Simple &animation, Edge edge, crl::time duration) {
+			if (edge != Edge::None) {
+				const auto to = (edge == Edge::Enter) ? 1. : 0.;
+				animation.start([=] { update(); }, 1. - to, to, duration, anim::easeOutCubic);
+			}
+		};
+		start(_hover, edges.hover, 180);
+		start(_press, edges.press, 120);
 	}
 
 private:
-	void paintOverlay(QPainter &p) {
+	using Action = RustButtonWidget::RoundAction;
+	using Role = RustButtonWidget::RoundRole;
+	using Icon = RustButtonWidget::Icon;
+	using Plan = RustButtonWidget::RoundPlan;
+	using Input = RustButtonWidget::RoundInput;
+	using Backdrop = RustButtonWidget::RoundBackdrop;
+
+	static Role resolveRole(Glyph glyph) {
+		switch (glyph) {
+		case Glyph::Previous: return Role::Previous;
+		case Glyph::Next: return Role::Next;
+		case Glyph::Play: return Role::Play;
+		case Glyph::Add: return Role::Add;
+		case Glyph::Shuffle: return Role::Shuffle;
+		case Glyph::Repeat: return Role::Repeat;
+		case Glyph::More: return Role::More;
+		case Glyph::Block: return Role::Block;
+		case Glyph::Collapse: return Role::Collapse;
+		case Glyph::Queue: return Role::Queue;
+		case Glyph::Filter: return Role::Filter;
+		}
+		Unexpected("RoundGlyph role.");
+	}
+
+	void applyAction(Action action, bool value) {
+		using namespace RustButtonWidget;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto change = mokagram_round_button_action(_button, action, value);
+#else
+		auto change = RoundChange{};
+		switch (action) {
+		case Action::Playing:
+			change.repaint = (_button.playing != value);
+			_button.playing = value;
+			break;
+		case Action::Liked:
+		case Action::AnimateLike:
+			change.repaint = (_button.liked != value);
+			change.pop = change.repaint && value && (_button.path != RoundPath::Body);
+			change.like = (action == Action::AnimateLike);
+			_button.liked = value;
+			break;
+		case Action::Playback:
+			_button.path = RoundPath::Playback;
+			change.repaint = true;
+			break;
+		case Action::Queue:
+			_button.queueOpen = value;
+			change.repaint = true;
+			break;
+		case Action::Overlay:
+			if (_button.path != RoundPath::Playback) {
+				_button.path = value ? RoundPath::Overlay : RoundPath::Body;
+			}
+			change.repaint = true;
+			break;
+		}
+#endif
+		if (change.pop) {
+			_pop.start([=] { update(); }, 0., 1., 360, anim::easeOutCubic);
+		}
+		if (change.repaint) {
+			update();
+		}
+		if (change.like && LikeAnimationsEnabled()) {
+			_likeAnimation.stop();
+			_likeAnimation.start([=] { update(); }, 0., 1., kLikeDuration);
+		}
+	}
+
+	Input paintInput() const {
+		using namespace RustButtonWidget;
+		auto input = Input{};
+		if (_button.path == RoundPath::Body) {
+			if (_role == Role::Add) {
+				input.progress = _likeAnimation.value(1.);
+			}
+		} else {
+			input.hover = _hover.value(_button.interaction.hovered ? 1. : 0.);
+			input.press = _press.value(_button.interaction.pressed ? 1. : 0.);
+			if (_role == Role::Add) {
+				input.progress = _pop.value(1.);
+				if (_button.path == RoundPath::Overlay) {
+					input.width = width();
+				}
+			}
+		}
+		if (_role == Role::Shuffle || _role == Role::Repeat) {
+			const auto &settings = Core::App().settings();
+			const auto mode = settings.playerRepeatMode();
+			input.repeat = (mode == Media::RepeatMode::None)
+				? Repeat::Off
+				: (mode == Media::RepeatMode::One) ? Repeat::One : Repeat::All;
+			input.shuffle = (_role == Role::Shuffle)
+				&& (settings.playerOrderMode() == Media::OrderMode::Shuffle);
+		}
+		if (_button.path == RoundPath::Playback) {
+			input.material = Appearance::UseMaterial3();
+			input.focused = hasFocus();
+		}
+		return input;
+	}
+
+	Plan legacyPlan(const Input &input) const {
+		using namespace RustButtonWidget;
+		auto plan = Plan{ .scale = 1., .heartScale = 1., .iconSize = 22 };
+		switch (_role) {
+		case Role::Previous: plan.icon = Icon::Previous; break;
+		case Role::Next: plan.icon = Icon::Next; break;
+		case Role::Play: plan.icon = _button.playing ? Icon::Pause : Icon::Play; break;
+		case Role::Add: plan.icon = _button.liked ? Icon::HeartFill : Icon::Heart; break;
+		case Role::Shuffle:
+			plan.icon = Icon::Shuffle;
+			plan.selected = input.shuffle;
+			break;
+		case Role::Repeat:
+			plan.icon = (input.repeat == Repeat::One) ? Icon::RepeatOne : Icon::Repeat;
+			plan.selected = (input.repeat != Repeat::Off);
+			break;
+		case Role::More: plan.icon = Icon::More; break;
+		case Role::Block: plan.icon = Icon::Block; break;
+		case Role::Collapse: plan.icon = Icon::Collapse; break;
+		case Role::Queue: plan.icon = Icon::Queue; break;
+		case Role::Filter: plan.icon = Icon::Filter; break;
+		}
+		switch (_button.path) {
+		case RoundPath::Body:
+			if (_role == Role::Add) {
+				if (input.progress < 1.) {
+					plan.effect = _button.liked ? LikeEffect::Burst : LikeEffect::Scale;
+					plan.scale = LikeScale(input.progress, _button.liked);
+				}
+			} else if (_role == Role::Play) {
+				plan.backdrop = Backdrop::BodyPlay;
+				plan.alpha = _button.interaction.hovered ? 56 : 38;
+			} else if (_role != Role::More && _role != Role::Block
+				&& _role != Role::Shuffle && _role != Role::Repeat) {
+				plan.icon = (_role == Role::Next) ? Icon::Next : Icon::Previous;
+				if (_button.interaction.hovered) {
+					plan.backdrop = Backdrop::BodyHover;
+				}
+			}
+			break;
+		case RoundPath::Overlay:
+			plan.scale = 1. - 0.08 * input.press;
+			plan.backdrop = (_role == Role::Collapse) ? Backdrop::OverlayDark : Backdrop::OverlayLight;
+			plan.alpha = (_role == Role::Play)
+				? int(36 + 20 * input.hover)
+				: (_role == Role::Collapse) ? int(80 + 50 * input.hover) : int(40 * input.hover);
+			if (_role == Role::Add) {
+				const auto pop = 1. + 0.3 * std::sin(input.progress * M_PI) + 0.06 * input.hover;
+				const auto base = (input.width >= 44) ? 1.05 : 0.8;
+				plan.heartScale = pop * base;
+			} else if (_role == Role::More || _role == Role::Block) {
+				plan.icon = Icon::Previous;
+			}
+			break;
+		case RoundPath::Playback: {
+			const auto layer = PlaybackStateLayer(input.hover, input.press);
+			plan.scale = 1. - 0.12 * input.press;
+			switch (_role) {
+			case Role::Previous:
+			case Role::Next: plan.iconSize = 34; break;
+			case Role::Play: plan.iconSize = 30; break;
+			case Role::Queue: plan.selected = _button.queueOpen; break;
+			case Role::Add:
+				plan.ink = _button.liked ? PlaybackInk::Surface : PlaybackInk::Variant;
+				plan.scale *= 1. + 0.3 * std::sin(input.progress * M_PI);
+				break;
+			case Role::Shuffle:
+			case Role::Repeat: break;
+			default:
+				plan.icon = Icon::None;
+				return plan;
+			}
+			if (input.material) {
+				if (_role != Role::Play && (plan.selected || layer > 0.)) {
+					plan.backdrop = Backdrop::PlaybackCircle;
+					plan.layer = plan.selected ? .10 + layer : layer;
+				}
+				if (_role == Role::Queue && input.focused) {
+					plan.focus = RoundFocus::Circle;
+				}
+			} else {
+				if (plan.selected) {
+					plan.ink = PlaybackInk::Primary;
+				}
+				if (layer > 0.) {
+					plan.backdrop = Backdrop::PlaybackRounded;
+					plan.layer = layer;
+				}
+				if (input.focused) {
+					plan.focus = RoundFocus::Rounded;
+				}
+			}
+		} break;
+		}
+		return plan;
+	}
+
+	static const style::icon &orderIcon(Icon icon) {
+		return (icon == Icon::Shuffle)
+			? st::mediaPlayerOrderIconShuffle
+			: (icon == Icon::RepeatOne)
+			? st::mediaPlayerRepeatOneIcon
+			: st::mediaPlayerRepeatDisabledIcon;
+	}
+
+	void paintOverlay(QPainter &p, const Plan &plan, const Input &input) {
 		auto hq = PainterHighQualityEnabler(p);
 		const auto r = QRectF(rect());
-		auto c = r.center();
-		const auto over = _hover.value(isOver() ? 1. : 0.);
-		const auto down = _press.value(isDown() ? 1. : 0.);
-		const auto play = (_glyph == Glyph::Play);
-		const auto dark = (_glyph == Glyph::Collapse);
+		const auto c = r.center();
 		p.translate(c);
-		const auto squeeze = 1. - 0.08 * down;
-		p.scale(squeeze, squeeze);
+		p.scale(plan.scale, plan.scale);
 		p.translate(-c);
 		const auto background = _headerBackground ? _headerBackground() : QColor();
 		auto foreground = QColor(Qt::white);
 		if (background.isValid()) {
-			foreground = PaintPlayerHeaderButton(p, r, background, over, down);
+			foreground = PaintPlayerHeaderButton(p, r, background, input.hover, input.press);
 		} else {
 			p.setPen(Qt::NoPen);
 			// Play: тёмный полупрозрачный круг с белым значком, как кнопки в шапке.
-			p.setBrush(play
-				? QColor(255, 255, 255, int(36 + 20 * over))
-				: dark
-				? QColor(0, 0, 0, int(80 + 50 * over))
-				: QColor(255, 255, 255, int(40 * over)));
+			p.setBrush((plan.backdrop == Backdrop::OverlayDark)
+				? QColor(0, 0, 0, plan.alpha)
+				: QColor(255, 255, 255, plan.alpha));
 			p.drawEllipse(r);
 		}
 		const auto pen = QPen(foreground, 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
 		const auto u = r.width() / 48.;
-		if (_glyph == Glyph::Collapse) {
+		if (plan.icon == Icon::Collapse) {
 			p.setPen(pen);
 			p.setBrush(Qt::NoBrush);
 			p.drawPolyline(QPolygonF({
@@ -7298,7 +11772,7 @@ private:
 				c + QPointF(7, -3) * u * 1.2 }));
 			return;
 		}
-		if (_glyph == Glyph::Filter) {
+		if (plan.icon == Icon::Filter) {
 			p.setPen(pen);
 			for (auto i = 0; i != 3; ++i) {
 				const auto x = c.x() + (i - 1) * 7 * u;
@@ -7309,7 +11783,7 @@ private:
 			}
 			return;
 		}
-		if (_glyph == Glyph::Queue) {
+		if (plan.icon == Icon::Queue) {
 			p.setPen(pen);
 			p.setBrush(Qt::NoBrush);
 			for (auto i = 0; i != 3; ++i) {
@@ -7319,17 +11793,15 @@ private:
 			}
 			return;
 		}
-		if (_glyph == Glyph::Add) {
-			const auto pop = 1. + 0.3 * std::sin(_pop.value(1.) * M_PI) + 0.06 * over;
+		if (plan.icon == Icon::Heart || plan.icon == Icon::HeartFill) {
 			p.translate(c);
-			const auto base = (width() >= 44) ? 1.05 : 0.8;
-			p.scale(pop * base, pop * base);
+			p.scale(plan.heartScale, plan.heartScale);
 			auto heart = QPainterPath();
 			heart.moveTo(QPointF(0, 8.5));
 			heart.cubicTo(QPointF(-14, -1), QPointF(-8.5, -11.5), QPointF(0, -4));
 			heart.cubicTo(QPointF(8.5, -11.5), QPointF(14, -1), QPointF(0, 8.5));
 			heart.closeSubpath();
-			if (_liked) {
+			if (plan.icon == Icon::HeartFill) {
 				p.setPen(Qt::NoPen);
 				p.setBrush(QColor(0xFF, 0x3B, 0x5C));
 			} else {
@@ -7339,20 +11811,10 @@ private:
 			p.drawPath(heart);
 			return;
 		}
-		if (_glyph == Glyph::Shuffle || _glyph == Glyph::Repeat) {
-			const auto &settings = Core::App().settings();
-			const auto shuffle = (_glyph == Glyph::Shuffle);
-			const auto mode = settings.playerRepeatMode();
-			const auto active = shuffle
-				? settings.playerOrderMode() == Media::OrderMode::Shuffle
-				: mode != Media::RepeatMode::None;
-			const auto &icon = shuffle
-				? st::mediaPlayerOrderIconShuffle
-				: mode == Media::RepeatMode::One
-				? st::mediaPlayerRepeatOneIcon
-				: st::mediaPlayerRepeatDisabledIcon;
+		if (plan.icon == Icon::Shuffle || plan.icon == Icon::Repeat || plan.icon == Icon::RepeatOne) {
+			const auto &icon = orderIcon(plan.icon);
 			// Включённый режим: яркий значок и точка под ним, выключенный приглушён.
-			if (active) {
+			if (plan.selected) {
 				p.setBrush(Qt::white);
 				p.drawEllipse(QPointF(c.x(), c.y() + 17. * u), 2. * u, 2. * u);
 			}
@@ -7365,13 +11827,13 @@ private:
 				p,
 				QPoint(),
 				icon.width(),
-				active ? QColor(Qt::white) : QColor(255, 255, 255, 150));
+				plan.selected ? QColor(Qt::white) : QColor(255, 255, 255, 150));
 			return;
 		}
 		p.setBrush(Qt::white);
 		p.setPen(Qt::NoPen);
-		if (_glyph == Glyph::Play) {
-			if (_playing) {
+		if (plan.icon == Icon::Play || plan.icon == Icon::Pause) {
+			if (plan.icon == Icon::Pause) {
 				p.drawRoundedRect(QRectF(c.x() - 11 * u, c.y() - 12 * u, 8 * u, 24 * u), 2.5 * u, 2.5 * u);
 				p.drawRoundedRect(QRectF(c.x() + 3 * u, c.y() - 12 * u, 8 * u, 24 * u), 2.5 * u, 2.5 * u);
 			} else {
@@ -7384,7 +11846,7 @@ private:
 			}
 			return;
 		}
-		const auto dir = (_glyph == Glyph::Next) ? 1. : -1.;
+		const auto dir = (plan.icon == Icon::Next) ? 1. : -1.;
 		auto path = QPainterPath();
 		path.moveTo(c.x() + dir * (-9) * u, c.y() - 11 * u);
 		path.lineTo(c.x() + dir * 7 * u, c.y());
@@ -7394,106 +11856,127 @@ private:
 		p.drawRoundedRect(QRectF(c.x() + dir * 9 * u - 2 * u, c.y() - 11 * u, 4 * u, 22 * u), 1.5 * u, 1.5 * u);
 	}
 
-	void paintPlaybackButton(QPainter &p) {
+	void paintPlaybackButton(QPainter &p, const Plan &plan) {
 		using namespace Mokagram::Music::IslandGlyphs;
+		using namespace RustButtonWidget;
 		auto hq = PainterHighQualityEnabler(p);
 		const auto s = [](int v) { return style::ConvertScale(v); };
 		const auto c = QRectF(rect()).center();
-		const auto over = _hover.value(isOver() ? 1. : 0.);
-		const auto down = _press.value(isDown() ? 1. : 0.);
-		auto scale = 1. - 0.12 * down;
 		const auto &colors = *_playbackColors;
-		const auto layer = PlaybackStateLayer(over, down);
-		auto color = colors.onSurface;
+		const auto color = (plan.ink == PlaybackInk::Primary) ? colors.primary
+			: (plan.ink == PlaybackInk::Variant) ? colors.onSurfaceVariant
+			: colors.onSurface;
 		auto svg = (const char*)nullptr;
-		auto size = s(22);
-		auto selected = false;
-		switch (_glyph) {
-		case Glyph::Previous: svg = kGlyphBack; size = s(34); break;
-		case Glyph::Next: svg = kGlyphForward; size = s(34); break;
-		case Glyph::Play:
-			svg = _playing ? kGlyphPause : kGlyphPlay;
-			size = s(30);
-			break;
-		case Glyph::Queue:
-			svg = kGlyphQueue;
-			selected = _queueOpen;
-			break;
-		case Glyph::Add: {
-			svg = _liked ? kGlyphHeartFill : kGlyphHeart;
-			color = _liked ? colors.onSurface : colors.onSurfaceVariant;
-			const auto pop = _pop.value(1.);
-			scale *= 1. + 0.3 * std::sin(pop * M_PI);
-		} break;
-		case Glyph::Shuffle:
-		case Glyph::Repeat: {
-			const auto &settings = Core::App().settings();
-			const auto shuffle = (_glyph == Glyph::Shuffle);
-			const auto mode = settings.playerRepeatMode();
-			selected = shuffle
-				? (settings.playerOrderMode() == Media::OrderMode::Shuffle)
-				: (mode != Media::RepeatMode::None);
-			svg = shuffle
-				? kGlyphShuffle
-				: (mode == Media::RepeatMode::One)
-				? kGlyphRepeatOne
-				: kGlyphRepeat;
-		} break;
-		default: break;
+		switch (plan.icon) {
+		case Icon::Previous: svg = kGlyphBack; break;
+		case Icon::Next: svg = kGlyphForward; break;
+		case Icon::Play: svg = kGlyphPlay; break;
+		case Icon::Pause: svg = kGlyphPause; break;
+		case Icon::Queue: svg = kGlyphQueue; break;
+		case Icon::Heart: svg = kGlyphHeart; break;
+		case Icon::HeartFill: svg = kGlyphHeartFill; break;
+		case Icon::Shuffle: svg = kGlyphShuffle; break;
+		case Icon::Repeat: svg = kGlyphRepeat; break;
+		case Icon::RepeatOne: svg = kGlyphRepeatOne; break;
+		default: return;
 		}
-		if (!svg) {
-			return;
+		if (plan.backdrop == Backdrop::PlaybackCircle) {
+			const auto radius = (std::min(width(), height()) - s(4)) / 2.;
+			const auto color = anim::color(colors.surface, colors.onSurface, plan.layer);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			PaintViewSolid(p, QRectF(c - QPointF(radius, radius), QSizeF(2 * radius, 2 * radius)),
+				color, radius);
+#else
+			p.setPen(Qt::NoPen);
+			p.setBrush(color);
+			p.drawEllipse(c, radius, radius);
+#endif
 		}
-		if (Appearance::UseMaterial3()) {
-			if (_glyph != Glyph::Play && (selected || layer > 0.)) {
-				const auto radius = (std::min(width(), height()) - s(4)) / 2.;
-				p.setPen(Qt::NoPen);
-				p.setBrush(anim::color(colors.surface, colors.onSurface, selected ? .10 + layer : layer));
-				p.drawEllipse(c, radius, radius);
-			}
-			if (_glyph == Glyph::Queue && hasFocus()) {
-				const auto radius = s(17);
-				p.setPen(QPen(colors.onSurface, s(1)));
-				p.setBrush(Qt::NoBrush);
-				p.drawEllipse(c, radius, radius);
-			}
-		} else {
-			if (selected) {
-				color = colors.primary;
-			}
+		if (plan.focus == RoundFocus::Circle) {
+			const auto radius = s(17);
+			p.setPen(QPen(colors.onSurface, s(1)));
+			p.setBrush(Qt::NoBrush);
+			p.drawEllipse(c, radius, radius);
+		}
+		if (plan.backdrop == Backdrop::PlaybackRounded || plan.focus == RoundFocus::Rounded) {
 			const auto shape = rect().adjusted(s(2), s(2), -s(2), -s(2));
 			const auto radius = MusicControlRadius(shape.height() / 2.);
-			if (layer > 0.) {
+			if (plan.backdrop == Backdrop::PlaybackRounded) {
+				const auto color = anim::color(colors.surface, colors.onSurface, plan.layer);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				PaintViewSolid(p, shape, color, radius);
+#else
 				p.setPen(Qt::NoPen);
-				p.setBrush(anim::color(colors.surface, colors.onSurface, layer));
+				p.setBrush(color);
 				p.drawRoundedRect(shape, radius, radius);
+#endif
 			}
-			if (hasFocus()) {
+			if (plan.focus == RoundFocus::Rounded) {
 				p.setPen(QPen(colors.primary, s(1)));
 				p.setBrush(Qt::NoBrush);
 				p.drawRoundedRect(shape, radius, radius);
 			}
 		}
+		const auto size = s(plan.iconSize);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto extent = size * plan.scale;
+		p.drawImage(QRectF(c - QPointF(extent / 2., extent / 2.), QSizeF(extent, extent)),
+			IslandGlyphImage(svg, size, color));
+#else
 		p.translate(c);
-		p.scale(scale, scale);
+		p.scale(plan.scale, plan.scale);
 		PaintIslandGlyph(p, svg, QPointF(), size, color);
+#endif
 	}
 
 	void paint() {
+		using namespace RustButtonWidget;
 		auto p = QPainter(this);
-		if (_playbackColors) {
-			paintPlaybackButton(p);
-			return;
+		const auto input = paintInput();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto plan = mokagram_round_button_plan(_role, _button, input);
+#else
+		const auto plan = legacyPlan(input);
+#endif
+		switch (_button.path) {
+		case RoundPath::Body: paintBody(p, plan, input); break;
+		case RoundPath::Overlay: paintOverlay(p, plan, input); break;
+		case RoundPath::Playback: paintPlaybackButton(p, plan); break;
 		}
-		if (_overlay) {
-			paintOverlay(p);
-			return;
-		}
+	}
+
+	void paintBody(QPainter &p, const Plan &plan, const Input &input) {
+		using RustButtonWidget::LikeEffect;
 		auto hq = PainterHighQualityEnabler(p);
 		const auto r = QRectF(rect());
 		const auto c = r.center();
 		p.setPen(Qt::NoPen);
-		if (_glyph == Glyph::Add) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (UsesRustCompactPlayerView(this)) {
+			using CompactIcon = RustPlayerView::CompactIcon;
+			if (plan.icon == Icon::More || plan.icon == Icon::Block) {
+				PaintCompactIcon(p, rect(),
+					plan.icon == Icon::More ? CompactIcon::More : CompactIcon::Block,
+					_button.interaction.hovered ? st::windowActiveTextFg->c : st::windowFg->c);
+				return;
+			}
+			if (plan.icon == Icon::Heart || plan.icon == Icon::HeartFill) {
+				if (plan.effect == LikeEffect::Burst) {
+					DrawLikeBurst(p, c, 18., input.progress, QColor(0xFF, 0x3B, 0x5C));
+				}
+				if (plan.effect != LikeEffect::None) {
+					p.translate(c);
+					p.scale(plan.scale, plan.scale);
+					p.translate(-c);
+				}
+				const auto filled = plan.icon == Icon::HeartFill;
+				PaintCompactIcon(p, rect(), filled ? CompactIcon::HeartFill : CompactIcon::Heart,
+					filled ? QColor(0xFF, 0x3B, 0x5C) : st::windowFg->c);
+				return;
+			}
+		}
+#endif
+		if (plan.icon == Icon::Heart || plan.icon == Icon::HeartFill) {
 			// Лайк: контурное сердце, после добавления в профиль закрашено.
 			auto heart = QPainterPath();
 			heart.moveTo(c + QPointF(0, 8.5));
@@ -7506,17 +11989,15 @@ private:
 				c + QPointF(14, -1),
 				c + QPointF(0, 8.5));
 			heart.closeSubpath();
-			const auto progress = _likeAnimation.value(1.);
-			if (progress < 1.) {
-				if (_liked) {
-					DrawLikeBurst(p, c, 18., progress, QColor(0xFF, 0x3B, 0x5C));
+			if (plan.effect != LikeEffect::None) {
+				if (plan.effect == LikeEffect::Burst) {
+					DrawLikeBurst(p, c, 18., input.progress, QColor(0xFF, 0x3B, 0x5C));
 				}
-				const auto scale = LikeScale(progress, _liked);
 				p.translate(c);
-				p.scale(scale, scale);
+				p.scale(plan.scale, plan.scale);
 				p.translate(-c);
 			}
-			if (_liked) {
+			if (plan.icon == Icon::HeartFill) {
 				p.setPen(Qt::NoPen);
 				p.setBrush(QColor(0xFF, 0x3B, 0x5C));
 			} else {
@@ -7531,16 +12012,16 @@ private:
 			p.drawPath(heart);
 			return;
 		}
-		if (_glyph == Glyph::More || _glyph == Glyph::Block) {
+		if (plan.icon == Icon::More || plan.icon == Icon::Block) {
 			const auto pen = QPen(
-				isOver() ? QColor(st::windowActiveTextFg->c) : QColor(st::windowFg->c),
+				_button.interaction.hovered ? QColor(st::windowActiveTextFg->c) : QColor(st::windowFg->c),
 				2.,
 				Qt::SolidLine,
 				Qt::RoundCap,
 				Qt::RoundJoin);
 			p.setPen(pen);
 			p.setBrush(Qt::NoBrush);
-			if (_glyph == Glyph::More) {
+			if (plan.icon == Icon::More) {
 				p.drawLine(c + QPointF(-8, 0), c + QPointF(8, 0));
 				p.drawLine(c + QPointF(0, -8), c + QPointF(0, 8));
 			} else {
@@ -7549,36 +12030,26 @@ private:
 			}
 			return;
 		}
-		if (_glyph == Glyph::Shuffle || _glyph == Glyph::Repeat) {
-			const auto &settings = Core::App().settings();
-			const auto shuffle = (_glyph == Glyph::Shuffle);
-			const auto mode = settings.playerRepeatMode();
-			const auto active = shuffle
-				? settings.playerOrderMode() == Media::OrderMode::Shuffle
-				: mode != Media::RepeatMode::None;
-			const auto &icon = shuffle
-				? st::mediaPlayerOrderIconShuffle
-				: mode == Media::RepeatMode::One
-				? st::mediaPlayerRepeatOneIcon
-				: st::mediaPlayerRepeatDisabledIcon;
+		if (plan.icon == Icon::Shuffle || plan.icon == Icon::Repeat || plan.icon == Icon::RepeatOne) {
+			const auto &icon = orderIcon(plan.icon);
 			const auto scale = 22. / std::max(icon.width(), icon.height());
 			p.translate(
 				c.x() - icon.width() * scale / 2.,
 				c.y() - icon.height() * scale / 2.);
 			p.scale(scale, scale);
-			icon.paint(p, QPoint(), icon.width(), active
+			icon.paint(p, QPoint(), icon.width(), plan.selected
 				? QColor(st::windowActiveTextFg->c)
 				: QColor(st::windowFg->c));
 			return;
 		}
-		if (_glyph == Glyph::Play) {
+		if (plan.backdrop == Backdrop::BodyPlay) {
 			auto fill = QColor(st::windowFg->c);
-			fill.setAlpha(isOver() ? 56 : 38);
+			fill.setAlpha(plan.alpha);
 			p.setBrush(fill);
 			p.drawEllipse(r.adjusted(2, 2, -2, -2));
 			p.setBrush(st::windowFg);
 			const auto u = r.width() / 100.;
-			if (_playing) {
+			if (plan.icon == Icon::Pause) {
 				p.drawRoundedRect(QRectF(c.x() - 14 * u, c.y() - 17 * u, 10 * u, 34 * u), 3 * u, 3 * u);
 				p.drawRoundedRect(QRectF(c.x() + 4 * u, c.y() - 17 * u, 10 * u, 34 * u), 3 * u, 3 * u);
 			} else {
@@ -7591,13 +12062,13 @@ private:
 			}
 			return;
 		}
-		if (isOver()) {
+		if (plan.backdrop == Backdrop::BodyHover) {
 			p.setBrush(st::windowBgOver);
 			p.drawEllipse(r);
 		}
 		p.setBrush(st::windowFg);
 		const auto u = r.width() / 48.;
-		const auto dir = (_glyph == Glyph::Next) ? 1. : -1.;
+		const auto dir = (plan.icon == Icon::Next) ? 1. : -1.;
 		auto tri = [&](double x) {
 			auto path = QPainterPath();
 			path.moveTo(c.x() + dir * (x - 8) * u, c.y() - 11 * u);
@@ -7610,14 +12081,11 @@ private:
 		p.drawRoundedRect(QRectF(c.x() + dir * 9 * u - 2 * u, c.y() - 11 * u, 4 * u, 22 * u), 1.5 * u, 1.5 * u);
 	}
 
-	Glyph _glyph;
+	const Role _role;
 	Fn<QColor()> _headerBackground;
 	const PlaybackBarColors *_playbackColors = nullptr;
-	bool _queueOpen = false;
-	bool _playing = false;
-	bool _liked = false;
 	Ui::Animations::Simple _likeAnimation;
-	bool _overlay = false;
+	RustButtonWidget::RoundState _button;
 	Ui::Animations::Simple _hover;
 	Ui::Animations::Simple _press;
 	Ui::Animations::Simple _pop;
@@ -7707,7 +12175,7 @@ void details::LoadPlaybackArtwork(const Track &track) {
 					SetCover(documentId, std::move(fallback));
 				}
 			});
-	});
+	}, true);
 }
 
 namespace {
@@ -7789,6 +12257,96 @@ struct NavColors {
 	QColor selected;
 };
 
+class ClipHeaderButton final : public Ui::RoundButton {
+public:
+	using Ui::RoundButton::RoundButton;
+
+	void setLoading(bool loading) {
+		if (std::exchange(_loading, loading) == loading) {
+			return;
+		}
+		if (loading) {
+			_spinner.start(st::defaultInfiniteRadialAnimation.linearPeriod);
+		} else {
+			_spinner.stop(anim::type::instant);
+		}
+		setToolTip(loading ? accessibilityName() : QString());
+		setAccessibleName(accessibilityName());
+		accessibilityNameChanged();
+		applyColors();
+	}
+
+	QString accessibilityName() override {
+		return _loading
+			? PlaylistText("Отменить загрузку клипа")
+			: Ui::RoundButton::accessibilityName();
+	}
+
+	void setColors(NavColors colors) {
+		if (_colors.track == colors.track && _colors.selected == colors.selected) {
+			return;
+		}
+		_colors = colors;
+		applyColors();
+	}
+
+protected:
+	void paintEvent(QPaintEvent *event) override {
+		Ui::RoundButton::paintEvent(event);
+		if (!_loading) {
+			return;
+		}
+		auto p = QPainter(this);
+		const auto diameter = style::ConvertScale(18);
+		const auto thickness = style::ConvertScale(2);
+		const auto area = QRect((width() - diameter) / 2, (height() - diameter) / 2,
+			diameter, diameter);
+		const auto pen = QPen(_loadingInk);
+		Ui::InfiniteRadialAnimation::Draw(
+			p, _spinner.computeState(), area.topLeft(), area.size(), width(), pen, thickness);
+	}
+
+	void onStateChanged(State was, StateChangeSource source) override {
+		Ui::RoundButton::onStateChanged(was, source);
+		applyColors();
+	}
+
+private:
+	void applyColors() {
+		if (!_colors.selected.isValid()) {
+			_loadingInk = st::windowFg->c;
+			setTextFgOverride(_loading ? std::optional<QColor>(Qt::transparent) : std::nullopt);
+			return;
+		}
+		auto background = _colors.selected;
+		if (isDisabled()) {
+			background = anim::color(background, _colors.track, .55);
+		} else if (isOver() || isDown()) {
+			background = anim::color(
+				background, ContrastingForeground(background), isDown() ? .18 : .10);
+		}
+		const auto foreground = ContrastingForeground(background);
+		const auto secondary = MusicSecondaryColor();
+		_loadingInk = foreground;
+		auto ripple = foreground;
+		ripple.setAlpha(32);
+		setBrushOverride(QBrush(background));
+		setTextFgOverride(_loading ? QColor(Qt::transparent)
+			: (isDisabled() && Ui::CountContrast(background, secondary) >= 4.5)
+			? secondary
+			: foreground);
+		setRippleOverride(ripple);
+	}
+
+	NavColors _colors;
+	QColor _loadingInk;
+	bool _loading = false;
+	Ui::InfiniteRadialAnimation _spinner{
+		[this] { update(); },
+		st::defaultInfiniteRadialAnimation,
+	};
+};
+
 [[nodiscard]] QColor MusicBackdropBase() {
 	return !Appearance::UseMaterial3() || IsLightMusicTheme()
 		? st::boxBg->c
@@ -7809,7 +12367,7 @@ public:
 	, _text(text)
 	, _colors(std::move(colors))
 	, _headerBackground(std::move(headerBackground))
-	, _centered(centered) {
+	, _nav{ {}, centered, false } {
 		setPointerCursor(true);
 		setFocusPolicy(Qt::TabFocus);
 		setAccessibleName(text);
@@ -7821,28 +12379,28 @@ public:
 	}
 
 	void setActive(bool active) {
-		if (_active != active) {
-			const auto from = _fade.value(_active ? 1. : 0.);
-			_active = active;
-			if (isPageTab()) {
-				accessibilityStateChanged({ .selected = true });
-			}
-			if (anim::Disabled() || PowerSaving::On(PowerSaving::kAnimations)) {
-				_fade.stop();
-				update();
-			} else {
-				_fade.start(
-					[=] { update(); },
-					from,
-					_active ? 1. : 0.,
-					kSwitchDuration,
-					anim::easeOutCubic);
-			}
+		const auto was = _nav.active;
+		if (!setNavState(RustButtonWidget::NavAction::Active, active)) {
+			return;
+		}
+		const auto from = _fade.value(was ? 1. : 0.);
+		if (isPageTab()) {
+			accessibilityStateChanged({ .selected = true });
+		}
+		if (anim::Disabled() || PowerSaving::On(PowerSaving::kAnimations)) {
+			_fade.stop();
+			update();
+		} else {
+			_fade.start(
+				[=] { update(); },
+				from,
+				_nav.active ? 1. : 0.,
+				kSwitchDuration,
+				anim::easeOutCubic);
 		}
 	}
 	void setCentered(bool centered) {
-		if (_centered != centered) {
-			_centered = centered;
+		if (setNavState(RustButtonWidget::NavAction::Centered, centered)) {
 			update();
 		}
 	}
@@ -7850,55 +12408,78 @@ public:
 	Ui::AccessibilityState accessibilityState() const override {
 		auto state = AbstractButton::accessibilityState();
 		state.selectable = isPageTab();
-		state.selected = isPageTab() && _active;
+		state.selected = isPageTab() && _nav.active;
 		return state;
 	}
 
 protected:
 	void onStateChanged(State was, StateChangeSource source) override {
 		AbstractButton::onStateChanged(was, source);
+		_nav.interaction = { isOver(), isDown() };
 		update();
 	}
 
 private:
+	bool setNavState(RustButtonWidget::NavAction action, bool value) {
+		using namespace RustButtonWidget;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		return mokagram_nav_button_action(_nav, action, value);
+#else
+		auto &field = (action == NavAction::Active) ? _nav.active : _nav.centered;
+		const auto changed = (field != value);
+		field = value;
+		return changed;
+#endif
+	}
+
 	void paint() {
+		using namespace RustButtonWidget;
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
 		const auto s = [](int v) { return style::ConvertScale(v); };
 		const auto font = PlayerStyle::kControlLabel.musicFont();
 		p.setFont(font);
-		auto inactive = isOver() ? st::windowFg->c : MusicSecondaryColor();
-		auto active = MusicTabActiveInk(st::windowFg->c);
 		const auto background = _headerBackground ? _headerBackground() : QColor();
-		if (background.isValid()) {
-			inactive = active = PaintPlayerHeaderButton(p, rect(), background, isOver(), isDown());
-		} else if (_colors) {
+		const auto header = background.isValid();
+		const auto palette = bool(_colors);
+		const auto fade = _fade.value(_nav.active ? 1. : 0.);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto plan = mokagram_nav_button_plan(_nav, fade, header, palette, hasFocus());
+#else
+		const auto plan = NavPlan{
+			.fade = fade,
+			.backdrop = header ? NavBackdrop::Header : palette ? NavBackdrop::Track : NavBackdrop::Plain,
+			.centered = _nav.centered || header,
+			.hovered = _nav.interaction.hovered,
+			.pressed = _nav.interaction.pressed,
+			.focused = hasFocus(),
+		};
+#endif
+		auto inactive = plan.hovered ? st::windowFg->c : MusicSecondaryColor();
+		auto active = MusicTabActiveInk(st::windowFg->c);
+		if (plan.backdrop == NavBackdrop::Header) {
+			inactive = active = PaintPlayerHeaderButton(p, rect(), background, plan.hovered, plan.pressed);
+		} else if (plan.backdrop == NavBackdrop::Track) {
 			const auto colors = _colors();
 			if (Ui::CountContrast(colors.track, inactive) < 4.5) {
 				inactive = ContrastingForeground(colors.track);
 			}
 			if (Appearance::UseMaterial3()) {
-				const auto nearWhite = std::min({
-					colors.selected.red(), colors.selected.green(), colors.selected.blue(),
-				}) >= 224;
-				active = nearWhite ? QColor(Qt::black) : QColor(Qt::white);
+				active = ContrastingForeground(colors.selected);
 			} else if (Ui::CountContrast(colors.track, active) < 4.5) {
 				active = inactive;
 			}
 		}
-		p.setPen(anim::color(
-			inactive,
-			active,
-			_fade.value(_active ? 1. : 0.)));
-		const auto centered = _centered || background.isValid();
+		p.setPen(anim::color(inactive, active, plan.fade));
+		const auto centered = plan.centered;
 		const auto inset = std::min(s(centered ? PlayerStyle::kSpace4 : PlayerStyle::kSpace16), width() / 2);
 		const auto inner = rect().adjusted(inset, 0, -inset, 0);
-		p.drawText(
+		PlayerText::DrawLabel(p,
 			inner,
 			(centered ? Qt::AlignHCenter : Qt::AlignLeft) | Qt::AlignVCenter,
 			QFontMetrics(font).elidedText(_text, Qt::ElideRight, inner.width()));
-		if (hasFocus()) {
-			p.setPen(QPen(background.isValid() ? inactive : st::windowFg->c, s(1)));
+		if (plan.focused) {
+			p.setPen(QPen(plan.backdrop == NavBackdrop::Header ? inactive : st::windowFg->c, s(1)));
 			p.setBrush(Qt::NoBrush);
 			const auto radius = MusicControlRadius(s(18));
 			p.drawRoundedRect(rect().adjusted(s(2), s(2), -s(2), -s(2)),
@@ -7910,8 +12491,7 @@ private:
 	Fn<NavColors()> _colors;
 	Fn<QColor()> _headerBackground;
 	Ui::Animations::Simple _fade;
-	bool _centered = false;
-	bool _active = false;
+	RustButtonWidget::NavState _nav;
 
 };
 
@@ -7924,11 +12504,15 @@ public:
 		setPointerCursor(true);
 		setClickedCallback([=] {
 			const auto x = mapFromGlobal(QCursor::pos()).x();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			const auto index = PlayerControls::mokagram_segmented_pick(x, width(), int(_labels.size()));
+#else
 			const auto index = std::clamp(
 				x * int(_labels.size()) / std::max(width(), 1),
 				0,
 				int(_labels.size()) - 1);
-			if (index != _index) {
+#endif
+			if (index >= 0 && index != selectedIndex()) {
 				setIndex(index);
 				chosen(index);
 			}
@@ -7940,13 +12524,28 @@ public:
 	}
 
 	void setIndex(int index) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto previous = PlayerControls::mokagram_segmented_select(_selection, index);
+		if (previous != index) {
+			_slide.start([=] { update(); }, previous, index, 220, anim::easeOutCubic);
+		}
+#else
 		if (_index != index) {
 			_slide.start([=] { update(); }, _index, index, 220, anim::easeOutCubic);
 			_index = index;
 		}
+#endif
 	}
 
 private:
+	[[nodiscard]] int selectedIndex() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		return _selection.index;
+#else
+		return _index;
+#endif
+	}
+
 	void paint() {
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
@@ -7954,29 +12553,44 @@ private:
 		PaintMusicTabTrack(p, rect(), st::windowBgOver->c, height() / 2.);
 		const auto count = int(_labels.size());
 		const auto inset = s(3);
+		const auto at = _slide.value(selectedIndex());
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto visual = PlayerControls::mokagram_segmented_paint(width(), inset, count, at);
+#else
 		const auto segment = (width() - 2 * inset) / double(count);
-		const auto at = _slide.value(_index);
+		const auto visual = PlayerControls::SegmentPaint{ inset + segment * at, segment };
+#endif
 		const auto active = QRectF(
-			inset + segment * at,
+			visual.x,
 			inset,
-			segment,
+			visual.width,
 			height() - 2 * inset);
 		PaintMusicTabSelection(p, active, st::windowActiveTextFg->c);
 		auto font = st::semiboldFont->f;
 		font.setPixelSize(s(15));
 		p.setFont(font);
 		for (auto i = 0; i != count; ++i) {
-			const auto mix = std::clamp(1. - std::abs(at - i), 0., 1.);
-			p.setPen(anim::color(st::windowSubTextFg, MusicTabActiveInk(Qt::white), mix));
-			p.drawText(
-				QRectF(inset + segment * i, 0, segment, height()),
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			const auto label = PlayerControls::mokagram_segmented_label(inset, visual.width, at, i);
+#else
+			const auto label = PlayerControls::SegmentLabel{
+				inset + visual.width * i, std::clamp(1. - std::abs(at - i), 0., 1.),
+			};
+#endif
+			p.setPen(anim::color(st::windowSubTextFg, MusicTabActiveInk(Qt::white), label.inkMix));
+			PlayerText::DrawLabel(p,
+				QRectF(label.x, 0, visual.width, height()),
 				Qt::AlignCenter,
 				_labels[i]);
 		}
 	}
 
 	std::vector<QString> _labels;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	PlayerControls::Segmented _selection;
+#else
 	int _index = 0;
+#endif
 	Ui::Animations::Simple _slide;
 
 };
@@ -8050,13 +12664,13 @@ protected:
 			p.drawRoundedRect(QRect(x, center - height / 2, width, height),
 				height / 2., height / 2.);
 		};
-		PaintMusicCard(p, rect().adjusted(0, featuredHeight, 0, 0));
+		PaintMusicCard(this, p, rect().adjusted(0, featuredHeight, 0, 0));
 		p.setBrush(base);
 		if (featured && event->rect().top() < featuredHeight) {
 			const auto center = s(kFeaturedArtistHeight) / 2;
 			const auto side = s(kFeaturedArtistArtSize);
 			const auto card = QRect(0, 0, width(), s(kFeaturedArtistHeight));
-			PaintMusicCard(p, card);
+			PaintMusicCard(this, p, card);
 			p.setBrush(base);
 			p.drawEllipse(QRect(s(kGroupedTrackLeadingInset), center - side / 2, side, side));
 			const auto textLeft = s(kGroupedTrackLeadingInset + kGroupedTrackTextGap) + side;
@@ -8112,6 +12726,50 @@ private:
 	const bool _collection;
 	Ui::Animations::Basic _animation;
 };
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+class MusicSearchField final : public QLineEdit {
+public:
+	using QLineEdit::QLineEdit;
+
+protected:
+	void paintEvent(QPaintEvent *event) override {
+		{
+			auto p = QPainter(this);
+			const auto material = Appearance::UseMaterial3();
+			const auto radius = MusicControlRadius(height() / 2);
+			PaintViewSolid(p, rect(), (material ? st::windowBgOver : st::windowBg)->c, radius);
+			if (hasFocus() || !material) {
+				auto path = QPainterPath();
+				const auto border = style::ConvertScale(1);
+				const auto inset = border / 2.;
+				const auto corner = std::max(radius - inset, 0.);
+				path.addRoundedRect(QRectF(rect()).adjusted(inset, inset, -inset, -inset),
+					corner, corner);
+				PaintViewStroke(p, path, QPen(
+					(hasFocus() ? st::windowActiveTextFg : st::inputBorderFg)->c, border));
+			}
+		}
+		QLineEdit::paintEvent(event);
+	}
+};
+
+class QueueSearchField final : public Ui::InputField {
+public:
+	using Ui::InputField::InputField;
+
+protected:
+	void paintEvent(QPaintEvent *event) override {
+		if (Appearance::UseMaterial3()) {
+			auto p = QPainter(this);
+			const auto inset = style::ConvertScale(1) * .75;
+			PaintViewSolid(p, QRectF(rect()).adjusted(inset, inset, -inset, -inset),
+				st::boxBg->c, style::ConvertScale(14) - inset);
+		}
+		Ui::InputField::paintEvent(event);
+	}
+};
+#endif
 
 class SearchIndicator final : public QWidget {
 public:
@@ -8173,13 +12831,123 @@ private:
 	bool _loading = false;
 };
 
+using RustPlayerView::PaintOp;
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+template <typename Paint>
+[[nodiscard]] RustPlayerView::PaintSink ViewPaintSink(const Paint &paint) {
+	return { &paint, [](const void *context, PaintOp op, double opacity) noexcept {
+		(*static_cast<const Paint*>(context))(op, opacity);
+	} };
+}
+#endif
+
 constexpr auto kBarHeight = 108;
 constexpr auto kBarMaxWidth = 1040;
 constexpr auto kBarCover = 72;
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+[[nodiscard]] const RustPlayerView::Metrics &FullscreenViewMetrics() {
+	using namespace PlayerStyle;
+	static auto scale = 0;
+	static auto metrics = RustPlayerView::Metrics{};
+	const auto currentScale = style::Scale();
+	if (scale != currentScale) {
+		const auto s = [=](int value) { return style::ConvertScale(value, currentScale); };
+		metrics = {
+			.space2 = s(kSpace2),
+			.space4 = s(kSpace4),
+			.space8 = s(kSpace8),
+			.space12 = s(kSpace12),
+			.space16 = s(kSpace16),
+			.space24 = s(kSpace24),
+			.space32 = s(kSpace32),
+			.headerHeight = s(40),
+			.headerDoubleHeight = s(80),
+			.backWidth = s(96),
+			.navMinWidth = s(240),
+			.navMaxWidth = s(900),
+			.verticalNavWidth = s(720),
+			.detailNavWidth = s(540),
+			.barHeight = s(kBarHeight),
+			.barMaxWidth = s(kBarMaxWidth),
+			.barCover = s(kBarCover),
+			.ultraWidth = s(560),
+			.compactWidth = s(900),
+			.barInfoMaxWidth = s(380),
+			.queueMinWidth = s(280),
+			.queueMaxWidth = s(360),
+			.wideCoverWidth = s(800),
+			.coverColumnMin = s(190),
+			.coverColumnMax = s(460),
+			.wideCoverMax = s(420),
+			.narrowCoverHeightMax = s(360),
+			.coverMin = s(128),
+			.coverInfoHeight = kTrackTitle.lineHeight() + s(kSpace2) + kTrackArtist.lineHeight(),
+			.timeWidth = s(44),
+			.seekRowMaxWidth = s(568),
+			.volumeWidth = s(28) + s(100),
+			.listMaxWidth = s(kMusicListMaxWidth),
+		};
+		scale = currentScale;
+	}
+	return metrics;
+}
+
+[[nodiscard]] RustPlayerView::Rect ViewRect(QRect rect) {
+	return { rect.x(), rect.y(), rect.width(), rect.height() };
+}
+
+[[nodiscard]] QPoint ViewPoint(RustPlayerView::Point point) {
+	return { point.x, point.y };
+}
+
+[[nodiscard]] RustPlayerView::Size ViewSize(QSize size) {
+	return { size.width(), size.height() };
+}
+#endif
 constexpr auto kBarRadius = 40;
-constexpr auto kHomeTrendingSection = 3;
+using HomeExpandedShelfKind = RustPlayerView::HomeExpandedShelfKind;
+constexpr auto kHomeWrappedSection = -1;
+constexpr auto kHomeFavoritesSection = int(HomeExpandedShelfKind::Favorites);
+constexpr auto kHomeTrendingSection = int(HomeExpandedShelfKind::Trending);
+constexpr auto kHomeWeeklySection = int(HomeExpandedShelfKind::Weekly);
+constexpr auto kHomeDailySection = int(HomeExpandedShelfKind::Daily);
+[[maybe_unused]] constexpr auto kHomeFirstRecommendationSection = int(HomeExpandedShelfKind::RecommendationPage);
+
+[[nodiscard]] int HomeRecommendationShelfId(int page) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	return RustPlayerView::mokagram_home_recommendation_shelf_id(page);
+#else
+	return kHomeFirstRecommendationSection + 2 * page;
+#endif
+}
+
+[[nodiscard]] RustPlayerView::HomeExpandedShelf HomeExpandedShelf(int section, int pages) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	auto result = RustPlayerView::HomeExpandedShelf{};
+	RustPlayerView::mokagram_home_expanded_shelf(section, pages, result);
+	return result;
+#else
+	using Kind = HomeExpandedShelfKind;
+	if (section >= kHomeFirstRecommendationSection) {
+		const auto offset = section - kHomeFirstRecommendationSection;
+		const auto page = offset / 2;
+		if (offset % 2 == 0 && page < pages) {
+			return { page, Kind::RecommendationPage, true, page == 0 };
+		}
+	}
+	const auto kind = (section == kHomeFavoritesSection) ? Kind::Favorites
+		: (section == kHomeTrendingSection) ? Kind::Trending
+		: (section == kHomeWeeklySection) ? Kind::Weekly
+		: (section == kHomeDailySection) ? Kind::Daily
+		: Kind::ForYou;
+	return { 0, kind, false, true };
+#endif
+}
 constexpr auto kSeekFrameInterval = 33;
 constexpr auto kBackdropFrameInterval = 100;
+constexpr auto kClipPaletteInterval = 60;
 constexpr auto kHomeSideGlowMin = 96;
 
 [[nodiscard]] int PlaybackBarRadius() {
@@ -8216,17 +12984,18 @@ void PaintHomeSideGlow(
 		(side - minimum) / double(style::ConvertScale(64)), 1.);
 	const auto opacity = light ? (.32 + .12 * pulse) : (.68 + .18 * pulse);
 	tint.setAlphaF(std::min(tint.alphaF() * strength * opacity, .82));
+	const auto depth = style::ConvertScale(64);
 	const auto width = window.width();
 	const auto height = window.height();
 	auto transparent = tint;
 	transparent.setAlpha(0);
-	auto glow = QLinearGradient(0., 0., side, 0.);
+	auto glow = QLinearGradient(0., 0., depth, 0.);
 	glow.setColorAt(0., tint);
 	glow.setColorAt(1., transparent);
-	p.fillRect(QRect(0, 0, side, height), glow);
+	p.fillRect(QRect(0, 0, depth, height), glow);
 	glow.setStart(width, 0.);
-	glow.setFinalStop(width - side, 0.);
-	p.fillRect(QRect(width - side, 0, side, height), glow);
+	glow.setFinalStop(width - depth, 0.);
+	p.fillRect(QRect(width - depth, 0, depth, height), glow);
 }
 
 struct PlayerSpringSpec {
@@ -8253,12 +13022,22 @@ public:
 	explicit PlayerSpring(Callback callback)
 	: _animation([this, callback = std::move(callback)](crl::time now) {
 		const auto enabled = PlayerMotionEnabled();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto elapsed = (enabled && now > _last)
+			? (now - _last) / (1000. * anim::SlowMultiplier())
+			: 0.;
+		if (enabled && now > _last) {
+			_last = now;
+		}
+		const auto keep = enabled && RustPlayerView::mokagram_player_view_spring_tick(_state, elapsed);
+#else
 		if (enabled && now > _last) {
 			step((now - _last) / (1000. * anim::SlowMultiplier()));
 			_last = now;
 		}
 		const auto keep = enabled
 			&& (std::abs(_value - _target) >= 0.001 || std::abs(_velocity) >= 0.02);
+#endif
 		if (!keep) {
 			stop();
 		}
@@ -8273,6 +13052,16 @@ public:
 			return;
 		}
 		const auto running = animating();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (running && _state.target == target) {
+			return;
+		}
+		if (!RustPlayerView::mokagram_player_view_spring_start(
+				_state, from, target, spec.damping, spec.stiffness, running)) {
+			stop();
+			return;
+		}
+#else
 		if (running) {
 			if (_target == target) {
 				return;
@@ -8290,6 +13079,7 @@ public:
 		const auto frequency = std::sqrt(spec.stiffness);
 		_decay = spec.damping * frequency;
 		_oscillation = std::sqrt(1. - spec.damping * spec.damping) * frequency;
+#endif
 		_last = crl::now();
 		if (!running) {
 			_animation.start();
@@ -8304,16 +13094,27 @@ public:
 
 	[[nodiscard]] bool animating() const { return _animation.animating(); }
 	[[nodiscard]] double value(double target) const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		return animating() ? _state.value : target;
+#else
 		return animating() ? _value : target;
+#endif
 	}
 	[[nodiscard]] double unitValue(double target) const {
 		return std::clamp(value(target), 0., 1.);
 	}
 	[[nodiscard]] double velocity() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		return animating() ? _state.velocity : 0.;
+#else
 		return animating() ? _velocity : 0.;
+#endif
 	}
 
 private:
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	RustPlayerView::Spring _state;
+#else
 	void step(double dt) {
 		// Exact solution for critical and under damping, even on a dropped frame.
 		const auto x = _value - _target;
@@ -8335,6 +13136,7 @@ private:
 	double _target = 0.;
 	double _decay = 0.;
 	double _oscillation = 0.;
+#endif
 	crl::time _last = 0;
 	Ui::Animations::Basic _animation;
 };
@@ -8345,6 +13147,381 @@ private:
 	return QRectF(QPointF(source.width() - crop.width(), source.height() - crop.height()) / 2., crop);
 }
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+struct ViewRasterLayer {
+	QImage image;
+	QRectF source;
+	QColor color;
+	double opacity = 0.;
+};
+
+[[nodiscard]] RustPlayerView::RasterLayer ViewRasterSource(const ViewRasterLayer &layer) {
+	const auto &source = layer.image;
+	const auto &rect = layer.source;
+	return {
+		.pixels = reinterpret_cast<const std::uint32_t*>(source.constBits()),
+		.width = std::size_t(source.width()),
+		.height = std::size_t(source.height()),
+		.stride = std::size_t(source.bytesPerLine()) / sizeof(std::uint32_t),
+		.source = { rect.x(), rect.y(), rect.width(), rect.height() },
+		.color = layer.color.isValid() ? layer.color.rgba() : 0U,
+		.opacity = layer.opacity,
+	};
+}
+
+[[nodiscard]] ViewRasterLayer ViewCoverLayer(
+		const QImage &image,
+		QSizeF size,
+		QColor color,
+		double opacity) {
+	return {
+		.image = opacity > 0. ? image.convertToFormat(QImage::Format_ARGB32_Premultiplied) : QImage(),
+		.source = image.isNull() ? QRectF() : CoverSourceRect(image.size(), size),
+		.color = color,
+		.opacity = opacity,
+	};
+}
+
+[[nodiscard]] QImage RasterizePlayerView(
+		QRectF rect,
+		QRect pixels,
+		double ratio,
+		const QPainterPath &outline,
+		const std::array<ViewRasterLayer, 3> &layers,
+		double shade,
+		bool evenOdd) {
+	const auto scale = QTransform::fromScale(ratio, ratio);
+	auto image = QImage(pixels.size(), QImage::Format_ARGB32_Premultiplied);
+	if (image.isNull()) {
+		return {};
+	}
+	image.fill(Qt::transparent);
+	image.setDevicePixelRatio(ratio);
+	auto points = std::vector<RustPlayerView::RasterPoint>();
+	const auto polygon = outline.toFillPolygon(scale);
+	points.reserve(polygon.size());
+	for (const auto &point : polygon) {
+		points.push_back({ point.x() - pixels.x(), point.y() - pixels.y() });
+	}
+	const auto local = scale.mapRect(rect).translated(-pixels.topLeft());
+	RustPlayerView::RasterLayer sources[3] = {};
+	for (auto i = 0; i != int(layers.size()); ++i) {
+		sources[i] = ViewRasterSource(layers[i]);
+	}
+	if (!RustPlayerView::mokagram_player_view_raster(
+			{ reinterpret_cast<std::uint32_t*>(image.bits()),
+				std::size_t(image.width()), std::size_t(image.height()) },
+			{ local.x(), local.y(), local.width(), local.height() },
+			points.data(), points.size(), sources, shade, evenOdd)) {
+		return {};
+	}
+	return image;
+}
+
+[[nodiscard]] bool PaintViewRaster(
+		QPainter &p,
+		QRectF rect,
+		const QPainterPath &outline,
+		const std::array<ViewRasterLayer, 3> &layers,
+		double shade = 0.,
+		bool evenOdd = false) {
+	const auto bounds = p.hasClipping() ? rect.intersected(p.clipBoundingRect()) : rect;
+	if (bounds.isEmpty() || outline.isEmpty()) {
+		return true;
+	}
+	const auto ratio = p.device()->devicePixelRatioF();
+	const auto pixels = QTransform::fromScale(ratio, ratio).mapRect(bounds).toAlignedRect();
+	const auto image = RasterizePlayerView(rect, pixels, ratio, outline, layers, shade, evenOdd);
+	if (image.isNull()) {
+		return false;
+	}
+	p.drawImage(QPointF(pixels.topLeft()) / ratio, image);
+	return true;
+}
+
+struct ViewRasterKey {
+	qint64 content;
+	QRectF rect;
+	double ratio;
+	double radius;
+
+	friend bool operator==(const ViewRasterKey &a, const ViewRasterKey &b) {
+		return a.content == b.content && a.ratio == b.ratio && a.radius == b.radius
+			&& a.rect.x() == b.rect.x() && a.rect.y() == b.rect.y()
+			&& a.rect.width() == b.rect.width() && a.rect.height() == b.rect.height();
+	}
+
+	friend size_t qHash(const ViewRasterKey &key, size_t seed) noexcept {
+		return qHashMulti(seed, key.content, key.rect.x(), key.rect.y(),
+			key.rect.width(), key.rect.height(), key.ratio, key.radius);
+	}
+};
+
+void PaintViewSolid(
+		QPainter &p,
+		QRectF rect,
+		QColor color,
+		double radius,
+		bool cacheSurface) {
+	if (radius <= 0.) {
+		// Fill the backing store directly, including during full-window repaints.
+		p.fillRect(rect, color);
+		return;
+	}
+	const auto layers = std::array<ViewRasterLayer, 3>{ ViewRasterLayer{
+		.image = {}, .source = {}, .color = color, .opacity = 1.,
+	} };
+	if (cacheSurface) {
+		if (rect.isEmpty() || (p.hasClipping() && !p.clipBoundingRect().intersects(rect))) {
+			return;
+		}
+		const auto ratio = p.device()->devicePixelRatioF();
+		const auto pixels = QTransform::fromScale(ratio, ratio).mapRect(rect).toAlignedRect();
+		const auto bytes = qint64(pixels.width()) * pixels.height() * qint64(sizeof(std::uint32_t));
+		constexpr auto kSurfaceBytes = 2 * 1024 * 1024;
+		if (bytes <= kSurfaceBytes) {
+			// Cards at rest share the same raster even when they occupy different slots.
+			const auto origin = QPointF(pixels.topLeft()) / ratio;
+			const auto local = rect.translated(-origin);
+			const auto key = ViewRasterKey{ color.rgba(), local, ratio, radius };
+			static auto cache = QCache<ViewRasterKey, QImage>(8 * 1024 * 1024);
+			if (const auto image = cache.object(key)) {
+				p.drawImage(origin, *image);
+				return;
+			}
+			auto outline = QPainterPath();
+			outline.addRoundedRect(local, radius, radius);
+			auto image = RasterizePlayerView(local, QRect(QPoint(), pixels.size()),
+				ratio, outline, layers, 0., false);
+			if (!image.isNull()) {
+				p.drawImage(origin, image);
+				const auto cost = image.sizeInBytes();
+				cache.insert(key, new QImage(std::move(image)), cost);
+				return;
+			}
+		}
+	}
+	auto path = QPainterPath();
+	path.addRoundedRect(rect, radius, radius);
+	if (!PaintViewRaster(p, rect, path, layers)) {
+		p.fillPath(path, color);
+	}
+}
+
+void PaintViewStroke(QPainter &p, const QPainterPath &path, const QPen &pen) {
+	if (path.isEmpty()) {
+		return;
+	}
+	const auto outline = QPainterPathStroker(pen).createStroke(path);
+	const auto layers = std::array<ViewRasterLayer, 3>{ ViewRasterLayer{
+		.image = {}, .source = {}, .color = pen.color(), .opacity = 1.,
+	} };
+	if (!PaintViewRaster(p, outline.boundingRect(), outline, layers, 0., true)) {
+		p.strokePath(path, pen);
+	}
+}
+
+void PaintViewBitmap(QPainter &p, QRectF rect, const QImage &image, double radius) {
+	if (image.isNull()) {
+		return;
+	}
+	auto path = QPainterPath();
+	if (radius > 0.) {
+		path.addRoundedRect(rect, radius, radius);
+	} else {
+		path.addRect(rect);
+	}
+	const auto layers = std::array<ViewRasterLayer, 3>{ ViewRasterLayer{
+		.image = image,
+		.source = image.rect(),
+		.color = {},
+		.opacity = 1.,
+	} };
+	if (!PaintViewRaster(p, rect, path, layers)) {
+		p.save();
+		p.setClipPath(path, Qt::IntersectClip);
+		p.drawImage(rect, image);
+		p.restore();
+	}
+}
+
+void PaintViewCover(QPainter &p, QRectF rect, const QImage &image, double radius) {
+	if (rect.isEmpty() || (p.hasClipping() && !p.clipBoundingRect().intersects(rect))) {
+		return;
+	}
+	const auto ratio = p.device()->devicePixelRatioF();
+	const auto pixels = QTransform::fromScale(ratio, ratio).mapRect(rect).toAlignedRect();
+	constexpr auto kCacheBytes = 32 * 1024 * 1024;
+	constexpr auto kMaxCoverBytes = 4 * 1024 * 1024;
+	const auto bytes = qint64(pixels.width()) * pixels.height() * qint64(sizeof(std::uint32_t));
+	if (bytes > kMaxCoverBytes) {
+		PaintViewBitmap(p, rect, image, radius);
+		return;
+	}
+	// Keep the subpixel offset while allowing the same raster to move with the list.
+	const auto origin = QPointF(pixels.topLeft()) / ratio;
+	const auto local = rect.translated(-origin);
+	const auto key = ViewRasterKey{ image.cacheKey(), local, ratio, radius };
+	static auto cache = QCache<ViewRasterKey, QImage>(kCacheBytes);
+	if (const auto raster = cache.object(key)) {
+		p.drawImage(origin, *raster);
+		return;
+	}
+
+	auto outline = QPainterPath();
+	if (radius > 0.) {
+		outline.addRoundedRect(local, radius, radius);
+	} else {
+		outline.addRect(local);
+	}
+	const auto layers = std::array<ViewRasterLayer, 3>{ ViewRasterLayer{
+		.image = image.convertToFormat(QImage::Format_ARGB32_Premultiplied),
+		.source = image.rect(),
+		.color = {},
+		.opacity = 1.,
+	} };
+	auto raster = RasterizePlayerView(
+		local, QRect(QPoint(), pixels.size()), ratio, outline, layers, 0., false);
+	if (raster.isNull()) {
+		PaintViewBitmap(p, rect, image, radius);
+		return;
+	}
+	p.drawImage(origin, raster);
+	const auto cost = raster.sizeInBytes();
+	cache.insert(key, new QImage(std::move(raster)), cost);
+}
+
+struct PlayerCoverSamples {
+	ViewRasterKey key{};
+	QImage image;
+
+	[[nodiscard]] ViewRasterLayer layer(
+			const QPixmap &cover,
+			QRectF rect,
+			QRect pixels,
+			double ratio,
+			QColor color,
+			double opacity) {
+		if (cover.isNull() || opacity <= 0.) {
+			return ViewCoverLayer({}, rect.size(), color, opacity);
+		}
+		const auto local = QTransform::fromScale(ratio, ratio).mapRect(rect).translated(-pixels.topLeft());
+		const auto next = ViewRasterKey{ cover.cacheKey(), local, ratio, 0. };
+		if (image.isNull() || key != next || pixels.size() != image.size()) {
+			const auto source = ViewCoverLayer(cover.toImage(), rect.size(), color, 1.);
+			constexpr auto kMaxBytes = 8 * 1024 * 1024;
+			if (source.image.isNull()
+				|| qint64(pixels.width()) * pixels.height() * sizeof(QRgb) > kMaxBytes) {
+				image = {};
+				return { source.image, source.source, color, opacity };
+			}
+			// Cache the crop before rounding or shading. Both effects must be
+			// applied just once, after blending the two covers.
+			auto bounds = QPainterPath();
+			bounds.addRect(QRectF(QPointF(pixels.topLeft()) / ratio, QSizeF(pixels.size()) / ratio));
+			image = RasterizePlayerView(rect, pixels, ratio, bounds, { source, {}, {} }, 0., false);
+			if (image.isNull()) {
+				return { source.image, source.source, color, opacity };
+			}
+			key = next;
+		}
+		return { image, local, color, opacity };
+	}
+};
+
+struct PlayerSurfaceRaster {
+	bool paint(
+			QPainter &p,
+			QRectF rect,
+			double radius,
+			double smoothing,
+			QColor color,
+			const QPixmap *artwork = nullptr,
+			double shade = 0.,
+			const QPixmap *previous = nullptr,
+			double fade = 1.) {
+		if (rect.isEmpty() || (p.hasClipping() && !p.clipBoundingRect().intersects(rect))) {
+			return true;
+		}
+		const auto ratio = p.device()->devicePixelRatioF();
+		const auto pixels = QTransform::fromScale(ratio, ratio).mapRect(rect).toAlignedRect();
+		const auto origin = QPointF(pixels.topLeft()) / ratio;
+		const auto local = rect.translated(-origin);
+		const auto key = ViewRasterKey{ artwork ? artwork->cacheKey() : 0, local, ratio, radius };
+		const auto previousKey = previous ? previous->cacheKey() : 0;
+		if (_image.isNull() || key != _key || color != _color
+			|| smoothing != _smoothing || shade != _shade
+			|| previousKey != _previousKey || fade != _fade) {
+			auto layers = std::array<ViewRasterLayer, 3>{};
+			if (previous && artwork) {
+				if (previousKey != key.content && previousKey == _current.key.content) {
+					_previous = std::exchange(_current, PlayerCoverSamples{});
+				}
+				layers[0] = _previous.layer(*previous, rect, pixels, ratio, color, 1. - fade);
+				layers[1] = _current.layer(*artwork, rect, pixels, ratio, color, fade);
+			} else {
+				_previous = {};
+				layers[0] = artwork
+					? _current.layer(*artwork, rect, pixels, ratio, color, 1.)
+					: ViewCoverLayer({}, local.size(), color, 1.);
+			}
+			_image = RasterizePlayerView(rect, pixels, ratio,
+				Ui::SquirclePath(rect, radius, smoothing), layers, shade, false);
+			_key = key;
+			_color = color;
+			_smoothing = smoothing;
+			_shade = shade;
+			_previousKey = previousKey;
+			_fade = fade;
+		}
+		if (_image.isNull()) {
+			return false;
+		}
+		p.drawImage(origin, _image);
+		return true;
+	}
+
+private:
+	ViewRasterKey _key{};
+	QColor _color;
+	double _smoothing = 0.;
+	double _shade = 0.;
+	qint64 _previousKey = 0;
+	double _fade = 1.;
+	PlayerCoverSamples _current;
+	PlayerCoverSamples _previous;
+	QImage _image;
+};
+
+void PaintViewTabTrack(QPainter &p, QRectF rect, QColor materialColor, double radius) {
+	if (Appearance::UseMaterial3()) {
+		PaintViewSolid(p, rect, materialColor, radius);
+	} else {
+		PaintViewSolid(p, rect, st::windowBg->c);
+		const auto line = st::lineWidth;
+		PaintViewSolid(p, QRectF(rect.left(), rect.bottom() - line, rect.width(), line), st::shadowFg->c);
+	}
+}
+
+void PaintViewTabSelection(QPainter &p, QRectF rect, QColor materialColor) {
+	if (Appearance::UseMaterial3()) {
+		PaintViewSolid(p, rect, materialColor, rect.height() / 2.);
+	} else {
+		const auto line = style::ConvertScale(2);
+		PaintViewSolid(p, QRectF(rect.left(), rect.bottom() - line, rect.width(), line),
+			st::windowActiveTextFg->c);
+	}
+}
+#else
+void PaintViewTabTrack(QPainter &p, QRectF rect, QColor color, double radius) {
+	PaintMusicTabTrack(p, rect, color, radius);
+}
+
+void PaintViewTabSelection(QPainter &p, QRectF rect, QColor color) {
+	PaintMusicTabSelection(p, rect, color);
+}
+#endif
+
 class CoverTransition final {
 public:
 	void prepare(
@@ -8354,79 +13531,422 @@ public:
 			double expandedRadius) {
 		_fromRect = compact;
 		_toRect = expanded;
-		_fromPath = preparePath(compact, compactRadius, PlaybackCornerSmoothing());
-		_toPath = preparePath(expanded, expandedRadius, 0.);
-		Expects(_fromPath.elementCount() == _toPath.elementCount());
-		_path = _fromPath;
+		_fromRadius = compactRadius;
+		_toRadius = expandedRadius;
+		update(0.);
 	}
 	void update(double progress) {
+		_expanded = std::clamp(progress, 0., 1.);
 		_rect = QRectF(
-			_fromRect.topLeft() + (_toRect.topLeft() - _fromRect.topLeft()) * progress,
-			_fromRect.size() + (_toRect.size() - _fromRect.size()) * progress);
-		_expanded = progress;
-		// Keep the same path storage after the first update of a transition.
-		for (auto i = 0; i != _path.elementCount(); ++i) {
-			const auto from = _fromPath.elementAt(i);
-			const auto to = _toPath.elementAt(i);
-			_path.setElementPositionAt(
-				i, progress == 1. ? to.x : from.x + (to.x - from.x) * progress,
-				progress == 1. ? to.y : from.y + (to.y - from.y) * progress);
-		}
-		if (progress == 1.) {
-			_rect = _toRect;
-		}
+			_fromRect.topLeft() + (_toRect.topLeft() - _fromRect.topLeft()) * _expanded,
+			_fromRect.size() + (_toRect.size() - _fromRect.size()) * _expanded);
+		// Mokagram: Qt may remove degenerate segments at any scale.
+		// Interpolate geometry instead of indexing two incompatible paths.
+		const auto radius = _fromRadius + (_toRadius - _fromRadius) * _expanded;
+		_path = _rect.isEmpty() ? QPainterPath() : Ui::SquirclePath(
+			_rect, radius, PlaybackCornerSmoothing() * (1. - _expanded));
 	}
 	[[nodiscard]] const QRectF &rect() const { return _rect; }
 	[[nodiscard]] const QPainterPath &path() const { return _path; }
 	[[nodiscard]] double expanded() const { return _expanded; }
 
 private:
-	static QPainterPath preparePath(QRectF rect, double radius, double smoothing) {
-		const auto source = Ui::SquirclePath(rect, radius, smoothing);
-		if (source.elementCount() == 41) return source;
-		// Qt removes zero-length curves and sides. Restore three cubics per
-		// corner, including the degenerate cubics beside a circular arc.
-		auto result = Ui::SquirclePath(QRectF(0., 0., 1., 1.), 0.1);
-		auto curves = 0;
-		for (auto i = 0; i != source.elementCount(); ++i) {
-			if (source.elementAt(i).isCurveTo()) ++curves;
-		}
-		Expects(curves == 0 || curves == 4 || curves == 12);
-		const auto point = [&](int i) {
-			const auto element = source.elementAt(i);
-			return QPointF(element.x, element.y);
-		};
-		const auto put = [&](int i, QPointF point) {
-			result.setElementPositionAt(i, point.x(), point.y());
-		};
-		auto at = 1;
-		auto current = point(0);
-		for (auto corner = 0; corner != 4; ++corner) {
-			if (corner && source.elementAt(at).isLineTo()) current = point(at++);
-			put(corner * 10, current);
-			if (!curves) {
-				for (auto i = 1; i != 10; ++i) put(corner * 10 + i, current);
-			} else if (curves == 4) {
-				for (auto i = 1; i != 4; ++i) put(corner * 10 + i, current);
-				for (auto i = 4; i != 7; ++i) put(corner * 10 + i, point(at++));
-				current = point(at - 1);
-				for (auto i = 7; i != 10; ++i) put(corner * 10 + i, current);
-			} else {
-				for (auto i = 1; i != 10; ++i) put(corner * 10 + i, point(at++));
-				current = point(at - 1);
-			}
-		}
-		put(40, point(0));
-		return result;
-	}
-
+	double _fromRadius = 0.;
+	double _toRadius = 0.;
 	QRectF _rect;
 	QRectF _fromRect;
 	QRectF _toRect;
 	QPainterPath _path;
-	QPainterPath _fromPath;
-	QPainterPath _toPath;
 	double _expanded = 0.;
+};
+
+void StepMusicTransport(
+		not_null<Media::Player::Instance*> instance,
+		int delta,
+		[[maybe_unused]] bool rustView) {
+	const auto type = AudioMsgId::Type::Song;
+	const auto owned = OwnsTrack(instance->current(type));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (rustView) {
+		using Command = RustPlayerView::CompactCommand;
+		using Action = RustPlayerView::CompactAction;
+		const auto command = delta < 0 ? Command::Previous : Command::Next;
+		switch (RustPlayerView::mokagram_compact_action(command, { .ownsTrack = owned })) {
+		case Action::QueuePrevious: Step(-1); break;
+		case Action::QueueNext: Step(1); break;
+		case Action::PlayerPrevious: instance->previous(type); break;
+		case Action::PlayerNext: instance->next(type); break;
+		default: break;
+		}
+		return;
+	}
+#endif
+	if (owned) {
+		Step(delta);
+	} else if (delta > 0) {
+		instance->next(type);
+	} else {
+		instance->previous(type);
+	}
+}
+
+void CycleMusicRepeat([[maybe_unused]] bool rustView) {
+	auto &settings = Core::App().settings();
+	const auto mode = settings.playerRepeatMode();
+	using Mode = Media::RepeatMode;
+	const auto next = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (rustView) {
+			using Repeat = RustPlayerView::CompactRepeat;
+			switch (RustPlayerView::mokagram_compact_next_repeat(mode == Mode::All, mode == Mode::One)) {
+			case Repeat::None: return Mode::None;
+			case Repeat::All: return Mode::All;
+			case Repeat::One: return Mode::One;
+			}
+		}
+#endif
+		return (mode == Mode::None) ? Mode::All
+			: (mode == Mode::All) ? Mode::One
+			: Mode::None;
+	}();
+	settings.setPlayerRepeatMode(next);
+	Core::App().saveSettingsDelayed();
+}
+
+// Keeping an increasing subsequence of old positions minimizes row moves.
+// Each VerticalLayout reorder performs a full layout and an accessibility event.
+[[nodiscard]] std::vector<bool> StableQueueRows(std::span<const int> positions) {
+	auto tail = std::vector<int>();
+	tail.reserve(positions.size());
+	auto previous = std::vector<int>(positions.size(), -1);
+	for (auto i = 0; i != int(positions.size()); ++i) {
+		const auto at = std::lower_bound(
+			tail.begin(), tail.end(), positions[i], [&](int existing, int index) {
+				return positions[existing] < index;
+			});
+		if (at != tail.begin()) {
+			previous[i] = *std::prev(at);
+		}
+		if (at == tail.end()) {
+			tail.push_back(i);
+		} else {
+			*at = i;
+		}
+	}
+	auto keep = std::vector<bool>(positions.size());
+	for (auto i = tail.empty() ? -1 : tail.back(); i >= 0; i = previous[i]) {
+		keep[i] = true;
+	}
+	return keep;
+}
+
+bool SyncQueueRows(
+		not_null<Window::SessionController*> controller,
+		not_null<Ui::VerticalLayout*> list,
+		std::span<const Track> tracks,
+		RowMode mode,
+		int first,
+		int step,
+		const QStringList &terms) {
+	const auto valid = [&](int index) {
+		return index >= 0 && index < int(tracks.size());
+	};
+	auto unchanged = 0;
+	for (; valid(first); first += step) {
+		const auto &track = tracks[first];
+		if (!TrackMatchesTerms(track, terms)) {
+			continue;
+		}
+		if (unchanged == list->count()) {
+			break;
+		}
+		const auto row = static_cast<Row*>(list->widgetAt(unchanged).get());
+		if (!row->isQueueTrack(track.id, first) || !row->matchesQueueTrack(track, mode)) {
+			break;
+		}
+		++unchanged;
+	}
+	if (!valid(first)) {
+		const auto removed = (list->count() > unchanged);
+		while (list->count() > unchanged) {
+			delete list->widgetAt(list->count() - 1).get();
+		}
+		return removed;
+	}
+	auto existing = std::vector<Row*>();
+	existing.reserve(list->count() - unchanged);
+	auto byId = std::multimap<QString, int>();
+	for (auto i = unchanged; i != list->count(); ++i) {
+		const auto row = static_cast<Row*>(list->widgetAt(i).get());
+		existing.push_back(row);
+		byId.emplace(row->queueTrackId(), i - unchanged);
+	}
+	struct Match {
+		int trackIndex;
+		Row *row;
+		int oldPosition;
+	};
+	auto rows = std::vector<Match>();
+	for (auto i = first; valid(i); i += step) {
+		const auto &track = tracks[i];
+		if (!TrackMatchesTerms(track, terms)) {
+			continue;
+		}
+		const auto [begin, end] = byId.equal_range(track.id);
+		auto match = end;
+		for (auto candidate = begin; candidate != end; ++candidate) {
+			const auto row = existing[candidate->second];
+			if (!row->matchesQueueTrack(track, mode)) {
+				continue;
+			}
+			if (match == end) {
+				match = candidate;
+			}
+			if (row->isQueueTrack(track.id, i)) {
+				match = candidate;
+				break;
+			}
+		}
+		auto row = (Row*)nullptr;
+		const auto oldPosition = (match != end) ? match->second : -1;
+		if (oldPosition >= 0) {
+			row = std::exchange(existing[oldPosition], nullptr);
+			byId.erase(match);
+			row->setQueueIndex(i);
+		}
+		rows.push_back({ i, row, oldPosition });
+	}
+	if (rows.size() == existing.size()
+		&& std::ranges::all_of(rows, [](const Match &match) { return match.row != nullptr; })) {
+		auto positions = std::vector<int>();
+		positions.reserve(rows.size());
+		for (const auto &match : rows) {
+			positions.push_back(match.oldPosition);
+		}
+		const auto keep = StableQueueRows(positions);
+		auto anchor = list->count();
+		for (auto i = int(rows.size()); i != 0; --i) {
+			const auto row = rows[i - 1].row;
+			auto position = anchor - 1;
+			if (position < unchanged || list->widgetAt(position).get() != row) {
+				position = unchanged;
+				while (list->widgetAt(position).get() != row) {
+					++position;
+				}
+			}
+			if (!keep[i - 1]) {
+				const auto target = (position < anchor) ? (anchor - 1) : anchor;
+				if (position != target) {
+					list->reorderRows(position, target);
+				}
+				anchor = target;
+			} else {
+				anchor = position;
+			}
+		}
+		return true;
+	}
+	// Remove rows that disappeared before reordering, so advancing or
+	// filtering the queue keeps the remaining widgets in place.
+	for (auto i = int(existing.size()); i > 0; --i) {
+		delete existing[i - 1];
+	}
+	for (auto i = 0; i != int(rows.size()); ++i) {
+		const auto [trackIndex, row, oldPosition] = rows[i];
+		const auto target = unchanged + i;
+		if (!row) {
+			list->insert(target, object_ptr<Row>(
+				list, controller, tracks[trackIndex], trackIndex, mode));
+		} else if (list->widgetAt(target).get() != row) {
+			auto position = target + 1;
+			while (list->widgetAt(position).get() != row) {
+				++position;
+			}
+			list->reorderRows(position, target);
+		}
+	}
+	return true;
+}
+
+class ResumeButton final : public Ui::RoundButton {
+public:
+	explicit ResumeButton(QWidget *parent)
+	: RoundButton(parent, rpl::single(QString()), BoxParts::PillActive()) {
+		setAccessibleName(PlaylistText("Продолжить"));
+	}
+
+protected:
+	void paintEvent(QPaintEvent *event) override {
+		RoundButton::paintEvent(event);
+		auto p = QPainter(this);
+		const auto icon = style::ConvertScale(16);
+		const auto gap = style::ConvertScale(8);
+		p.setFont(PlayerStyle::kControlLabel.musicFont());
+		const auto text = p.fontMetrics().elidedText(
+			accessibleName(), Qt::ElideRight, std::max(width() - icon - 3 * gap, 0));
+		const auto left = (width() - p.fontMetrics().horizontalAdvance(text) - icon - gap) / 2;
+		const auto ink = st::activeButtonFg->c;
+		PaintIslandGlyph(p, IslandGlyphs::kGlyphPlay,
+			QPointF(left + icon / 2., height() / 2.), icon, ink);
+		p.setPen(ink);
+		p.drawText(rect().adjusted(icon + gap, 0, 0, 0), Qt::AlignCenter, text);
+	}
+};
+
+class ListeningHeader final : public Ui::RpWidget {
+public:
+	ListeningHeader(
+		QWidget *parent,
+		const std::vector<Track> &recent,
+		Fn<void()> search,
+		Fn<void()> repaintBackground)
+	: RpWidget(parent)
+	, _primary(recent.empty()
+		? new Ui::RoundButton(this, rpl::single(PlaylistText("Найти музыку")), BoxParts::PillActive())
+		: new ResumeButton(this)) {
+		_primary->setFocusPolicy(Qt::TabFocus);
+		if (recent.empty()) {
+			_title = PlaylistText("Что послушаем?");
+			_primary->setClickedCallback(std::move(search));
+		} else {
+			_title = recent.front().title;
+			_artist = recent.front().artist;
+			_primary->setClickedCallback([recent] { PlayAll(recent, true); });
+		}
+		auto liked = LikedTracks();
+		std::erase_if(liked, [](const Track &track) { return !CanPlayTrack(track); });
+		if (!liked.empty()) {
+			_shuffle = new Ui::RoundButton(this,
+				rpl::single(PlaylistText("Перемешать избранное")), BoxParts::PillLight());
+			_shuffle->setFocusPolicy(Qt::TabFocus);
+			_shuffle->setClickedCallback([liked = std::move(liked)] {
+				Core::App().settings().setPlayerOrderMode(Media::OrderMode::Shuffle);
+				Core::App().saveSettingsDelayed();
+				PlayAll(liked, true, nullptr, base::RandomIndex(int(liked.size())));
+			});
+		}
+		if (!recent.empty() && !recent.front().artworkUrl.isEmpty()) {
+			_hasCover = true;
+			LoadImage(ArtUrl(recent.front().artworkUrl, u"t500x500"_q),
+				crl::guard(this, [=](QImage image) {
+					if (image.isNull()) return;
+					const auto side = std::min(image.width(), image.height());
+					_art = image.copy((image.width() - side) / 2,
+						(image.height() - side) / 2, side, side);
+					_color = ComputeAccent(_art);
+					update();
+					repaintBackground();
+				}));
+		}
+	}
+
+	void paintBackground(QPainter &p, QSize size) const {
+		if (!_color.isValid() || !Settings::Bool(u"player.cover_colors"_q)) return;
+		auto color = _color;
+		auto glow = QRadialGradient(QPointF(size.width() * (_wide ? .32 : .5),
+			size.height() * .36), .65 * std::max(size.width(), size.height()));
+		color.setAlphaF(IsLightMusicTheme() ? .14 : .28);
+		glow.setColorAt(0., color);
+		color.setAlpha(0);
+		glow.setColorAt(1., color);
+		p.fillRect(QRect(QPoint(), size), glow);
+	}
+
+	void setWide(bool wide) {
+		_wide = wide;
+	}
+
+protected:
+	int resizeGetHeight(int w) override {
+		using namespace PlayerStyle;
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		_side = _hasCover ? std::min(w, s(_wide ? 384 : 248)) : 0;
+		_textTop = _side ? _side + s(24) : 0;
+		const auto top = _textTop + kTrackTitle.lineHeight() + s(24)
+			+ (_artist.isEmpty() ? 0 : s(4) + kTrackArtist.lineHeight());
+		const auto buttons = std::min(w, s(384));
+		const auto left = (w - buttons) / 2;
+		_primary->setFullWidth(buttons);
+		_primary->move(left, top);
+		auto bottom = top + _primary->height();
+		if (_shuffle) {
+			_shuffle->setFullWidth(buttons);
+			_shuffle->move(left, bottom + s(8));
+			bottom = _shuffle->y() + _shuffle->height();
+		}
+		return bottom;
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		using namespace PlayerStyle;
+		auto p = QPainter(this);
+		const auto hq = PainterHighQualityEnabler(p);
+		if (_side) {
+			const auto cover = QRectF((width() - _side) / 2., 0, _side, _side);
+			PaintMusicCover(this, p, cover, _art, MusicControlRadius(BoxParts::CardRadius()),
+				st::windowBgOver->c);
+			if (_art.isNull()) {
+				p.setPen(MusicSecondaryColor());
+				p.setFont(kLyrics.musicFont());
+				p.drawText(cover, Qt::AlignCenter, _title.left(1).toUpper());
+			}
+		}
+		const auto line = [&](int y, const QString &text, TextStyle font, QColor color) {
+			p.setFont(font.musicFont());
+			p.setPen(color);
+			DrawMusicLabel(this, p, QRect(0, y, width(), font.lineHeight()), Qt::AlignCenter,
+				p.fontMetrics().elidedText(text, Qt::ElideRight, width()));
+		};
+		line(_textTop, _title, kTrackTitle, st::windowFg->c);
+		line(_textTop + kTrackTitle.lineHeight() + style::ConvertScale(4),
+			_artist, kTrackArtist, MusicSecondaryColor());
+	}
+
+private:
+	QString _title, _artist;
+	Ui::RoundButton *_primary;
+	Ui::RoundButton *_shuffle = nullptr;
+	QImage _art;
+	QColor _color;
+	bool _hasCover = false;
+	bool _wide = false;
+	int _side = 0;
+	int _textTop = 0;
+};
+
+class ListeningPage final : public Ui::RpWidget {
+public:
+	explicit ListeningPage(QWidget *parent) : RpWidget(parent) {
+	}
+
+	ListeningHeader *header = nullptr;
+	Ui::VerticalLayout *history = nullptr;
+
+protected:
+	int resizeGetHeight(int w) override {
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto inset = s(BoxParts::kOuterSide);
+		const auto wide = history && w >= s(880);
+		const auto left = wide ? std::min(w * 2 / 5, s(432)) : w;
+		header->setWide(wide);
+		header->resizeToWidth(std::max(0, left - 2 * inset));
+		const auto gap = wide ? s(32) : 0;
+		const auto right = wide ? w - left - gap : std::min(w, s(640));
+		if (history) history->resizeToWidth(right);
+		const auto h = header->height();
+		const auto list = history ? history->height() : 0;
+		const auto total = wide ? std::max(h, list) : h + list;
+		header->move(inset, s(16) + (wide ? (total - h) / 2 : 0));
+		if (history) {
+			history->move(wide ? left + gap : (w - right) / 2,
+				s(16) + (wide ? (total - list) / 2 : h));
+		}
+		return total + s(32);
+	}
+
+	void visibleTopBottomUpdated(int top, int bottom) override {
+		setChildVisibleTopBottom(history, top, bottom);
+	}
 };
 
 class FullscreenPlayer final : public Ui::RpWidget {
@@ -8452,6 +13972,9 @@ public:
 	, _volume(Ui::CreateChild<VolumeControl>(_playbackBar, _playbackColors))
 	, _tabTransition(Ui::CreateChild<Ui::RpWidget>(this))
 	, _coverOverlay(Ui::CreateChild<Ui::RpWidget>(this))
+	, _clipView(Ui::CreateChild<Ui::RpWidget>(this))
+	, _clipToggle(Ui::CreateChild<ClipHeaderButton>(
+		this, rpl::single(PlaylistText("Клип")), BoxParts::PillLight()))
 	, _tab(openHome ? Tab::Home : Tab::Now)
 	, _shuffle(Ui::CreateChild<RoundGlyph>(_playbackBar, Glyph::Shuffle, 44))
 	, _previous(Ui::CreateChild<RoundGlyph>(_playbackBar, Glyph::Previous, 52))
@@ -8462,6 +13985,12 @@ public:
 		update(computeLayout().cover);
 	})
 	, _upcomingCanvas(this, [] {}, true) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		setProperty(kRustPlayerViewProperty, true);
+#endif
+		// Steady-state paints cover the window. Qt handles translucency while
+		// the opening or closing graphics effect is attached.
+		setAttribute(Qt::WA_OpaquePaintEvent, st::boxBg->c.alpha() == 255);
 		setFocusPolicy(Qt::TabFocus);
 		setMouseTracking(true);
 		_view->setBig(true);
@@ -8479,24 +14008,25 @@ public:
 			nullptr,
 			[=] { return headerControlBackground(); });
 		_homeBack->setClickedCallback(crl::guard(this, [=] {
-			if (_homeBackToSearch && !_homeReturnToArtist) {
+			using Target = RustPlayerView::HomeBackTarget;
+			const auto target = homeBackTarget();
+			if (target == Target::Search) {
 				setTab(Tab::Search);
 				_tabScroll->scrollToY(_searchReturnScroll);
 				return;
 			}
-			if (_homeReturnToArtist) {
+			if (target == Target::Artist) {
 				openHomeArtist(_homeArtistProfile, _homeArtistSeed);
 				return;
 			}
 			rememberNavigation();
 			animateHomeBackExit();
 			clearHomeSideGlow();
-			_homeAlbumOpen = false;
-			_homeArtistOpen = false;
+			closeHomeDetail(false);
 			++_homeAlbumGeneration;
 			relayout();
 			rebuildTab();
-			_tabScroll->scrollToY(_homeAlbumReturnScroll);
+			_tabScroll->scrollToY(_homeNavigation.returnScroll);
 		}));
 		_homeBack->hide();
 		const auto viewport = _tabScroll->viewport();
@@ -8504,6 +14034,12 @@ public:
 		_tabScrollFade->setOpacity(1.);
 		_tabScrollFade->setEnabled(false);
 		viewport->setGraphicsEffect(_tabScrollFade);
+		_homeBarFade = Ui::CreateChild<Ui::RpWidget>(viewport);
+		_homeBarFade->setAttribute(Qt::WA_TransparentForMouseEvents);
+		_homeBarFade->paintOn([=](QPainter &p) {
+			p.drawImage(QPoint(), _homeBarFadeImage);
+		});
+		_homeBarFade->hide();
 		_homeArtistBar = Ui::CreateChild<Ui::RpWidget>(this);
 		_homeArtistBar->setAttribute(Qt::WA_TransparentForMouseEvents);
 		_homeArtistBarOpacity = new QGraphicsOpacityEffect(_homeArtistBar);
@@ -8518,11 +14054,11 @@ public:
 			p.setBrush(st::boxBg);
 			const auto radius = BoxParts::CardRadius();
 			p.drawRoundedRect(inner, radius, radius);
-			PaintMusicCard(p, inner);
+			PaintMusicCard(this, p, inner);
 			const auto text = inner.adjusted(s(16), 0, -s(16), 0);
 			p.setFont(st::semiboldFont);
 			p.setPen(st::windowFg);
-			p.drawText(text, Qt::AlignVCenter | Qt::AlignLeft,
+			PlayerText::DrawLabel(p, text, Qt::AlignVCenter | Qt::AlignLeft,
 				st::semiboldFont->elided(_homeArtistProfile.name, text.width()));
 		});
 		_homeArtistBar->hide();
@@ -8576,12 +14112,26 @@ public:
 			const auto inset = s(PlayerStyle::kSpace4);
 			const auto segment = std::max(area.width() - 2 * inset, 0) / 2.;
 			const auto at = _queueTabSlide.unitValue(_queueHistory ? 1. : 0.);
-			PaintMusicTabTrack(p, area, st::boxBg->c, area.height() / 2.);
-			const auto active = QRectF(inset + segment * at, inset,
-				segment, area.height() - 2 * inset);
-			PaintMusicTabSelection(p, active, Appearance::UseMaterial3()
-				? anim::color(st::windowBgOver->c, st::windowFg->c, .08)
-				: st::windowActiveTextFg->c);
+			const auto paint = [&](PaintOp op, double = 0.) {
+				switch (op) {
+				case PaintOp::QueueTrack:
+					PaintViewTabTrack(p, area, st::boxBg->c, area.height() / 2.);
+					break;
+				case PaintOp::QueueSelection:
+					PaintViewTabSelection(p, QRectF(inset + segment * at, inset,
+						segment, area.height() - 2 * inset), Appearance::UseMaterial3()
+						? anim::color(st::windowBgOver->c, st::windowFg->c, .08)
+						: st::windowActiveTextFg->c);
+					break;
+				default: Unexpected("Unexpected queue tab paint command.");
+				}
+			};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			RustPlayerView::mokagram_player_view_paint_queue_tabs(ViewPaintSink(paint));
+#else
+			paint(PaintOp::QueueTrack);
+			paint(PaintOp::QueueSelection);
+#endif
 		});
 		for (auto i = 0; i != int(_queueTabs.size()); ++i) {
 			_queueTabs[i]->setIsPageTab(true);
@@ -8596,6 +14146,7 @@ public:
 		_queueEdgeFade->setEnabled(false);
 		queueViewport->setGraphicsEffect(_queueEdgeFade);
 		_queueScroll->scrollTopChanges() | rpl::on_next([=] {
+			updateArtworkRange(_queueScroll, _queueContent);
 			updateQueueEdgeFade(_queueScroll, _queueEdgeFade);
 		}, lifetime());
 		_queueSlide.setEasingCurve(QEasingCurve::InOutCubic);
@@ -8663,7 +14214,11 @@ public:
 			const auto line = std::max(result.style.lineHeight, result.style.font->height);
 			const auto top = std::max((height - line) / 2, 0);
 			if (Appearance::UseMaterial3()) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				result.textBg = result.textBgActive = st::transparent;
+#else
 				result.textBg = result.textBgActive = st::boxBg;
+#endif
 			} else {
 				result.border = st::lineWidth;
 			}
@@ -8677,7 +14232,11 @@ public:
 			result.heightMin = height;
 			return result;
 		}();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		_queueSearch = Ui::CreateChild<QueueSearchField>(
+#else
 		_queueSearch = Ui::CreateChild<Ui::InputField>(
+#endif
 			_queuePanel, queueSearchStyle, rpl::single(queueSearchLabel));
 		_queueSearch->setAccessibleName(queueSearchLabel);
 		_queueSearch->changes() | rpl::on_next([=] {
@@ -8685,16 +14244,35 @@ public:
 			refreshQueuePanel();
 		}, lifetime());
 		_queuePanel->paintOn([=](QPainter &p) {
-			if (Appearance::UseMaterial3() && _tab == Tab::Now && _coverAccent.isValid()) {
-				auto hq = PainterHighQualityEnabler(p);
-				const auto card = _queuePanel->rect();
-				const auto radius = BoxParts::CardRadius();
-				p.setPen(Qt::NoPen);
-				p.setBrush(anim::color(MusicCardColor(), _coverAccent, .10));
-				p.drawRoundedRect(card, radius, radius);
-			} else {
-				PaintMusicCard(p, _queuePanel->rect());
-			}
+			const auto tinted = Appearance::UseMaterial3()
+				&& _tab == Tab::Now && _coverAccent.isValid();
+			const auto paint = [&](PaintOp op, double = 0.) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				const auto rect = _queuePanel->rect();
+				PaintViewSolid(p, rect, op == PaintOp::QueueTint
+					? anim::color(MusicCardColor(), _coverAccent, .10)
+					: HomeSurfaceColor(0., false, false),
+					op == PaintOp::QueueTint ? BoxParts::CardRadius() : std::min(
+						BoxParts::CardRadius(), std::min(rect.width(), rect.height()) / 2));
+#else
+				switch (op) {
+				case PaintOp::QueueTint: {
+					auto hq = PainterHighQualityEnabler(p);
+					const auto radius = BoxParts::CardRadius();
+					p.setPen(Qt::NoPen);
+					p.setBrush(anim::color(MusicCardColor(), _coverAccent, .10));
+					p.drawRoundedRect(_queuePanel->rect(), radius, radius);
+				} break;
+				case PaintOp::QueueCard: PaintMusicCard(this, p, _queuePanel->rect()); break;
+				default: Unexpected("Unexpected queue card paint command.");
+				}
+#endif
+			};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			RustPlayerView::mokagram_player_view_paint_queue_card(tinted, ViewPaintSink(paint));
+#else
+			paint(tinted ? PaintOp::QueueTint : PaintOp::QueueCard);
+#endif
 		});
 		_shuffle->resize(s(36), s(36));
 		_previous->resize(s(40), s(40));
@@ -8707,22 +14285,45 @@ public:
 				_tabScroll,
 				object_ptr<Ui::VerticalLayout>(_tabScroll),
 				QMargins()));
-		_tabList = _tabContent->entity();
+		const auto content = _tabContent->entity();
+		_libraryToolbar = content->add(object_ptr<Ui::SlideWrap<LibraryToolbar>>(
+			content, object_ptr<LibraryToolbar>(content, [=] {
+				if (_tab == Tab::Library) {
+					_tabScroll->scrollToY(0);
+					scheduleTabRebuild();
+				}
+			}), QMargins(s(BoxParts::kOuterSide), s(4), s(BoxParts::kOuterSide), s(8))));
+		_libraryToolbar->hide(anim::type::instant);
+		_tabList = content->add(object_ptr<Ui::VerticalLayout>(content));
+		_playlistScroll = Ui::CreateChild<Ui::ScrollArea>(this, st::defaultScrollArea);
+		_playlistList = _playlistScroll->setOwnedWidget(object_ptr<Ui::VerticalLayout>(_playlistScroll));
+		_playlistScroll->hide();
 		_playbackBar->setMouseTracking(true);
-		_playbackBar->paintOn([=](QPainter &p) {
-			if (_tab == Tab::Home) {
+		_playbackBar->paintRequest() | rpl::on_next([=](QRect area) {
+			if (_tab == Tab::Home || _tab == Tab::Now) {
+				auto p = QPainter(_playbackBar);
 				const auto hq = PainterHighQualityEnabler(p);
+				p.setClipRect(area);
 				p.translate(-_playbackBar->pos());
 				const auto layout = computeLayout();
-				paintPlaybackBarBackground(p, layout);
-				paintPlaybackBarDetails(p, layout);
+				paintPlaybackBar(p, layout, true);
 			}
-		});
+		}, _playbackBar->lifetime());
 		style::PaletteChanged() | rpl::on_next([=] {
+			setAttribute(Qt::WA_OpaquePaintEvent, st::boxBg->c.alpha() == 255);
+			updateCoveredContent();
 			updatePlaybackBarColors(true);
 			repaintBackdrop();
+			if (_tab == Tab::Home) updateHomeArtistBar();
 			if (_tab == Tab::Search) relayout();
 		}, lifetime());
+		_clipView->setAttribute(Qt::WA_OpaquePaintEvent);
+		_clipView->setAttribute(Qt::WA_TransparentForMouseEvents);
+		_clipView->hide();
+		_clipView->paintOn([=](QPainter &p) { paintClip(p); });
+		_clipToggle->setFocusPolicy(Qt::TabFocus);
+		_clipToggle->setClickedCallback([=] { toggleClip(); });
+		_clipToggle->hide();
 		_coverOverlay->setAttribute(Qt::WA_TransparentForMouseEvents);
 		_coverOverlay->hide();
 		_coverOverlay->paintOn([=](QPainter &p) {
@@ -8757,9 +14358,11 @@ public:
 			scheduleHomeMoreIfNeeded();
 		});
 		_tabScroll->scrollTopChanges() | rpl::on_next([=](int top) {
+			if (_rebuildingTab || _closing) return;
+			updateArtworkRange(_tabScroll, _tabContent);
 			if (_tab == Tab::Home) {
 				updateHomeArtistBar();
-				if (_homeAlbumOpen) update();
+				if (homeDetailOpen()) update();
 			} else if (_tab == Tab::Library) {
 				updateTabScrollFade(-1);
 			}
@@ -8783,14 +14386,12 @@ public:
 			if (_tab == Tab::Library) {
 				syncLibrary();
 			}
-			++_homeSoundCloudGeneration;
-			_homeSoundCloudLoading = false;
-			_homeSoundCloudLoaded = false;
+			resetHomeDiscover();
 			_homeSoundCloudError.clear();
 			_homeTrending.clear();
 			_homeWeeklyWave = {};
 			_homeDailyDrops = {};
-			if (_tab == Tab::Home && !_homeAlbumOpen) {
+			if (_tab == Tab::Home && !homeDetailOpen()) {
 				_homeSection = 0;
 				rebuildTab();
 			}
@@ -8798,7 +14399,11 @@ public:
 		Account::LikeWriteErrors() | rpl::on_next([=](QString error) {
 			_controller->showToast(error);
 		}, lifetime());
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		_searchField = Ui::CreateChild<MusicSearchField>(this);
+#else
 		_searchField = Ui::CreateChild<QLineEdit>(this);
+#endif
 		_searchField->setFrame(false);
 		_searchField->setAccessibleName(QString::fromUtf8(Mokagram::Lang::Tr("Поиск музыки")));
 		_searchIndicator = new SearchIndicator(_searchField);
@@ -8824,8 +14429,29 @@ public:
 		_searchField->hide();
 		_searchTimer.setSingleShot(true);
 		_searchTimer.setInterval(kTypingDelay);
+		Settings::Register({
+			.key = followedArtistsKey(),
+			.kind = Settings::Kind::String,
+			.defaultValue = QString(),
+			.hidden = true,
+		});
+		for (const auto chats : { false, true }) {
+			Settings::Register({
+				.key = searchHistoryKey(chats),
+				.kind = Settings::Kind::String,
+				.defaultValue = QString(),
+				.hidden = true,
+			});
+		}
+		connect(_searchField, &QLineEdit::editingFinished, this, [=] {
+			rememberSearch(_searchField->text());
+		});
 		connect(&_searchTimer, &QTimer::timeout, this, [=] { runSearch(); });
 		connect(_searchField, &QLineEdit::textChanged, this, [=] {
+			if (_searchField->text().trimmed().isEmpty()) {
+				rememberSearch(_completedQuery);
+			}
+			_completedQuery.clear();
 			++_searchGen;
 			_searchIndicator->setLoading(false);
 			_searchPending = !_searchField->text().trimmed().isEmpty();
@@ -8846,14 +14472,14 @@ public:
 			st::defaultLightButton);
 		_chooseSearchChat->hide();
 		_chooseSearchChat->setClickedCallback([=] {
+			if (_searchChat) {
+				setSearchChat(nullptr);
+				return;
+			}
 			ShowMusicSourceBox(
 				_controller,
 				crl::guard(this, [=](not_null<Data::Thread*> thread) {
-					_searchChat = thread->owningHistory()->peer->id;
-					_chooseSearchChat->setText(rpl::single(
-						QString::fromUtf8(Mokagram::Lang::Tr("Чат: %1"))
-						.arg(thread->owningHistory()->peer->name())));
-					runSearch();
+					setSearchChat(thread->owningHistory()->peer);
 					return true;
 				}));
 		});
@@ -8863,7 +14489,20 @@ public:
 				u"SoundCloud"_q,
 				QString::fromUtf8(Mokagram::Lang::Tr("Из чатов")) },
 			[=](int index) {
+				rememberSearch(_completedQuery);
+				_completedQuery.clear();
 				_searchChats = (index == 1);
+				{
+					const QSignalBlocker blocker(_searchField);
+					_searchField->clear();
+				}
+				_searchChat = {};
+				_chooseSearchChat->setText(rpl::single(PlaylistText("Выбрать чат")));
+				_chooseSearchChat->setToolTip(PlaylistText("Выбрать чат"));
+				_recentChatLookup.reset();
+				_recentChatStatus.clear();
+				_recentChatFailed = false;
+				_recentMusicChats.clear();
 				resetCatalogFilters();
 				_searchField->setPlaceholderText(QString::fromUtf8(Mokagram::Lang::Tr(
 					_searchChats ? "Поиск по чатам" : "Поиск на SoundCloud")));
@@ -8916,13 +14555,7 @@ public:
 			ToggleTrackLike(PlayingTrack(), _controller, this);
 		});
 		const auto step = [=](int delta) {
-			if (OwnsTrack(instance->current(AudioMsgId::Type::Song))) {
-				Step(delta);
-			} else if (delta > 0) {
-				instance->next(AudioMsgId::Type::Song);
-			} else {
-				instance->previous(AudioMsgId::Type::Song);
-			}
+			StepMusicTransport(instance, delta, true);
 		};
 		_previous->setClickedCallback([=] { step(-1); });
 		_next->setClickedCallback([=] { step(1); });
@@ -8937,20 +14570,17 @@ public:
 					: Media::OrderMode::Shuffle);
 			Core::App().saveSettingsDelayed();
 		});
-		_repeat->setClickedCallback([=] {
-			auto &settings = Core::App().settings();
-			const auto mode = settings.playerRepeatMode();
-			settings.setPlayerRepeatMode(mode == Media::RepeatMode::None
-				? Media::RepeatMode::All
-				: mode == Media::RepeatMode::All
-				? Media::RepeatMode::One
-				: Media::RepeatMode::None);
-			Core::App().saveSettingsDelayed();
+		_repeat->setClickedCallback([] {
+			CycleMusicRepeat(true);
 		});
 		Core::App().settings().playerOrderModeValue(
 		) | rpl::on_next([=] { _shuffle->update(); }, lifetime());
 		Core::App().settings().playerRepeatModeValue(
 		) | rpl::on_next([=] { _repeat->update(); }, lifetime());
+		rpl::merge(
+			Core::App().settings().playerOrderModeChanges() | rpl::to_empty,
+			Core::App().settings().playerRepeatModeChanges() | rpl::to_empty
+		) | rpl::on_next([=] { refresh(); }, lifetime());
 		const auto seek = [=](float64 progress) {
 			_view->followPlayback();
 			instance->startSeeking(AudioMsgId::Type::Song);
@@ -8973,7 +14603,24 @@ public:
 			setGeometry(parentWidget()->rect());
 		}, lifetime());
 		instance->updatedNotifier(
-		) | rpl::on_next([=] { refresh(); }, lifetime());
+		) | rpl::filter([](const Media::Player::TrackState &state) {
+			return state.id.type() == AudioMsgId::Type::Song;
+		}) | rpl::on_next([=](const Media::Player::TrackState &state) {
+			if (_closing) {
+				return;
+			}
+			const auto current = instance->current(AudioMsgId::Type::Song);
+			if (state.id != current || current != _refreshedSong
+				|| state.state != _refreshedSongState
+				|| _canvas.loading() != _refreshedCanvasLoading) {
+				refresh();
+			} else if (_hasPlaybackTrack) {
+				if (_clipActive || (_clipPath && activeClip())) {
+					refreshClip(PlayingTrack(), current);
+				}
+				refreshPosition(state, _isPlaying);
+			}
+		}, lifetime());
 		instance->tracksFinished(
 		) | rpl::filter([=](AudioMsgId::Type type) {
 			return type == AudioMsgId::Type::Song && !instance->current(type).audio();
@@ -8982,21 +14629,20 @@ public:
 		) | rpl::on_next([=] { refresh(); }, lifetime());
 		CoversChanged() | rpl::on_next([=] { refresh(); }, lifetime());
 		RecentChanged() | rpl::on_next([=] {
-			if (_tab == Tab::Home && !_homeSection && !_homeAlbumOpen) {
-				scheduleTabRebuild();
-			}
+			scheduleHomeRecentRefresh();
+			if (showListeningHeader()) scheduleTabRebuild();
 			if (_queuePanelOpen && _queueHistory) {
 				scheduleQueuePanelRefresh();
 			}
 		}, lifetime());
 		PlaylistsChanged() | rpl::on_next([=] {
-			if (_tab == Tab::Playlists || (_tab == Tab::Home && _homeArtistOpen)) {
+			if (_tab == Tab::Playlists || (_tab == Tab::Home && homeArtistOpen())) {
 				scheduleTabRebuild();
 			}
 		}, lifetime());
 		LikesChanged() | rpl::on_next([=] {
 			refresh();
-			if (_tab == Tab::Library || _tab == Tab::Home) {
+			if (_tab == Tab::Library || _tab == Tab::Home || showListeningHeader()) {
 				scheduleTabRebuild();
 			}
 		}, lifetime());
@@ -9010,7 +14656,7 @@ public:
 		Mokagram::Settings::Changed() | rpl::on_next([=](const QString &key) {
 			if (key == u"lyrics.comments"_q) relayout();
 			if (key == u"player.hide_youtube_fallback"_q) {
-				if (_homeArtistOpen) {
+				if (homeArtistOpen()) {
 					if (_tab == Tab::Home) {
 						rebuildTab();
 					}
@@ -9025,9 +14671,9 @@ public:
 					&& Mokagram::Settings::Bool(key);
 				if (closeTrending) {
 					_homeSection = 0;
-					_homeAlbumReturnScroll = _homeFeedScroll;
+					_homeNavigation.returnScroll = _homeFeedScroll;
 				}
-				if (_tab == Tab::Home && !_homeSection && !_homeAlbumOpen) {
+				if (_tab == Tab::Home && !_homeSection && !homeDetailOpen()) {
 					rebuildTab();
 					if (closeTrending) {
 						_tabScroll->scrollToY(_homeFeedScroll);
@@ -9064,34 +14710,18 @@ public:
 					repaintHomeSideGlow();
 				}
 			}
-			if (backdrop) {
+			// A fresh video frame already invalidates the backdrop and uses the latest pulse.
+			if (backdrop && (!hasClipPalette() || now - _clipFrameAt > 150)) {
 				repaintAnimatedBackdrop(now);
 			}
 			if (_seek->waveAnimating()) {
 				_seek->advanceWave(elapsed);
 			}
 		});
-		_coverTitleTimer.setTimerType(Qt::PreciseTimer);
-		// Request frames more often than a 60 Hz display presents them.
-		_coverTitleTimer.setInterval(8);
-		connect(&_coverTitleTimer, &QTimer::timeout, this, [=] {
-			advanceTitleClock();
-			const auto layout = computeLayout();
-			if (_coverTitleMoves && _hover != InfoHover::Title) {
-				update(metadataLines(layout.info, false).title);
-			}
-			if (_barTitleMoves && _hover != InfoHover::BarTitle) {
-				const auto title = metadataLines(barInfoRect(layout), true).title;
-				if (_tab == Tab::Home) {
-					_playbackBar->update(title.translated(-_playbackBar->pos()));
-				} else {
-					update(title);
-				}
-			}
-		});
 		_seek->waveAnimationChanges(
 		) | rpl::on_next([=] { updateAmbientTimer(); }, lifetime());
 		connect(qApp, &QGuiApplication::applicationStateChanged, this, [=] {
+			refresh();
 			updateAmbientTimer();
 		});
 
@@ -9100,6 +14730,7 @@ public:
 			if (!PlayerMotionEnabled()) {
 				_homeSideGlowFade.stop();
 			}
+			refresh();
 			updateAmbientTimer();
 			repaintBackdrop();
 		}, lifetime());
@@ -9108,14 +14739,16 @@ public:
 		setGeometry(parent->rect());
 		refresh();
 		rebuildTab();
-		show();
-		raise();
-		setFocus();
-
-		if (PlayerMotionEnabled()) {
+		const auto animateOpening = PlayerMotionEnabled();
+		if (animateOpening) {
 			const auto effect = new QGraphicsOpacityEffect(this);
 			effect->setOpacity(0.);
 			setGraphicsEffect(effect);
+		}
+		show();
+		raise();
+		setFocus();
+		if (animateOpening) {
 			_fade.start(0., 1., kEffects);
 		}
 	}
@@ -9131,10 +14764,18 @@ public:
 		});
 	}
 
+	void showNow() {
+		setTab(Tab::Now);
+	}
+
+	void showLinkedArtist(ArtistInfo artist) {
+		openHomeArtist(std::move(artist), {});
+	}
+
 	void showHome() {
 		if (_tab != Tab::Home) {
 			setTab(Tab::Home);
-		} else if (_homeSection || _homeAlbumOpen) {
+		} else if (_homeSection || homeDetailOpen()) {
 			rememberNavigation();
 			resetHomeNavigation();
 			relayout();
@@ -9144,18 +14785,72 @@ public:
 	}
 
 	void close() {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		dispatchWidgetEvent(RustPlayerView::WidgetEvent::Close);
+#else
 		if (_closing) {
 			return;
 		}
 		_closing = true;
+		leaveClip();
+		_coveredContent.destroy();
 		_stickerHintMenu.hide();
 		stopHomeBackExit();
 		_ambientTimer.stop();
+		_songVisualizer.destroy();
+		releaseMotion();
+		_upcomingCanvas.refresh({}, {}, {}, false);
+		finishClose();
+#endif
+	}
+private:
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	void dispatchWidgetEvent(RustPlayerView::WidgetEvent event) {
+		RustPlayerView::mokagram_fullscreen_event(event, _closing, this,
+			[](void *context, RustPlayerView::WidgetOp op) noexcept {
+				static_cast<FullscreenPlayer*>(context)->applyWidgetOp(op);
+			});
+	}
+
+	void applyWidgetOp(RustPlayerView::WidgetOp op) {
+		using Op = RustPlayerView::WidgetOp;
+		switch (op) {
+		case Op::CoverContent: updateCoveredContent(); break;
+		case Op::ShowCanvas: _canvas.setVisible(true); break;
+		case Op::Refresh: refresh(); break;
+		case Op::UpdateTitle: updateCoverTitleScroll(); break;
+		case Op::UpdateTimer: updateAmbientTimer(); break;
+		case Op::BeginClose: _closing = true; break;
+		case Op::LeaveClip: leaveClip(); break;
+		case Op::ReleaseContent: _coveredContent.destroy(); break;
+		case Op::StopGlow:
+			_homeSideGlowFade.stop();
+			_homeSideGlowPulsing = false;
+			break;
+		case Op::HideHint: _stickerHintMenu.hide(); break;
+		case Op::StopBack: stopHomeBackExit(); break;
+		case Op::StopTimer: _ambientTimer.stop(); break;
+		case Op::ReleaseVisualizer: _songVisualizer.destroy(); break;
+		case Op::StopTitle:
+			_coverTitleAnimation.stop();
+			_titleElapsed = {};
+			break;
+		case Op::HideCanvas: _canvas.setVisible(false); break;
+		case Op::ReleaseMotion: releaseMotion(); break;
+		case Op::ClearUpcoming: _upcomingCanvas.refresh({}, {}, {}, false); break;
+		case Op::ClearBackdrop: _preparedBackdrop = QImage(); break;
+		case Op::FinishClose: finishClose(); break;
+		}
+	}
+#endif
+	void releaseMotion() {
 		if (_cancelMotion) _cancelMotion();
 		_motionCover = nullptr;
 		_spotifyCanvas = nullptr;
 		_canvas.refresh({}, {}, {}, false);
-		_upcomingCanvas.refresh({}, {}, {}, false);
+	}
+
+	void finishClose() {
 		if (!PlayerMotionEnabled()) {
 			_fade.stop();
 			hide();
@@ -9173,27 +14868,73 @@ public:
 			deleteLater();
 		}
 	}
+public:
 	~FullscreenPlayer() override {
+		cancelClipDownload();
 		if (_cancelMotion) _cancelMotion();
 	}
 
 protected:
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	bool focusNextPrevChild(bool next) override {
+		if (_closing || !isVisible()) {
+			return RpWidget::focusNextPrevChild(next);
+		}
+		const auto focused = QApplication::focusWidget();
+		if (focused && focused != this && !isAncestorOf(focused)) {
+			return RpWidget::focusNextPrevChild(next);
+		}
+		auto stops = std::vector<QWidget*>();
+		auto eligible = std::vector<std::uint8_t>();
+		auto current = std::optional<std::size_t>();
+		for (auto widget = nextInFocusChain(); widget != this; widget = widget->nextInFocusChain()) {
+			if (widget->window() != window() || !isAncestorOf(widget)) {
+				continue;
+			}
+			if (widget == focused) {
+				current = stops.size();
+			}
+			stops.push_back(widget);
+			eligible.push_back((widget->focusPolicy() & Qt::TabFocus) != 0
+				&& !widget->focusProxy() && widget->isVisible() && widget->isEnabled());
+		}
+		const auto target = RustPlayerView::mokagram_player_view_focus(
+			eligible.data(), eligible.size(), current.value_or(eligible.size()), next);
+		if (target < stops.size()) {
+			stops[target]->setFocus(next ? Qt::TabFocusReason : Qt::BacktabFocusReason);
+		}
+		return true;
+	}
+#endif
 	void showEvent(QShowEvent *event) override {
 		RpWidget::showEvent(event);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		dispatchWidgetEvent(RustPlayerView::WidgetEvent::Show);
+#else
+		updateCoveredContent();
 		_canvas.setVisible(true);
+		refresh();
 		updateCoverTitleScroll();
 		updateAmbientTimer();
+#endif
 	}
 	void hideEvent(QHideEvent *event) override {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		dispatchWidgetEvent(RustPlayerView::WidgetEvent::Hide);
+#else
+		leaveClip();
+		_coveredContent.destroy();
 		_homeSideGlowFade.stop();
 		_homeSideGlowPulsing = false;
 		_stickerHintMenu.hide();
 		_ambientTimer.stop();
-		_coverTitleTimer.stop();
+		_songVisualizer.destroy();
+		_coverTitleAnimation.stop();
 		_titleElapsed = {};
 		_canvas.setVisible(false);
 		_upcomingCanvas.refresh({}, {}, {}, false);
 		_preparedBackdrop = QImage();
+#endif
 		RpWidget::hideEvent(event);
 	}
 	bool eventFilter(QObject *watched, QEvent *event) override {
@@ -9208,16 +14949,32 @@ protected:
 			|| widget->window() != window()) {
 			return RpWidget::eventFilter(watched, event);
 		}
-		if (_tab != Tab::Search) {
-			if (mouse) {
-				const auto button = static_cast<QMouseEvent*>(event)->button();
-				if (button == Qt::BackButton || button == Qt::ForwardButton) {
-					if (type == QEvent::MouseButtonPress) {
-						stepNavigation(button == Qt::BackButton);
-					}
-					return true;
-				}
+		if (type == QEvent::KeyPress && _tab == Tab::Home
+			&& _homeSection == kHomeWrappedSection
+			&& (widget == _tabList || _tabList->isAncestorOf(widget))) {
+			return RpWidget::eventFilter(watched, event);
+		}
+		if (_tab == Tab::Search && widget == _searchField && type == QEvent::KeyPress) {
+			const auto key = static_cast<QKeyEvent*>(event)->key();
+			if (key == Qt::Key_Return || key == Qt::Key_Enter) {
+				rememberSearch(_searchField->text());
 			}
+		}
+		if (_tab != Tab::Search && mouse) {
+			const auto button = static_cast<QMouseEvent*>(event)->button();
+			if (button == Qt::BackButton || button == Qt::ForwardButton) {
+				if (type == QEvent::MouseButtonPress) {
+					stepNavigation(button == Qt::BackButton);
+				}
+				return true;
+			}
+		}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (type == QEvent::KeyPress && handleViewKey(widget, *static_cast<QKeyEvent*>(event))) {
+			return true;
+		}
+#else
+		if (_tab != Tab::Search) {
 			if (type == QEvent::KeyPress && !qobject_cast<QLineEdit*>(widget)
 				&& widget != _queueSearch && !_queueSearch->isAncestorOf(widget)) {
 				const auto key = static_cast<QKeyEvent*>(event);
@@ -9286,8 +15043,90 @@ protected:
 				}
 			}
 		}
+#endif
 		return RpWidget::eventFilter(watched, event);
 	}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	[[nodiscard]] static RustPlayerView::InputKey viewKey(int key) {
+		using Key = RustPlayerView::InputKey;
+		switch (key) {
+		case Qt::Key_Space: return Key::Space;
+		case Qt::Key_E: return Key::E;
+		case Qt::Key_Q: return Key::Q;
+		case Qt::Key_W: return Key::W;
+		case Qt::Key_L: return Key::L;
+		case Qt::Key_H: return Key::H;
+		case Qt::Key_N: return Key::N;
+		case Qt::Key_S: return Key::S;
+		case Qt::Key_P: return Key::P;
+		case Qt::Key_Escape: return Key::Escape;
+		case Qt::Key_Down: return Key::Down;
+		case Qt::Key_Up: return Key::Up;
+		case Qt::Key_Return:
+		case Qt::Key_Enter: return Key::Enter;
+		default: return Key::Other;
+		}
+	}
+	[[nodiscard]] bool handleViewKey(QWidget *widget, const QKeyEvent &event) {
+		using namespace RustPlayerView;
+		const auto searching = (_tab == Tab::Search);
+		const auto field = (widget == _searchField);
+		const auto key = viewKey(event.key());
+		const auto it = (searching && !field)
+			? std::find(_searchResultWidgets.begin(), _searchResultWidgets.end(), widget)
+			: _searchResultWidgets.end();
+		const auto input = KeyboardInput{
+			.resultIndex = std::size_t(it - _searchResultWidgets.begin()),
+			.resultCount = _searchResultWidgets.size(),
+			.key = key,
+			.searching = searching,
+			.searchField = field,
+			.textInput = !searching && (qobject_cast<QLineEdit*>(widget)
+				|| widget == _queueSearch || _queueSearch->isAncestorOf(widget)),
+			.modified = (event.modifiers() != Qt::NoModifier),
+			.repeat = event.isAutoRepeat(),
+			.searchText = field && key == InputKey::Escape && !_searchField->text().isEmpty(),
+			.searchPending = _searchTimer.isActive(),
+		};
+		auto decision = KeyDecision{};
+		mokagram_player_view_key(input, decision);
+		Ui::AbstractButton *button = nullptr;
+		switch (decision.action) {
+		case KeyAction::Pass: return false;
+		case KeyAction::Consume: return true;
+		case KeyAction::Play: button = _play.get(); break;
+		case KeyAction::Next: button = _next.get(); break;
+		case KeyAction::Previous: button = _previous.get(); break;
+		case KeyAction::Queue: button = _queueToggle.get(); break;
+		case KeyAction::Favorite: button = _heart.get(); break;
+		case KeyAction::Home: button = _nav[int(Tab::Home)]; break;
+		case KeyAction::Now: button = _nav[int(Tab::Now)]; break;
+		case KeyAction::Search: button = _nav[int(Tab::Search)]; break;
+		case KeyAction::Playlists: button = _nav[int(Tab::Playlists)]; break;
+		case KeyAction::ClearSearch: _searchField->clear(); return true;
+		case KeyAction::BlurSearch: _searchField->clearFocus(); return true;
+		case KeyAction::FocusSearch: _searchField->setFocus(); return true;
+		case KeyAction::FocusResult: {
+			const auto row = _searchResultWidgets[decision.row];
+			row->setFocus();
+			const auto top = row->mapTo(_tabContent, QPoint()).y();
+			_tabScroll->scrollToY(mokagram_player_view_reveal_row(
+				_tabScroll->scrollTop(), _tabScroll->scrollTopMax(), _tabScroll->height(),
+				top, row->height()));
+			return true;
+		}
+		case KeyAction::RunSearch: runSearch(); return true;
+		case KeyAction::ActivateResult:
+			static_cast<Ui::AbstractButton*>(_searchResultWidgets[decision.row])->clicked(
+				Qt::NoModifier, Qt::LeftButton);
+			return true;
+		}
+		if (button && !button->isDisabled()) {
+			button->clicked(Qt::NoModifier, Qt::LeftButton);
+		}
+		return true;
+	}
+#endif
 	void keyPressEvent(QKeyEvent *e) override {
 		if (e->key() == Qt::Key_Escape) {
 			if (_queuePanelOpen) {
@@ -9306,6 +15145,9 @@ protected:
 			return;
 		}
 		_stickerHintMenu.hide();
+		if (!_clipView->isHidden() && _clipView->geometry().contains(e->pos())) {
+			return;
+		}
 		const auto hover = infoAt(e->pos());
 		if (hover == InfoHover::None) {
 			return;
@@ -9336,7 +15178,7 @@ protected:
 	void contextMenuEvent(QContextMenuEvent *e) override {
 		const auto layout = computeLayout();
 		const auto point = e->pos();
-		if ((_tab == Tab::Now && layout.cover.contains(point))
+		if ((_tab == Tab::Now && _hasPlaybackTrack && layout.cover.contains(point))
 			|| layout.barCover.contains(point)
 			|| barInfoRect(layout).contains(point)) {
 			ShowCurrentTrackMenu(_controller, e->globalPos(), this);
@@ -9346,16 +15188,19 @@ protected:
 		}
 	}
 	void mouseMoveEvent(QMouseEvent *e) override {
-		setHover(infoAt(e->pos()));
+		setHover(!_clipView->isHidden() && _clipView->geometry().contains(e->pos())
+			? InfoHover::None
+			: infoAt(e->pos()));
 	}
 	void leaveEventHook(QEvent *e) override {
 		setHover(InfoHover::None);
 	}
-	enum class InfoHover { None, Title, Artist, Cover, BarCover, BarTitle, BarArtist };
+	using InfoHover = RustPlayerView::InfoHover;
 	void setHover(InfoHover hover) {
 		if (_hover != hover) {
-			if (_coverTitleTimer.isActive()) advanceTitleClock();
+			if (_coverTitleAnimation.animating()) advanceTitleClock();
 			_hover = hover;
+			updateTitleAnimation();
 			setCursor((hover == InfoHover::None)
 				? style::cur_default
 				: style::cur_pointer);
@@ -9364,12 +15209,16 @@ protected:
 			update(layout.bar);
 		}
 	}
-	enum class Tab { Now, Home, Search, Library, Playlists, Count };
+	using Tab = RustPlayerView::PlayerTab;
 	struct Layout {
 		bool verticalNav = false;
 		bool compact = false;
 		bool ultra = false;
 		bool barShown = false;
+		bool secondaryControls = false;
+		bool volumeVisible = false;
+		bool lyricsVisible = false;
+		bool pagesVisible = false;
 		QRect nav;
 		QRect homeBack;
 		QRect center;
@@ -9392,11 +15241,114 @@ protected:
 		int controlsLeft = 0;
 		int controlsWidth = 0;
 		int controlsTop = 0;
+		int scrollWidth = 0;
+		int scrollBottom = 0;
+		int bottomPadding = 0;
 	};
-	[[nodiscard]] bool showsMissingLyrics() const {
-		return _tab == Tab::Now && _lyricsMissing;
+	[[nodiscard]] bool showingClip() const {
+		return _tab == Tab::Now && _clipActive;
 	}
+
+	[[nodiscard]] bool showListeningHeader() const {
+		return _tab == Tab::Now && !_hasPlaybackTrack;
+	}
+
+	[[nodiscard]] bool showsMissingLyrics() const {
+		return _tab == Tab::Now && _hasPlaybackTrack && _lyricsMissing && !showingClip();
+	}
+
+	[[nodiscard]] int clipTop(QRect nav) const {
+		return nav.y() + nav.height() + style::ConvertScale(PlayerStyle::kSpace8);
+	}
+
+	[[nodiscard]] int clipBarWidth(int videoHeight) const {
+		const auto video = _clipSize.isEmpty() ? QSize(16, 9) : _clipSize;
+		return std::max(style::ConvertScale(kBarMaxWidth),
+			qRound(std::max(videoHeight, 0) * (double(video.width()) / video.height())));
+	}
+
+	[[nodiscard]] int clipHeaderWidth() const {
+		if (_closing || _tab != Tab::Now || _clipVideoId.isEmpty()) {
+			return 0;
+		}
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto margin = s(width() < s(560) ? 8 : 16);
+		const auto fixed = 2 * (margin + _collapse->width() + s(16));
+		const auto available = std::max((width() - fixed - s(180)) / 2, 0);
+		return std::min(_clipHeaderNaturalWidth, available);
+	}
+
 	[[nodiscard]] Layout computeLayout() const {
+		const auto video = showingClip();
+		const auto clipWidth = clipHeaderWidth();
+		const auto clipReserve = clipWidth > 0
+			? clipWidth + style::ConvertScale(PlayerStyle::kSpace8)
+			: 0;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto home = (_tab == Tab::Home);
+		const auto search = (_tab == Tab::Search);
+		const auto input = RustPlayerView::LayoutInput{
+			.window = ViewSize(size()),
+			.collapse = ViewSize(_collapse->size() + QSize(clipReserve, 0)),
+			.queue = ViewSize(_queueToggle->size()),
+			.heart = ViewSize(_heart->size()),
+			.filterWidth = _filter->width(),
+			.playHeight = _play->height(),
+			.seekHeight = _seek->height(),
+			.volumeHeight = _volume->height(),
+			.queueProgress = _queueProgress,
+			.barProgress = _barSlide.unitValue(_hasPlaybackTrack ? 1. : 0.),
+			.now = (_tab == Tab::Now && _hasPlaybackTrack),
+			.home = home,
+			.homeDetail = home && homeDetailOpen(),
+			.search = search,
+			.missingLyrics = showsMissingLyrics(),
+			.hasTrack = _hasPlaybackTrack,
+		};
+		auto result = RustPlayerView::Layout{};
+		auto metrics = FullscreenViewMetrics();
+		if (_tab == Tab::Home && homeArtistOpen()) metrics.listMaxWidth = style::ConvertScale(1600);
+		RustPlayerView::mokagram_player_view_layout(metrics, input, result);
+		if (video) {
+			metrics.barMaxWidth = clipBarWidth(result.bar.y - clipTop(ViewRect(result.nav)));
+			RustPlayerView::mokagram_player_view_layout(metrics, input, result);
+		}
+		return {
+			.verticalNav = result.verticalNav,
+			.compact = result.compact,
+			.ultra = result.ultra,
+			.barShown = result.barShown,
+			.secondaryControls = result.secondaryControls,
+			.volumeVisible = result.volumeVisible,
+			.lyricsVisible = result.lyricsVisible && !video,
+			.pagesVisible = result.pagesVisible,
+			.nav = ViewRect(result.nav),
+			.homeBack = ViewRect(result.homeBack),
+			.center = ViewRect(result.center),
+			.bar = ViewRect(result.bar),
+			.contentBottom = result.contentBottom,
+			.scrollTop = result.center.y + (search ? searchHeaderHeight(result.center.width) : 0),
+			.cover = video ? QRect() : ViewRect(result.cover),
+			.info = video ? QRect() : ViewRect(result.info),
+			.lyrics = ViewRect(result.lyrics),
+			.queuePanel = ViewRect(result.queuePanel),
+			.barCover = ViewRect(result.barCover),
+			.barInfo = ViewRect(result.barInfo),
+			.seek = ViewRect(result.seek),
+			.timeNow = ViewRect(result.timeNow),
+			.timeTotal = ViewRect(result.timeTotal),
+			.volume = ViewRect(result.volume),
+			.heart = ViewPoint(result.heart),
+			.queue = ViewPoint(result.queue),
+			.collapse = ViewPoint(result.collapse) + QPoint(clipReserve, 0),
+			.controlsLeft = result.controlsLeft,
+			.controlsWidth = result.controlsWidth,
+			.controlsTop = result.controlsTop,
+			.scrollWidth = result.scrollWidth,
+			.scrollBottom = result.scrollBottom,
+			.bottomPadding = result.bottomPadding,
+		};
+#else
 		const auto s = [](int v) { return style::ConvertScale(v); };
 		auto result = Layout();
 		const auto windowWidth = width();
@@ -9404,7 +15356,7 @@ protected:
 		const auto margin = s(windowWidth < s(560) ? kSpace8 : kSpace16);
 		const auto gap = s(kSpace12);
 		const auto pad = s(kSpace16);
-		const auto now = (_tab == Tab::Now);
+		const auto now = (_tab == Tab::Now && _hasPlaybackTrack);
 		const auto queueWidth = std::min(
 			std::max(windowWidth - 2 * margin, 0),
 			std::clamp(windowWidth / 4, s(280), s(360)));
@@ -9414,23 +15366,17 @@ protected:
 		const auto contentWidth = std::max(contentRight - margin, 0);
 
 		const auto barHeight = s(kBarHeight);
-		const auto barWidth = std::min(contentWidth, s(kBarMaxWidth));
 		const auto barProgress = _barSlide.unitValue(_hasPlaybackTrack ? 1. : 0.);
 		result.barShown = _hasPlaybackTrack || barProgress > 0.;
 		// Список меняет размер один раз, каждый кадр двигается сама панель.
 		result.contentBottom = height() - gap
 			- (_hasPlaybackTrack ? margin + barHeight : 0);
-		result.bar = QRect(
-			margin + (contentWidth - barWidth) / 2,
-			height() - int(base::SafeRound((margin + barHeight) * barProgress)),
-			barWidth,
-			barHeight);
 
 		// Сверху ряд вкладок по центру основной области, справа кнопка «свернуть».
-		const auto homeDetail = (_tab == Tab::Home && _homeAlbumOpen);
+		const auto homeDetail = (_tab == Tab::Home && homeDetailOpen());
 		const auto headerGap = s(kSpace8);
 		const auto back = QRect(margin + _filter->width() + headerGap, margin, s(96), s(40));
-		const auto reserve = margin + _collapse->width() + headerGap;
+		const auto reserve = margin + _collapse->width() + headerGap + clipReserve;
 		const auto leftReserve = homeDetail ? back.x() + back.width() + headerGap : reserve;
 		const auto tabsBelow = homeDetail && (windowWidth - leftReserve - reserve < s(240));
 		const auto navLeft = tabsBelow ? margin : leftReserve;
@@ -9448,6 +15394,11 @@ protected:
 		if (homeDetail) {
 			result.homeBack = back;
 		}
+		const auto barTop = height() - int(base::SafeRound((margin + barHeight) * barProgress));
+		const auto barWidth = std::min(contentWidth,
+			video ? clipBarWidth(barTop - clipTop(result.nav)) : s(kBarMaxWidth));
+		result.bar = QRect(margin + (contentWidth - barWidth) / 2, barTop, barWidth, barHeight);
+
 		const auto top = result.nav.y() + result.nav.height() + gap;
 		const auto areaBottom = result.contentBottom;
 		const auto areaHeight = std::max(areaBottom - top, 0);
@@ -9572,7 +15523,23 @@ protected:
 				std::max(bar.x() + leftWidth - infoLeft - s(kSpace8), 0),
 				s(kBarCover));
 		}
+		const auto home = (_tab == Tab::Home);
+		result.scrollBottom = home
+			? (_hasPlaybackTrack ? height() : result.contentBottom)
+			: result.center.bottom() + 1 - s(12);
+		result.bottomPadding = (home && _hasPlaybackTrack) ? height() - result.contentBottom : 0;
+		result.scrollWidth = ((home && homeDetailOpen()) || _tab == Tab::Search)
+			? std::min(result.center.width(), s(home && homeArtistOpen() ? 1600 : kMusicListMaxWidth))
+			: result.center.width();
+		result.secondaryControls = result.barShown && !result.ultra;
+		result.volumeVisible = result.barShown && !result.compact;
+		result.lyricsVisible = now && !showsMissingLyrics() && !video;
+		result.pagesVisible = !now;
+		if (video) {
+			result.cover = result.info = QRect();
+		}
 		return result;
+#endif
 	}
 	struct MetadataLines {
 		QRect title;
@@ -9605,6 +15572,7 @@ protected:
 
 	void updateCoverTitleScroll() {
 		using namespace PlayerStyle;
+		_titleResumeAt = {};
 		const auto layout = computeLayout();
 		const auto coverTitle = metadataLines(layout.info, false).title;
 		const auto barTitle = metadataLines(barInfoRect(layout), true).title;
@@ -9615,14 +15583,48 @@ protected:
 		_coverTitleMoves = _tab == Tab::Now && moves(coverTitle, kTrackTitle);
 		_barTitleMoves = layout.barShown && !layout.ultra && !layout.compact
 			&& moves(barTitle, kCompactTitle);
-		if (isVisible() && (_coverTitleMoves || _barTitleMoves)) {
-			if (!_coverTitleTimer.isActive()) {
+		_titleRects = { coverTitle, barTitle };
+		if (!_coverTitleMoves && !_barTitleMoves) {
+			_titleElapsed = {};
+		}
+		updateTitleAnimation();
+	}
+
+	void updateTitleAnimation() {
+		const auto moving = (_coverTitleMoves && _hover != InfoHover::Title)
+			|| (_barTitleMoves && _hover != InfoHover::BarTitle);
+		if (isVisible() && moving) {
+			if (!_coverTitleAnimation.animating()) {
 				_titleTickAt = crl::now();
-				_coverTitleTimer.start();
+				_coverTitleAnimation.start();
 			}
 		} else {
-			_coverTitleTimer.stop();
-			_titleElapsed = {};
+			_coverTitleAnimation.stop();
+		}
+	}
+
+	void repaintMovingTitles() {
+		advanceTitleClock();
+		auto [cover, bar] = _titleRects;
+		const auto moving = _coverMorph.animating() || _plainAnim.animating() || _barSlide.animating();
+		if (moving) {
+			const auto layout = computeLayout();
+			cover = metadataLines(layout.info, false).title;
+			bar = metadataLines(barInfoRect(layout), true).title;
+		}
+		// The first paint after wrapping records when each title will move again.
+		const auto due = [&](int index) {
+			return moving || _tab != Tab::Now || _titleElapsed[index] >= _titleResumeAt[index];
+		};
+		if (_coverTitleMoves && _hover != InfoHover::Title && due(0)) {
+			update(cover);
+		}
+		if (_barTitleMoves && _hover != InfoHover::BarTitle && due(1)) {
+			if (_tab == Tab::Home || _tab == Tab::Now) {
+				_playbackBar->update(bar.translated(-_playbackBar->pos()));
+			} else {
+				update(bar);
+			}
 		}
 	}
 
@@ -9635,12 +15637,20 @@ protected:
 		using namespace PlayerStyle;
 		const auto hover = compact ? InfoHover::BarTitle : InfoHover::Title;
 		const auto font = (compact ? kCompactTitle : kTrackTitle).musicFont(current && _hover == hover);
-		const auto sinceTick = (_coverTitleTimer.isActive() && _hover != hover)
+		const auto sinceTick = (_coverTitleAnimation.animating() && _hover != hover)
 			? crl::now() - _titleTickAt
 			: 0;
-		PaintMovingTitle(p, rect, title, font,
-			current ? _titleElapsed[compact] + sinceTick : 0,
-			devicePixelRatioF(), _titlePaths[compact]);
+		const auto elapsed = current ? _titleElapsed[compact] + sinceTick : 0;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		p.setFont(font);
+		const auto resumeAt = (current && _tab == Tab::Now && _hover != hover
+			&& (!p.hasClipping() || p.clipBoundingRect().contains(rect)))
+			? &_titleResumeAt[compact] : nullptr;
+		if (PlayerText::DrawScrollingLabel(p, rect, title, elapsed, resumeAt)) {
+			return;
+		}
+#endif
+		PaintMovingTitle(p, rect, title, font, elapsed, devicePixelRatioF(), _titlePaths[compact]);
 	}
 	[[nodiscard]] QRect barInfoRect(const Layout &layout) const {
 		const auto shown = _coverMorph.animating()
@@ -9651,16 +15661,45 @@ protected:
 	}
 	// Где под курсором название или исполнитель (по ширине самого текста, не всей строки).
 	[[nodiscard]] InfoHover infoAt(QPoint point) const {
+		if (showListeningHeader()) return InfoHover::None;
 		const auto s = [](int v) { return style::ConvertScale(v); };
 		const auto layout = computeLayout();
-		if (_coverMorph.animating() && _coverTransition.rect().contains(point)) {
-			return InfoHover::Cover;
-		}
+		const auto transition = _coverMorph.animating() && _coverTransition.rect().contains(point);
 		using namespace PlayerStyle;
 		const auto hitRect = [](QRect line, TextStyle style, const QString &text) {
 			line.setWidth(std::min(line.width(), QFontMetrics(style.musicFont()).horizontalAdvance(text)));
 			return line;
 		};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		auto hit = RustPlayerView::InfoHit{};
+		hit.transition = transition;
+		if (!transition) {
+			hit.now = (_tab == Tab::Now);
+			hit.ultra = layout.ultra;
+			hit.compact = layout.compact;
+			hit.barInfoHasWidth = (layout.barInfo.width() > 0);
+			hit.barCoverWide = (width() >= s(760));
+			hit.barCover = layout.barCover.contains(point);
+			hit.hasArtist = !_artist.trimmed().isEmpty();
+			if (!layout.ultra && !layout.compact && hit.barInfoHasWidth) {
+				const auto info = barInfoRect(layout);
+				const auto lines = metadataLines(info, true);
+				hit.barArtist = hitRect(lines.artist, kCompactArtist, _artist).contains(point);
+				hit.barInfo = info.contains(point);
+				hit.hasTitle = !_title.trimmed().isEmpty();
+			}
+			if (!layout.cover.isEmpty()) {
+				const auto lines = metadataLines(layout.info, false);
+				hit.coverTitle = hitRect(lines.title, kTrackTitle, _title).contains(point);
+				hit.coverArtist = hitRect(lines.artist, kTrackArtist, _artist).contains(point);
+				hit.cover = layout.cover.contains(point);
+			}
+		}
+		return RustPlayerView::mokagram_player_view_info_hit(hit);
+#else
+		if (transition) {
+			return InfoHover::Cover;
+		}
 		const auto lines = metadataLines(layout.info, false);
 		auto title = lines.title;
 		title.setWidth(std::min(title.width(), QFontMetrics(kTrackTitle.musicFont()).horizontalAdvance(_title)));
@@ -9691,13 +15730,18 @@ protected:
 			: layout.cover.contains(point)
 			? InfoHover::Cover
 			: InfoHover::None;
+#endif
 	}
 
 	void resizeEvent(QResizeEvent *e) override {
 		const auto s = [](int v) { return style::ConvertScale(v); };
-		const auto layout = computeLayout();
+		auto layout = computeLayout();
+		if (showListeningHeader()) {
+			layout.scrollWidth = std::min(layout.center.width(), s(1160));
+		}
 		const auto barOrigin = layout.bar.topLeft();
 		layoutPlaybackBar(layout);
+		layoutClip(layout);
 		_collapse->move(layout.collapse);
 		_filter->move(width() - layout.collapse.x() - _collapse->width(), layout.collapse.y());
 		if (_homeBackOverlay && (!layout.homeBack.isEmpty() || e->size() != e->oldSize())) {
@@ -9707,14 +15751,14 @@ protected:
 		_homeBack->setVisible(!layout.homeBack.isEmpty());
 		_queueToggle->move(layout.queue - barOrigin);
 		_heart->move(layout.heart - barOrigin);
-		for (const auto button : { _shuffle.get(), _previous.get(), _play.get(), _next.get(), _repeat.get(), _queueToggle.get() }) {
+		for (const auto button : { _previous.get(), _play.get(), _next.get(), _queueToggle.get() }) {
 			button->setVisible(layout.barShown);
 		}
-		_shuffle->setVisible(layout.barShown && !layout.ultra);
-		_repeat->setVisible(layout.barShown && !layout.ultra);
+		_shuffle->setVisible(layout.secondaryControls);
+		_repeat->setVisible(layout.secondaryControls);
 		_seek->setVisible(layout.barShown);
 		_heart->setVisible(layout.barShown && _heartOwn);
-		_volume->setVisible(layout.barShown && !layout.compact);
+		_volume->setVisible(layout.volumeVisible);
 		if (!layout.compact) {
 			_volume->setGeometry(layout.volume.translated(-barOrigin));
 		}
@@ -9725,27 +15769,46 @@ protected:
 		_seek->setOpaqueBackground(_tab == Tab::Home && !layout.seek.isEmpty()
 			&& PlaybackBarPath(QRectF(layout.bar)).contains(
 				QRectF(layout.seek).adjusted(-inset, -inset, inset, inset)));
-		_view->setVisible(_tab == Tab::Now && !showsMissingLyrics());
+		_view->setVisible(layout.lyricsVisible);
 		_view->setGeometry(layout.lyrics);
-		_tabScroll->setVisible(_tab != Tab::Now);
+		_tabScroll->setVisible(layout.pagesVisible);
 		_queuePanelTarget = layout.queuePanel;
 		layoutQueuePanel();
-		const auto home = (_tab == Tab::Home);
-		const auto scrollBottom = home
-			? (_hasPlaybackTrack ? height() : layout.contentBottom)
-			: layout.center.bottom() + 1 - s(12);
-		const auto bottomPadding = (home && _hasPlaybackTrack) ? height() - layout.contentBottom : 0;
-		_tabContent->setPadding(QMargins(0, 0, 0, bottomPadding));
-		const auto scrollWidth = ((home && _homeAlbumOpen) || _tab == Tab::Search)
-			? std::min(layout.center.width(), s(kMusicListMaxWidth))
-			: layout.center.width();
-		_tabScroll->setGeometry(
-			layout.center.x() + (layout.center.width() - scrollWidth) / 2,
-			layout.scrollTop,
-			scrollWidth,
-			std::max(scrollBottom - layout.scrollTop, 0));
-		if (_searchEmptySticker) {
-			_searchEmptySticker->setGeometry(searchHintGeometry(layout));
+		if (!showListeningHeader()) _tabContent->setPadding(QMargins(0, 0, 0, layout.bottomPadding));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		auto pages = RustPlayerView::PageWidgets{};
+		RustPlayerView::mokagram_fullscreen_pages({
+			.splitAt = s(800), .maxWidth = s(1320), .sidebarMin = s(260),
+			.sidebarMax = s(360), .gap = s(16), .stackAt = s(500),
+			.fieldMax = s(760), .buttonMax = s(240), .inset = s(10),
+			.horizontalPadding = s(20), .spacing = s(8), .fieldHeight = s(52),
+			.rowGap = s(12), .buttonHeight = s(40), .rowStep = s(48),
+		}, _tab, ViewRect(layout.center), layout.scrollWidth,
+			layout.scrollTop, layout.scrollBottom, pages);
+		const auto split = pages.split;
+		_tabScroll->setGeometry(ViewRect(pages.page));
+		_playlistScroll->setVisible(split);
+		if (split) {
+			_playlistScroll->setGeometry(ViewRect(pages.sidebar));
+			_playlistList->resizeToWidth(pages.sidebar.width);
+		}
+#else
+		const auto split = _tab == Tab::Playlists && layout.scrollWidth >= s(800);
+		const auto scrollWidth = split ? std::min(layout.scrollWidth, s(1320)) : layout.scrollWidth;
+		const auto left = layout.center.x() + (layout.center.width() - scrollWidth) / 2;
+		const auto scrollHeight = std::max(layout.scrollBottom - layout.scrollTop, 0);
+		const auto sidebar = split ? std::clamp(scrollWidth / 3, s(260), s(360)) : 0;
+		const auto previewOffset = split ? sidebar + s(16) : 0;
+		_tabScroll->setGeometry(left + previewOffset, layout.scrollTop, scrollWidth - previewOffset, scrollHeight);
+		_playlistScroll->setVisible(split);
+		if (split) {
+			_playlistScroll->setGeometry(left, layout.scrollTop, sidebar, scrollHeight);
+			_playlistList->resizeToWidth(sidebar);
+		}
+#endif
+		if (_playlistSplit != split) {
+			_playlistSplit = split;
+			if (_tab == Tab::Playlists) scheduleTabRebuild();
 		}
 		if (_missingLyricsSticker) {
 			_missingLyricsSticker->setGeometry(missingLyricsStickerGeometry(layout));
@@ -9753,10 +15816,20 @@ protected:
 		if (_tabContent->width() != _tabScroll->width()) {
 			_tabContent->resizeToWidth(_tabScroll->width());
 		}
+		centerListeningPage();
 		updateHomeArtistBar();
 
 		// Навигация: ряд пилюль сверху по центру.
 		{
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			RustPlayerView::Rect items[int(Tab::Count)] = {};
+			RustPlayerView::mokagram_player_view_nav_items(
+				FullscreenViewMetrics(), ViewRect(layout.nav), layout.verticalNav, items);
+			for (auto i = 0; i != int(_nav.size()); ++i) {
+				_nav[i]->setCentered(true);
+				_nav[i]->setGeometry(ViewRect(items[i]));
+			}
+#else
 			const auto inset = s(4);
 			const auto count = int(_nav.size());
 			const auto inner = std::max(layout.nav.width() - 2 * inset, 0);
@@ -9768,17 +15841,23 @@ protected:
 				_nav[i]->setCentered(true);
 				_nav[i]->setGeometry(left, layout.nav.y() + s(40) * (i / columns), right - left, s(40));
 			}
+#endif
 		}
 		{
-			const auto inner = std::max(layout.center.width() - s(20), 0);
 			const auto left = layout.center.x() + s(10);
 			const auto fieldHeight = s(52);
-			const auto fieldTop = layout.center.y() + s(8);
 			_searchIndicator->setGeometry(s(18), (fieldHeight - s(20)) / 2, s(20), s(20));
 			_searchRetry->setGeometry(left, layout.scrollTop + s(52), s(110), s(32));
 			auto font = st::normalFont->f;
 			font.setPixelSize(s(15));
 			_searchField->setFont(font);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			const auto fieldStyle = u"QLineEdit { background: transparent; color: %1; border: 1px solid transparent; padding: 0 %2px 0 %3px; selection-background-color: %4; }"_q
+				.arg(st::windowFg->c.name())
+				.arg(s(20))
+				.arg(s(50))
+				.arg(st::windowActiveTextFg->c.name());
+#else
 			const auto material = Appearance::UseMaterial3();
 			const auto border = material ? u"transparent"_q : st::inputBorderFg->c.name();
 			const auto fieldStyle = u"QLineEdit { background: %3; color: %4; border: 1px solid %7; border-radius: %1px; padding: 0 %2px 0 %6px; selection-background-color: %5; } QLineEdit:focus { border: 1px solid %5; }"_q
@@ -9789,12 +15868,20 @@ protected:
 				.arg(st::windowActiveTextFg->c.name())
 				.arg(s(50))
 				.arg(border);
+#endif
 			if (_searchField->styleSheet() != fieldStyle) {
 				_searchField->setStyleSheet(fieldStyle);
 			}
 			if (!_searchChats) {
 				layoutCatalogHeader(layout.center);
 			} else {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				_searchField->setGeometry(ViewRect(pages.field));
+				_sourceSwitch->setGeometry(ViewRect(pages.source));
+				_chooseSearchChat->setGeometry(ViewRect(pages.choose));
+#else
+				const auto inner = std::max(layout.center.width() - s(20), 0);
+				const auto fieldTop = layout.center.y() + s(8);
 				const auto fieldWidth = std::min(inner, s(760));
 				_searchField->setGeometry(left + (inner - fieldWidth) / 2, fieldTop, fieldWidth, fieldHeight);
 				const auto switchTop = fieldTop + fieldHeight + s(12);
@@ -9810,9 +15897,34 @@ protected:
 					stacked ? switchTop + s(48) : switchTop,
 					switchWidth,
 					s(40));
+#endif
 			}
 		}
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const RustPlayerView::Size buttons[] = {
+			ViewSize(_shuffle->size()), ViewSize(_previous->size()), ViewSize(_play->size()),
+			ViewSize(_next->size()), ViewSize(_repeat->size()),
+		};
+		auto positions = RustPlayerView::Transport{};
+		RustPlayerView::mokagram_player_view_transport(
+			layout.controlsWidth,
+			{ layout.controlsLeft - barOrigin.x(), layout.controlsTop - barOrigin.y() },
+			layout.ultra,
+			buttons,
+			s(PlayerStyle::kSpace2),
+			s(PlayerStyle::kSpace16),
+			positions);
+		if (!layout.ultra) {
+			_shuffle->move(ViewPoint(positions.shuffle));
+		}
+		_previous->move(ViewPoint(positions.previous));
+		_play->move(ViewPoint(positions.play));
+		_next->move(ViewPoint(positions.next));
+		if (!layout.ultra) {
+			_repeat->move(ViewPoint(positions.repeat));
+		}
+#else
 		const auto row = { _shuffle, _previous, _play, _next, _repeat };
 		auto widths = 0;
 		auto count = 0;
@@ -9831,6 +15943,7 @@ protected:
 			button->move(x, top + (_play->height() - button->height()) / 2);
 			x += button->width() + gap;
 		}
+#endif
 		for (const auto button : { _collapse.get(), _filter.get(), _queueToggle.get(), _heart.get() }) {
 			button->raise();
 		}
@@ -9847,6 +15960,12 @@ protected:
 			}
 			updateCoverTransition();
 		}
+	}
+
+	void centerListeningPage() {
+		if (!showListeningHeader()) return;
+		const auto space = std::max(0, _tabScroll->height() - _tabList->height());
+		_tabContent->setPadding(QMargins(0, space / 2, 0, 0));
 	}
 
 	void relayout() {
@@ -9870,6 +15989,10 @@ protected:
 		}
 		const auto from = _hasPlaybackTrack ? 1. : 0.;
 		_hasPlaybackTrack = shown;
+		if (_tab == Tab::Now) {
+			updateMissingLyricsHint();
+			scheduleTabRebuild();
+		}
 		if (!isVisible()) {
 			_barSlide.stop();
 		} else {
@@ -9881,20 +16004,38 @@ protected:
 		relayout();
 	}
 
+#ifndef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
 	[[nodiscard]] double navColumn(int index, int columns) const {
 		const auto rowStart = index - index % columns;
 		const auto rowSize = std::min(columns, int(_nav.size()) - rowStart);
 		return index % columns + (columns - rowSize) / 2.;
 	}
+#endif
 
 	void layoutQueuePanel() {
 		const auto &target = _queuePanelTarget;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		auto panel = RustPlayerView::QueuePanel{};
+		RustPlayerView::mokagram_player_view_queue_panel(
+			FullscreenViewMetrics(),
+			{ target.x(), target.y(), target.width(), target.height() },
+			width(),
+			_queuePanelOpen,
+			_queueProgress,
+			panel);
+		if (!panel.shown) {
+			_queuePanel->hide();
+			return;
+		}
+		const auto geometry = ViewRect(panel.geometry);
+#else
 		if (target.isEmpty() || (!_queuePanelOpen && _queueProgress <= 0.)) {
 			_queuePanel->hide();
 			return;
 		}
 		const auto offset = qRound((width() - target.x()) * (1. - _queueProgress));
 		const auto geometry = target.translated(offset, 0);
+#endif
 		const auto resize = (_queuePanel->size() != target.size());
 		if (_queuePanel->geometry() != geometry) {
 			_queuePanel->setGeometry(geometry);
@@ -9904,6 +16045,14 @@ protected:
 			stopQueueAdvance();
 			const auto s = [](int v) { return style::ConvertScale(v); };
 			using namespace PlayerStyle;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			_queueTabBar->setGeometry(ViewRect(panel.tabs));
+			_queueTabs[0]->setGeometry(ViewRect(panel.first));
+			_queueTabs[1]->setGeometry(ViewRect(panel.second));
+			_queueSearch->resizeToWidth(panel.searchWidth);
+			_queueSearch->moveToLeft(panel.tabs.x, panel.searchTop, target.width());
+			const auto gap = s(kSpace8);
+#else
 			const auto tabsTop = s(kSpace12);
 			const auto tabsHeight = s(40);
 			const auto side = s(kSpace16);
@@ -9917,6 +16066,7 @@ protected:
 			_queueSearch->resizeToWidth(std::max(tabWidth, 1));
 			const auto gap = s(kSpace8);
 			_queueSearch->moveToLeft(side, tabsTop + tabsHeight + gap, target.width());
+#endif
 			const auto scrollTop = _queueSearch->y() + _queueSearch->height() + gap;
 			_queueScroll->setGeometry(
 				gap, scrollTop, std::max(target.width() - 2 * gap, 0),
@@ -9940,6 +16090,15 @@ protected:
 		effect->setEnabled(depth > 0 && (above || below));
 		if (!effect->isEnabled()) return;
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		auto column = QImage(1, height, QImage::Format_ARGB32_Premultiplied);
+		if (!column.isNull()) {
+			RustPlayerView::mokagram_player_view_scroll_mask(
+				reinterpret_cast<std::uint32_t*>(column.bits()), height, depth, above, below);
+			effect->setOpacityMask(QBrush(column));
+			return;
+		}
+#endif
 		const auto fraction = depth / double(height);
 		auto mask = QLinearGradient(0., 0., 0., height);
 		mask.setColorAt(0., above ? Qt::transparent : Qt::black);
@@ -10134,7 +16293,7 @@ protected:
 		const auto generation = ++_artistLinkGeneration;
 		const auto externalTrack = IsTelegramTrack(track)
 			|| track.id.startsWith(u"yt:"_q);
-		if (_tab == Tab::Home && _homeArtistOpen
+		if (_tab == Tab::Home && homeArtistOpen()
 			&& !_homeArtistProfile.id.isEmpty()
 			&& name.simplified().compare(
 				_homeArtistProfile.name.simplified(), Qt::CaseInsensitive) == 0
@@ -10301,10 +16460,11 @@ protected:
 		_catalogItems.clear();
 		_chatSearch = nullptr;
 		_searchStatus.clear();
-		const auto finish = [=](bool empty, QString error) {
+		const auto finish = [=](bool empty, QString error, size_t appendFrom = 0) {
 			_searchPending = false;
 			_searchIndicator->setLoading(false);
 			_searchFailed = !error.isEmpty();
+			_completedQuery = _searchFailed ? QString() : query;
 			_searchStatus = !error.isEmpty()
 				? error
 				: empty
@@ -10313,7 +16473,12 @@ protected:
 					: PlaylistText("Ничего не найдено по запросу «%1»").arg(query))
 				: QString();
 			if (_tab == Tab::Search) {
-				rebuildTab();
+				if (appendFrom && !_searchFailed && _chatSearchRows) {
+					_searchRetry->hide();
+					appendChatSearchRows(appendFrom);
+				} else {
+					rebuildTab();
+				}
 			}
 		};
 		if (_tab == Tab::Search) {
@@ -10340,8 +16505,9 @@ protected:
 				session,
 				crl::guard(this, [=](std::vector<Track> tracks, QString error) {
 					if (generation == _searchGen) {
+						const auto previous = _searchTracks.size();
 						_searchTracks = std::move(tracks);
-						finish(_searchTracks.empty(), std::move(error));
+						finish(_searchTracks.empty(), std::move(error), previous);
 					}
 				}),
 				_searchChat);
@@ -10401,6 +16567,7 @@ protected:
 			if (!_coverExpanding && _tab == Tab::Now) {
 				setTab(Tab::Home);
 				_plainAnim.stop();
+				updateHomeArtistBar();
 				_playbackBar->update();
 				if (_tab == Tab::Home && PlayerMotionEnabled()) {
 					const auto effect = new QGraphicsOpacityEffect(_tabScroll);
@@ -10409,6 +16576,7 @@ protected:
 					_homeEntrance.start(0., 1., kEffects);
 				}
 			}
+			updateCoverTitleScroll();
 		}
 		update();
 	}
@@ -10448,13 +16616,69 @@ protected:
 		_homeBackExit.stop();
 		_homeBackOverlay.reset();
 	}
+
+	[[nodiscard]] bool homeDetailOpen() const {
+		return _homeNavigation.detail != RustPlayerView::HomeDetail::Feed;
+	}
+
+	[[nodiscard]] bool homeArtistOpen() const {
+		return _homeNavigation.detail == RustPlayerView::HomeDetail::Artist;
+	}
+
+	[[nodiscard]] bool homeTrackOpen() const {
+		return _homeNavigation.detail == RustPlayerView::HomeDetail::Track;
+	}
+
+	[[nodiscard]] RustPlayerView::HomeBackTarget homeBackTarget() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		return RustPlayerView::mokagram_home_nav_back(_homeNavigation);
+#else
+		using Target = RustPlayerView::HomeBackTarget;
+		return _homeNavigation.returnToArtist ? Target::Artist
+			: _homeNavigation.backToSearch ? Target::Search
+			: Target::Feed;
+#endif
+	}
+
+	void closeHomeDetail(bool reset) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		RustPlayerView::mokagram_home_nav_close(_homeNavigation, reset);
+#else
+		_homeNavigation.detail = RustPlayerView::HomeDetail::Feed;
+		if (reset) {
+			_homeNavigation.returnToArtist = false;
+			_homeNavigation.backToSearch = false;
+		}
+#endif
+	}
+
+	bool openHomeDetail(RustPlayerView::HomeDetail detail) {
+		const auto scroll = _tabScroll->scrollTop();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		return RustPlayerView::mokagram_home_nav_open(_homeNavigation, detail, scroll);
+#else
+		using Detail = RustPlayerView::HomeDetail;
+		if (detail == Detail::Feed) {
+			return false;
+		}
+		const auto artist = (detail == Detail::Artist);
+		const auto resetArtist = artist && !_homeNavigation.returnToArtist;
+		if (resetArtist) {
+			_homeNavigation.artistFeedScroll = scroll;
+		}
+		if (detail == Detail::Album || artist) {
+			_homeNavigation.returnToArtist = detail == Detail::Album && homeArtistOpen();
+		}
+		_homeNavigation.returnScroll = artist ? _homeNavigation.artistFeedScroll : scroll;
+		_homeNavigation.detail = detail;
+		return resetArtist;
+#endif
+	}
+
 	void resetHomeNavigation() {
 		clearHomeSideGlow();
 		_homeSection = 0;
-		_homeAlbumOpen = false;
-		_homeArtistOpen = false;
-		_homeReturnToArtist = false;
-		_homeBackToSearch = false;
+		closeHomeDetail(true);
 		++_artistLinkGeneration;
 		++_homeAlbumGeneration;
 	}
@@ -10471,12 +16695,12 @@ protected:
 	[[nodiscard]] NavigationPage navigationPage() const {
 		auto page = NavigationPage{
 			_tab, _tabScroll->scrollTop(), _homeSection,
-			_homeBackToSearch, _searchReturnScroll, _openedPlaylist, {},
+			_homeNavigation.backToSearch, _searchReturnScroll, _openedPlaylist, {},
 		};
-		if (_tab == Tab::Home && _homeAlbumOpen) {
-			if (_homeArtistOpen) {
+		if (_tab == Tab::Home && homeDetailOpen()) {
+			if (homeArtistOpen()) {
 				page.detail = std::pair(_homeArtistProfile, _homeArtistSeed);
-			} else if (_homeAlbumIsTrack && !_homeAlbumTracks.empty()) {
+			} else if (homeTrackOpen() && !_homeAlbumTracks.empty()) {
 				page.detail = _homeAlbumTracks.front();
 			} else {
 				page.detail = _homeAlbum;
@@ -10507,7 +16731,7 @@ protected:
 		if (page.tab == Tab::Home) {
 			resetHomeNavigation();
 			_homeSection = page.homeSection;
-			_homeBackToSearch = page.homeBackToSearch;
+			_homeNavigation.backToSearch = page.homeBackToSearch;
 			_searchReturnScroll = page.searchReturnScroll;
 			if (auto track = std::get_if<Track>(&page.detail)) {
 				openHomeTrack(std::move(*track));
@@ -10528,17 +16752,52 @@ protected:
 	}
 
 	void setTab(Tab tab, bool record = true) {
-		if (_coverMorph.animating()) {
-			if (tab == Tab::Now) {
-				startCoverTransition(true);
-				return;
+		// Mokagram: changing focus can synchronously navigate while rows are removed.
+		if (_closing || tab == Tab::Count) return;
+		if (_rebuildingTab || _switchingTab) {
+			_pendingTab = std::make_pair(tab, record);
+			if (!_navigationQueued) {
+				_navigationQueued = true;
+				crl::on_main(this, [=] {
+					_navigationQueued = false;
+					if (const auto next = std::exchange(_pendingTab, std::nullopt)) {
+						setTab(next->first, next->second);
+					}
+				});
 			}
+			return;
+		}
+		_pendingTab.reset();
+		_switchingTab = true;
+		const auto switchingGuard = gsl::finally([&] { _switchingTab = false; });
+		const auto coverMoving = _coverMorph.animating();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		auto transition = RustPlayerView::TabTransition();
+		RustPlayerView::mokagram_player_tab_transition(
+			_tab, tab, coverMoving, PlayerMotionEnabled(), transition);
+#else
+		const auto transition = RustPlayerView::TabTransition{
+			.direction = (int(tab) > int(_tab)) ? 1 : -1,
+			.reverseCover = coverMoving && tab == Tab::Now,
+			.cancelCover = coverMoving && tab != Tab::Now,
+			.changeTab = _tab != tab,
+			.animate = _tab != tab && _tab != Tab::Now
+				&& tab != Tab::Now && PlayerMotionEnabled(),
+			.syncLibrary = tab == Tab::Library,
+			.syncPlaylists = tab == Tab::Playlists,
+		};
+#endif
+		if (transition.reverseCover) {
+			startCoverTransition(true);
+			return;
+		}
+		if (transition.cancelCover) {
 			// Other navigation still takes effect synchronously for its callers.
 			_coverMorph.stop();
 			_coverOverlay->hide();
 		}
-		if (_tab == tab) {
-			if (tab == Tab::Library) {
+		if (!transition.changeTab) {
+			if (transition.syncLibrary) {
 				syncLibrary();
 			}
 			return;
@@ -10546,10 +16805,6 @@ protected:
 		if (record) rememberNavigation();
 		_stickerHintMenu.hide();
 		stopHomeBackExit();
-		const auto from = _tab;
-		const auto animateTransition = _tab != Tab::Now
-			&& tab != Tab::Now
-			&& PlayerMotionEnabled();
 		const auto oldLayout = computeLayout();
 		const auto transitionTop = oldLayout.center.isEmpty()
 			? oldLayout.lyrics.y()
@@ -10559,7 +16814,7 @@ protected:
 			transitionTop,
 			width(),
 			std::max(oldLayout.contentBottom - transitionTop, 0));
-		auto was = animateTransition
+		auto was = transition.animate && isVisible() && !transitionArea.isEmpty()
 			? Ui::GrabWidget(this, transitionArea)
 			: QPixmap();
 		clearTabTransition();
@@ -10568,6 +16823,9 @@ protected:
 		_plainAnim.start(_tab == Tab::Now ? 0. : 1., tab == Tab::Now ? 0. : 1., kEffects);
 		const auto navFrom = double(int(_tab));
 		_tab = tab;
+		if (tab != Tab::Now && _clipLoading) {
+			cancelClipDownload();
+		}
 		syncMissingLyricsQueue();
 		updatePlaybackBarColors();
 		_backdropDirty = true;
@@ -10582,20 +16840,20 @@ protected:
 		for (auto i = 0; i != int(_nav.size()); ++i) {
 			_nav[i]->setActive(i == int(tab));
 		}
-		if (tab == Tab::Library) {
+		if (transition.syncLibrary) {
 			syncLibrary();
-		} else if (tab == Tab::Playlists) {
+		} else if (transition.syncPlaylists) {
 			syncPlaylists();
 		}
 		rebuildTab();
 		auto event = QResizeEvent(size(), size());
 		resizeEvent(&event);
 		refresh();
-		if (animateTransition && !was.isNull()) {
+		if (transition.animate && !was.isNull()) {
 			_tabTransitionWas = std::move(was);
 			_tabTransitionNow = Ui::GrabWidget(this, transitionArea);
 			if (!_tabTransitionNow.isNull()) {
-				_tabTransitionDirection = (int(tab) > int(from)) ? 1 : -1;
+				_tabTransitionDirection = transition.direction;
 				_tabTransition->setGeometry(transitionArea);
 				_tabTransition->show();
 				_tabTransition->raise();
@@ -10683,76 +16941,111 @@ protected:
 					_homePages[page].albums.push_back(std::move(album));
 				}
 			}
-			if (_tab == Tab::Home && !_homeSection && !_homeAlbumOpen) {
+			if (_tab == Tab::Home && !_homeSection && !homeDetailOpen()) {
 				rebuildTab();
 			}
 		}));
 	}
 
+	void resetHomeDiscover() {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		RustPlayerView::mokagram_home_discover_reset(_homeDiscover);
+#else
+		_homeDiscover = { _homeDiscover.generation + 1, 0, false };
+#endif
+	}
+
+	[[nodiscard]] RustPlayerView::HomeDiscoverReply homeDiscoverReply(
+			uint64 generation,
+			RustPlayerView::HomeDiscoverSource source,
+			bool incomingError,
+			bool hasResults) {
+		const auto currentError = !_homeSoundCloudError.isEmpty();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		auto result = RustPlayerView::HomeDiscoverReply{};
+		RustPlayerView::mokagram_home_discover_reply(
+			_homeDiscover, generation, source, incomingError,
+			currentError, hasResults, result);
+		return result;
+#else
+		const auto bit = std::uint8_t(source);
+		if (generation != _homeDiscover.generation || !(_homeDiscover.pending & bit)) {
+			return {};
+		}
+		_homeDiscover.pending &= ~bit;
+		_homeDiscover.loaded = !_homeDiscover.pending;
+		const auto storeError = incomingError
+			&& (source == RustPlayerView::HomeDiscoverSource::Playlists || !currentError);
+		return { true, storeError, _homeDiscover.loaded,
+			_homeDiscover.loaded && !hasResults && !currentError && !storeError };
+#endif
+	}
+
 	void loadHomeSoundCloudSections() {
-		if (_homeSoundCloudLoading || _homeSoundCloudLoaded
-			|| _homeSection || _homeAlbumOpen) {
+		using Source = RustPlayerView::HomeDiscoverSource;
+		const auto feedOpen = !_homeSection && !homeDetailOpen();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (!RustPlayerView::mokagram_home_discover_begin(_homeDiscover, feedOpen)) {
 			return;
 		}
-		_homeSoundCloudLoading = true;
+#else
+		if (_homeDiscover.pending || _homeDiscover.loaded || !feedOpen) {
+			return;
+		}
+		++_homeDiscover.generation;
+		_homeDiscover.pending = std::uint8_t(Source::Playlists) | std::uint8_t(Source::Trending);
+#endif
 		_homeSoundCloudError.clear();
-		const auto generation = ++_homeSoundCloudGeneration;
-		const auto pending = std::make_shared<int>(2);
-		const auto finished = [=] {
-			if (generation != _homeSoundCloudGeneration) {
-				return;
-			}
-			if (--*pending) {
-				return;
-			}
-			_homeSoundCloudLoading = false;
-			_homeSoundCloudLoaded = true;
-			if (_homeTrending.empty()
-				&& _homeWeeklyWave.id.isEmpty()
-				&& _homeDailyDrops.id.isEmpty()
-				&& _homeSoundCloudError.isEmpty()) {
+		const auto generation = _homeDiscover.generation;
+		const auto finished = [=](RustPlayerView::HomeDiscoverReply reply) {
+			if (reply.showEmptyError) {
 				_homeSoundCloudError = QString::fromUtf8(Mokagram::Lang::Tr(
 					"SoundCloud не вернул подборки для этого аккаунта."));
 			}
-			if (_tab == Tab::Home && !_homeSection && !_homeAlbumOpen) {
+			if (reply.finished && _tab == Tab::Home && !_homeSection && !homeDetailOpen()) {
 				rebuildTab();
 			}
 		};
 		LoadDiscoverPlaylists(crl::guard(this, [=](
 				std::vector<Album> albums,
 				QString error) {
-			if (generation != _homeSoundCloudGeneration) {
-				return;
-			}
-			if (!error.isEmpty()) {
-				_homeSoundCloudError = error;
-			}
+			auto weekly = std::optional<Album>();
+			auto daily = std::optional<Album>();
 			for (auto &album : albums) {
 				const auto title = album.title.simplified().toCaseFolded();
 				if (title == u"weekly wave"_q) {
-					_homeWeeklyWave = std::move(album);
+					weekly = std::move(album);
 				} else if (title == u"daily drops"_q) {
-					_homeDailyDrops = std::move(album);
+					daily = std::move(album);
 				}
 			}
-			finished();
+			const auto hasResults = !_homeTrending.empty()
+				|| !(weekly ? weekly->id : _homeWeeklyWave.id).isEmpty()
+				|| !(daily ? daily->id : _homeDailyDrops.id).isEmpty();
+			const auto reply = homeDiscoverReply(
+				generation, Source::Playlists, !error.isEmpty(), hasResults);
+			if (!reply.accepted) return;
+			if (reply.storeError) _homeSoundCloudError = std::move(error);
+			if (weekly) _homeWeeklyWave = std::move(*weekly);
+			if (daily) _homeDailyDrops = std::move(*daily);
+			finished(reply);
 		}));
 		LoadTrending(24, crl::guard(this, [=](
 				std::vector<Track> tracks,
 				QString error) {
-			if (generation != _homeSoundCloudGeneration) {
-				return;
-			}
-			if (!error.isEmpty() && _homeSoundCloudError.isEmpty()) {
-				_homeSoundCloudError = error;
-			}
+			const auto hasResults = !tracks.empty()
+				|| !_homeWeeklyWave.id.isEmpty() || !_homeDailyDrops.id.isEmpty();
+			const auto reply = homeDiscoverReply(
+				generation, Source::Trending, !error.isEmpty(), hasResults);
+			if (!reply.accepted) return;
+			if (reply.storeError) _homeSoundCloudError = std::move(error);
 			_homeTrending = std::move(tracks);
-			finished();
+			finished(reply);
 		}));
 	}
 
 	[[nodiscard]] QColor homeArtistBannerColor() {
-		return (_tab == Tab::Home && _homeArtistOpen && _homeAlbumHeader)
+		return (_tab == Tab::Home && homeArtistOpen() && _homeAlbumHeader)
 			? _homeAlbumHeader->artistBannerColor()
 			: QColor();
 	}
@@ -10761,12 +17054,15 @@ protected:
 		const auto bannerColor = homeArtistBannerColor();
 		return bannerColor.isValid()
 			? bannerColor
-			: ((_tab == Tab::Home && _homeAlbumOpen) ? _homeAccent : QColor());
+			: ((_tab == Tab::Home && homeDetailOpen()) ? _homeAccent : QColor());
 	}
 
 	[[nodiscard]] NavColors navColors() {
 		if (!Appearance::UseMaterial3()) {
 			return { st::windowBg->c, st::windowActiveTextFg->c };
+		}
+		if (_tab == Tab::Now && !_clipVideoId.isEmpty()) {
+			return { QColor(0x24, 0x24, 0x26), QColor(0x64, 0x64, 0x67) };
 		}
 		const auto plainTrack = st::windowBgOver->c;
 		const auto light = IsLightMusicTheme();
@@ -10774,14 +17070,18 @@ protected:
 			? MusicSelectionColor()
 			: st::windowActiveTextFg->c;
 		const auto detail = homeDetailAccent();
-		const auto accent = detail.isValid() ? detail : _accent;
-		if (!accent.isValid()) {
-			return { plainTrack, plainSelected };
-		}
+		// Follow the composited backdrop while artwork and Canvas fade.
+		const auto backdrop = _backdropRaster.isNull()
+			? MusicBackdropBase()
+			: _backdropRaster.pixelColor(_backdropRaster.rect().center());
+		const auto accent = detail.isValid() ? detail : backdrop;
+		const auto selected = detail.isValid()
+			? detail
+			: anim::color(backdrop, st::windowFg->c, .32);
 		const auto plain = detail.isValid() ? 0. : _plainAnim.unitValue(_tab == Tab::Now ? 0. : 1.);
 		return {
 			anim::color(TintedNavTrack(accent), plainTrack, plain),
-			light ? plainSelected : anim::color(accent, plainSelected, plain),
+			light ? plainSelected : anim::color(selected, plainSelected, plain),
 		};
 	}
 
@@ -10845,7 +17145,7 @@ protected:
 		update();
 		LoadImage(ArtUrl(url, u"t500x500"_q), crl::guard(this, [=](QImage image) {
 			if (generation != _homeAlbumGeneration
-				|| (_homeArtistOpen && _homeAlbum.artworkUrl != url)) {
+				|| (homeArtistOpen() && _homeAlbum.artworkUrl != url)) {
 				return;
 			}
 			_homeAccent = ComputeAccent(image);
@@ -10876,7 +17176,7 @@ protected:
 	}
 
 	void loadHomeArtistYouTube(int generation) {
-		if (!_homeArtistOpen || _homeArtistProfile.name.isEmpty()) {
+		if (!homeArtistOpen() || _homeArtistProfile.name.isEmpty()) {
 			return;
 		}
 		const auto nativeYouTube = _homeArtistProfile.id.startsWith(u"yt:"_q);
@@ -10887,17 +17187,27 @@ protected:
 		}
 		_homeArtistYouTubeLoading = true;
 		const auto load = crl::guard(this, [=](ArtistInfo artist) {
-			if (generation != _homeAlbumGeneration || !_homeArtistOpen) return;
+			if (generation != _homeAlbumGeneration || !homeArtistOpen()) return;
 			if (artist.id.isEmpty()) {
 				_homeArtistYouTubeLoading = false;
 				return;
 			}
+			if (!nativeYouTube) {
+				LoadYouTubeMusicArtistInfo(artist.id, crl::guard(this, [=](ArtistInfo info) {
+					if (generation != _homeAlbumGeneration || !homeArtistOpen()) return;
+					_homeArtistProfile.videos = std::move(info.videos);
+					if (_tab == Tab::Home && !_homeArtistProfile.videos.empty()) scheduleTabRebuild();
+				}));
+			}
 			LoadYouTubeMusicArtistCatalog(artist.id, crl::guard(this, [=](
 					std::vector<Track> tracks, std::vector<Album> albums, QString error) {
-				if (generation != _homeAlbumGeneration || !_homeArtistOpen) return;
+				if (generation != _homeAlbumGeneration || !homeArtistOpen()) return;
 				_homeArtistYouTubeLoading = false;
 				if (nativeYouTube) {
 					_homeArtistTracks = std::move(tracks);
+					if (_homeArtistSeed.id.isEmpty() && !_homeArtistTracks.empty()) {
+						loadHomeSimilar(_homeArtistTracks.front(), generation);
+					}
 				} else {
 					_homeArtistYouTubeTracks = std::move(tracks);
 				}
@@ -10928,16 +17238,16 @@ protected:
 		_homeArtistYouTubeTracks.clear();
 		_homeArtistYouTubeDeferred = false;
 		_homeArtistYouTubeLoading = false;
-		if (_homeArtistOpen) {
+		if (homeArtistOpen()) {
 			loadHomeArtistYouTube(generation);
 		}
 		if (artistId.startsWith(u"yt:"_q) || albumId.startsWith(u"yt:"_q)) {
 			return;
 		}
-		if (_homeArtistOpen && !_homeArtistSeed.id.isEmpty()) {
+		if (homeArtistOpen() && !_homeArtistSeed.id.isEmpty()) {
 			_homeArtistTracks.push_back(_homeArtistSeed);
 		}
-		const auto artistPage = _homeArtistOpen;
+		const auto artistPage = homeArtistOpen();
 		const auto searchAlbums = [=] {
 			if (name.isEmpty()) return;
 			SearchAlbums(name, 50, crl::guard(this, [=](std::vector<Album> albums, QString) {
@@ -10954,7 +17264,7 @@ protected:
 					}
 					mergeHomeArtistAlbum(std::move(album));
 				}
-				if (_tab == Tab::Home && _homeAlbumOpen) {
+				if (_tab == Tab::Home && homeDetailOpen()) {
 					rebuildTab();
 				}
 			}));
@@ -10978,13 +17288,13 @@ protected:
 				if (generation != _homeAlbumGeneration) {
 					return;
 				}
-				if (!_homeArtistOpen) {
+				if (!homeArtistOpen()) {
 					std::erase_if(tracks, [&](const Track &other) {
 						return other.id == trackId;
 					});
 				}
 				const auto hasPlayable = std::ranges::any_of(tracks, CanPlayTrack);
-				if (_homeArtistOpen) {
+				if (homeArtistOpen()) {
 					if (!hasPlayable && !_homeArtistSeed.id.isEmpty()
 						&& std::ranges::none_of(tracks, [&](const Track &track) {
 							return track.id == _homeArtistSeed.id;
@@ -10996,10 +17306,16 @@ protected:
 					});
 				}
 				_homeArtistTracks = std::move(tracks);
-				if (_tab == Tab::Home && _homeAlbumOpen) {
+				if (homeArtistOpen() && !_homeArtistTracks.empty()) {
+					if (_homeArtistSeed.id.isEmpty()) loadHomeSimilar(_homeArtistTracks.front(), generation);
+					for (auto i = 0; i < std::min(2, int(_homeArtistTracks.size())); ++i) {
+						loadArtistCollections(_homeArtistTracks[i], generation);
+					}
+				}
+				if (_tab == Tab::Home && homeDetailOpen()) {
 					rebuildTab();
 				}
-			}), _homeArtistOpen);
+			}), homeArtistOpen());
 		}
 	}
 
@@ -11024,13 +17340,13 @@ protected:
 			}
 			_homeSimilarLoading = false;
 			_homeSimilarTracks = std::move(tracks);
-			if (_tab == Tab::Home && _homeAlbumOpen) rebuildTab();
+			if (_tab == Tab::Home && homeDetailOpen()) rebuildTab();
 		}));
 	}
 
 	void updateHomeArtistBar() {
 		const auto home = (_tab == Tab::Home);
-		const auto artist = home && _homeArtistOpen && _homeAlbumHeader;
+		const auto artist = home && homeArtistOpen() && _homeAlbumHeader;
 		const auto s = [](int value) { return style::ConvertScale(value); };
 		const auto height = s(56);
 		const auto scrollTop = _tabScroll->scrollTop();
@@ -11075,11 +17391,25 @@ protected:
 			: QRect();
 		const auto enabled = !size.isEmpty()
 			&& (top >= 0 || !bottom.isEmpty() || libraryEdgeDepth > 0);
-		_tabScrollFade->setEnabled(enabled);
+		// On the solid Home feed, cover only the area around the floating bar.
+		// An opacity effect on the viewport rerenders the whole feed on scroll.
+		const auto background = st::boxBg->c;
+		const auto homeOverlay = enabled && _tab == Tab::Home && !homeDetailOpen()
+			&& top < 0 && !_plainAnim.animating() && !bottom.isEmpty()
+			&& background.alpha() == 255;
+		_tabScrollFade->setEnabled(enabled && !homeOverlay);
+		if (!homeOverlay) {
+			_homeBarFade->hide();
+		}
 		if (!enabled) return;
 
-		const auto key = std::tuple(size, top, bottom, depth, feather, libraryEdgeDepth);
-		if (_tabScrollFadeKey == key) return;
+		const auto ink = homeOverlay ? background : QColor(Qt::black);
+		const auto key = std::tuple(size, top, bottom, depth, feather, libraryEdgeDepth,
+			homeOverlay, ink);
+		if (_tabScrollFadeKey == key) {
+			_homeBarFade->setVisible(homeOverlay);
+			return;
+		}
 		_tabScrollFadeKey = key;
 		if (libraryEdgeDepth > 0) {
 			auto edge = QLinearGradient(0., size.height() - libraryEdgeDepth, 0., size.height());
@@ -11110,11 +17440,21 @@ protected:
 				const auto ratio = i / double(layers);
 				const auto spread = feather * (1. - ratio);
 				const auto alpha = ratio * ratio * (3. - 2. * ratio);
+				auto color = ink;
+				color.setAlpha(qRound(255. * alpha));
 				p.fillPath(
 					Ui::SquirclePath(capsule.adjusted(-spread, -spread, spread, spread),
 						radius + spread, smoothing),
-					QColor(0, 0, 0, qRound(255. * alpha)));
+					color);
 			}
+		}
+		if (homeOverlay) {
+			_homeBarFadeImage = std::move(cutout);
+			_homeBarFade->setGeometry(bottom);
+			_homeBarFade->raise();
+			_homeBarFade->show();
+			_homeBarFade->update();
+			return;
 		}
 		auto mask = QImage(size, QImage::Format_ARGB32_Premultiplied);
 		{
@@ -11135,27 +17475,47 @@ protected:
 		}
 		setTab(Tab::Home, false);
 		if (fromSearch) {
-			_homeBackToSearch = true;
+			_homeNavigation.backToSearch = true;
 		}
+	}
+
+	void loadArtistCollections(const Track &track, int generation) {
+		if (!track.id.toULongLong() || _artistLookups.size() >= 4
+			|| !_artistLookups.insert(track.id).second) return;
+		const auto merge = crl::guard(this, [=](std::vector<Album> albums, bool playlists) {
+			if (generation != _homeAlbumGeneration || !homeArtistOpen()) return;
+			auto &items = playlists ? _artistPlaylists : _artistAppearances;
+			const auto before = items.size();
+			for (auto &album : albums) {
+				if (!playlists && (album.artist.isEmpty()
+					|| album.artistId == _homeArtistProfile.id
+					|| !album.artist.compare(_homeArtistProfile.name, Qt::CaseInsensitive))) continue;
+				if (std::ranges::find(items, album.id, &Album::id) == items.end()) {
+					items.push_back(std::move(album));
+				}
+			}
+			if (items.size() != before && _tab == Tab::Home) scheduleTabRebuild();
+		});
+		TrackAlbums(track.id, [=](std::vector<Album> albums) { merge(std::move(albums), false); });
+		TrackPlaylists(track.id, [=](std::vector<Album> albums) { merge(std::move(albums), true); });
 	}
 
 	void openHomeArtist(ArtistInfo artist, Track track) {
 		beginHomeDetail();
-		if (!_homeReturnToArtist) {
-			_homeArtistFeedScroll = _tabScroll->scrollTop();
+		if (openHomeDetail(RustPlayerView::HomeDetail::Artist)) {
 			_homeArtistLikesOpen = false;
-			_homeArtistVisibleTracks = kArtistTrackPageSize;
+			_homeArtistTracksExpanded = false;
 			_discographyFilter = DiscographyFilter::All;
 			_discographyExpanded = false;
 			*_discographyOffset = 0;
 		}
-		_homeReturnToArtist = false;
-		_homeAlbumReturnScroll = _homeArtistFeedScroll;
-		_homeArtistOpen = true;
-		_homeAlbumOpen = true;
-		_homeAlbumIsTrack = false;
 		_homeArtistSeed = track;
 		_homeArtistProfile = artist;
+		_artistAppearances.clear();
+		_artistPlaylists.clear();
+		_artistMatches.clear();
+		_artistLookups.clear();
+		_artistLinks.clear();
 		const auto generation = ++_homeAlbumGeneration;
 		_homeArtistBannerUrl = artist.bannerUrl;
 		const auto art = artist.avatarUrl.isEmpty() ? track.artworkUrl : artist.avatarUrl;
@@ -11165,7 +17525,7 @@ protected:
 		_homeAlbumLoading = false;
 		loadHomeAccent(art, generation);
 		const auto updateArtist = crl::guard(this, [=](ArtistInfo info) {
-			if (generation != _homeAlbumGeneration || !_homeArtistOpen) {
+			if (generation != _homeAlbumGeneration || !homeArtistOpen()) {
 				return;
 			}
 			if (info.id.isEmpty()) {
@@ -11179,6 +17539,11 @@ protected:
 				_homeArtistProfile.avatarUrl = info.avatarUrl;
 			}
 			_homeArtistProfile.bannerUrl = info.bannerUrl;
+			_homeArtistProfile.description = info.description;
+			_homeArtistProfile.permalink = info.permalink;
+			_homeArtistProfile.subscribers = info.subscribers;
+			_homeArtistProfile.verified = info.verified;
+			if (!info.videos.empty()) _homeArtistProfile.videos = std::move(info.videos);
 			_homeArtistBannerUrl = info.bannerUrl;
 			if (_tab == Tab::Home) {
 				rebuildTab();
@@ -11188,6 +17553,39 @@ protected:
 			LoadYouTubeMusicArtistInfo(artist.id, updateArtist);
 		} else if (!artist.id.isEmpty()) {
 			LoadArtistInfo(artist.id, updateArtist, true);
+			LoadArtistLinks(artist.id, crl::guard(this, [=](QStringList links) {
+				if (generation != _homeAlbumGeneration || !homeArtistOpen()) return;
+				_artistLinks = std::move(links);
+				if (!_artistLinks.empty() && _tab == Tab::Home) scheduleTabRebuild();
+			}));
+		}
+		if (!artist.name.trimmed().isEmpty()) {
+			SearchLimited(artist.name, 50, crl::guard(this, [=](std::vector<Track> tracks) {
+				if (generation != _homeAlbumGeneration || !homeArtistOpen()) return;
+				const auto credit = QRegularExpression(
+					u"(?<![\\p{L}\\p{N}])"_q + QRegularExpression::escape(artist.name)
+						+ u"(?![\\p{L}\\p{N}])"_q, QRegularExpression::CaseInsensitiveOption);
+				auto guests = 0;
+				for (auto &item : tracks) {
+					const auto credited = credit.match(item.artist).hasMatch();
+					if (!credited && !credit.match(item.title).hasMatch()) continue;
+					if (credited && item.artistId != artist.id && guests++ < 2) {
+						loadArtistCollections(item, generation);
+					}
+					_artistMatches.push_back(std::move(item));
+				}
+				if (artist.id.isEmpty()) {
+					for (const auto &item : _artistMatches) {
+						if (TrackArtistNames(item).contains(artist.name, Qt::CaseInsensitive)) {
+							_homeArtistTracks.push_back(item);
+						}
+					}
+					if (!_homeArtistTracks.empty() && track.id.isEmpty()) {
+						loadHomeSimilar(_homeArtistTracks.front(), generation);
+					}
+				}
+				if (_tab == Tab::Home) scheduleTabRebuild();
+			}));
 		}
 		loadHomeArtist(artist.name, artist.id, {}, {}, generation);
 		if (track.id.isEmpty()) {
@@ -11205,10 +17603,7 @@ protected:
 
 	void openHomeTrack(Track track) {
 		beginHomeDetail();
-		_homeArtistOpen = false;
-		_homeAlbumReturnScroll = _tabScroll->scrollTop();
-		_homeAlbumOpen = true;
-		_homeAlbumIsTrack = true;
+		openHomeDetail(RustPlayerView::HomeDetail::Track);
 		const auto generation = ++_homeAlbumGeneration;
 		loadHomeAccent(track.artworkUrl, generation);
 		loadHomeArtist(track.artist, track.artistId, track.id, {}, generation);
@@ -11224,11 +17619,7 @@ protected:
 
 	void openHomeAlbum(Album album) {
 		beginHomeDetail();
-		_homeReturnToArtist = _homeArtistOpen;
-		_homeArtistOpen = false;
-		_homeAlbumIsTrack = false;
-		_homeAlbumReturnScroll = _tabScroll->scrollTop();
-		_homeAlbumOpen = true;
+		openHomeDetail(RustPlayerView::HomeDetail::Album);
 		relayout();
 		_homeAlbum = album;
 		RecordRecentAlbum(album);
@@ -11267,7 +17658,7 @@ protected:
 				LoadYouTubeMusicArtistInfo(_homeAlbum.artistId, crl::guard(this, [=](ArtistInfo info) {
 					if (generation != _homeAlbumGeneration || info.avatarUrl.isEmpty()) return;
 					_homeReleaseArtistAvatar = std::move(info.avatarUrl);
-					if (_tab == Tab::Home && _homeAlbumOpen) scheduleTabRebuild();
+					if (_tab == Tab::Home && homeDetailOpen()) scheduleTabRebuild();
 				}));
 			}
 			if (!_homeAlbumTracks.empty() && !_homeAlbumTracks.front().artistId.isEmpty()) {
@@ -11284,7 +17675,7 @@ protected:
 							[&](const Track &albumTrack) { return albumTrack.id == track.id; });
 					});
 					_homeArtistTracks = std::move(related);
-					if (_tab == Tab::Home && _homeAlbumOpen) rebuildTab();
+					if (_tab == Tab::Home && homeDetailOpen()) rebuildTab();
 				});
 				if (artistId.startsWith(u"yt:"_q)) {
 					LoadYouTubeMusicArtistCatalog(artistId, crl::guard(this, [=](
@@ -11304,36 +17695,50 @@ protected:
 			_homeAlbumNote = !error.isEmpty() ? error : _homeAlbumTracks.empty()
 				? QString::fromUtf8(Mokagram::Lang::Tr("В альбоме нет доступных треков"))
 				: QString();
-			if (_tab == Tab::Home && _homeAlbumOpen) {
+			if (_tab == Tab::Home && homeDetailOpen()) {
 				rebuildTab();
 			}
 		}));
 	}
 
-	void scheduleHomeMoreIfNeeded() {
-		if (_homeMoreCheckQueued || _homeMoreLoading || _homeMoreRetryTimer.isActive()
-			|| _homePages.empty() || _tab != Tab::Home || _homeSection
-			|| _homeAlbumOpen || _tabScroll->height() <= 0
-			|| _tabScroll->scrollTopMax() - _tabScroll->scrollTop() > style::ConvertScale(240)) {
-			return;
+	[[nodiscard]] bool advanceHomePagination(bool begin) {
+		const auto view = RustPlayerView::HomePaginationViewport{
+			.height = _tabScroll->height(),
+			.scrollTop = _tabScroll->scrollTop(),
+			.scrollMax = _tabScroll->scrollTopMax(),
+			.prefetchDistance = style::ConvertScale(240),
+			.feedOpen = _tab == Tab::Home && !_homeSection && !homeDetailOpen(),
+			.hasPages = !_homePages.empty(),
+			.waitingToRetry = _homeMoreRetryTimer.isActive(),
+		};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		return RustPlayerView::mokagram_home_paginate(_homePagination, view, begin);
+#else
+		if (begin) {
+			_homePagination.queued = false;
 		}
-		_homeMoreCheckQueued = true;
-		crl::on_main(this, [=] {
-			_homeMoreCheckQueued = false;
-			if (_tab == Tab::Home && !_homeSection && !_homeAlbumOpen
-				&& !_homeMoreRetryTimer.isActive() && !_homeMoreLoading
-				&& _tabScroll->height() > 0
-				&& _tabScroll->scrollTopMax() - _tabScroll->scrollTop() <= style::ConvertScale(240)) {
-				loadMoreHome();
-			}
-		});
+		if (_homePagination.queued || _homePagination.loading
+			|| view.waitingToRetry || !view.hasPages || !view.feedOpen
+			|| view.height <= 0 || view.scrollMax - view.scrollTop > view.prefetchDistance) {
+			return false;
+		}
+		_homePagination.queued = !begin;
+		_homePagination.loading = begin;
+		return true;
+#endif
+	}
+
+	void scheduleHomeMoreIfNeeded() {
+		if (advanceHomePagination(false)) {
+			crl::on_main(this, [=] {
+				if (advanceHomePagination(true)) {
+					loadMoreHome();
+				}
+			});
+		}
 	}
 
 	void loadMoreHome() {
-		if (_homeMoreLoading || _homePages.empty() || _homeMoreRetryTimer.isActive()) {
-			return;
-		}
-		_homeMoreLoading = true;
 		auto context = StreamContext();
 		context.avoidPreviousArtists = false;
 		for (const auto &page : _homePages) {
@@ -11343,16 +17748,23 @@ protected:
 			context.current = context.avoid.back();
 		}
 		BuildStream(std::move(context), 12, crl::guard(this, [=](std::vector<Track> tracks, QString note) {
-			_homeMoreLoading = false;
-			if (tracks.empty()) {
-				_homeMoreFailures = std::min(_homeMoreFailures + 1, 6);
-				_homeMoreRetryTimer.start(1000 * (1 << _homeMoreFailures));
+			const auto hasTracks = !tracks.empty();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			const auto retry = RustPlayerView::mokagram_home_page_loaded(
+				_homePagination, hasTracks);
+#else
+			_homePagination.loading = false;
+			_homePagination.failures = hasTracks ? 0
+				: std::min(_homePagination.failures + 1, 6);
+			const auto retry = hasTracks ? 0 : (1000 << _homePagination.failures);
+#endif
+			if (retry) {
+				_homeMoreRetryTimer.start(retry);
 			} else {
-				_homeMoreFailures = 0;
 				_homePages.push_back({ std::move(tracks), {}, {} });
 				loadHomeAlbums(int(_homePages.size()) - 1);
 			}
-			if (_tab == Tab::Home && !_homeSection && !_homeAlbumOpen) {
+			if (_tab == Tab::Home && !_homeSection && !homeDetailOpen()) {
 				rebuildTab();
 			}
 		}));
@@ -11362,11 +17774,37 @@ protected:
 		if (_homeArtistAlbums.empty()) return;
 
 		const auto s = [](int value) { return style::ConvertScale(value); };
+		const auto hideYoutube = !_homeArtistProfile.id.startsWith(u"yt:"_q)
+			&& Settings::Bool(u"player.hide_youtube_fallback"_q);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto kind = [](ReleaseKind release) {
+			using Kind = RustPlayerView::HomeReleaseKind;
+			switch (release) {
+			case ReleaseKind::Album: return Kind::Album;
+			case ReleaseKind::Single: return Kind::Single;
+			case ReleaseKind::Ep: return Kind::Ep;
+			case ReleaseKind::Compilation: return Kind::Compilation;
+			case ReleaseKind::Unknown: return Kind::Other;
+			}
+			Unexpected("Release kind.");
+		};
+		auto items = std::vector<RustPlayerView::HomeRelease>();
+		items.reserve(_homeArtistAlbums.size());
+		for (const auto &release : _homeArtistAlbums) {
+			items.push_back({ kind(release.releaseKind), release.id.startsWith(u"yt:"_q) });
+		}
+		auto indices = std::vector<size_t>(items.size());
+		const auto count = RustPlayerView::mokagram_home_select_releases(
+			items.data(), items.size(), _discographyFilter, hideYoutube, indices.data());
+		auto releases = std::vector<Album>();
+		releases.reserve(count);
+		for (auto i = size_t(0); i != count; ++i) {
+			releases.push_back(_homeArtistAlbums[indices[i]]);
+		}
+#else
 		auto releases = _homeArtistAlbums;
 		std::erase_if(releases, [&](const Album &release) {
-			if (release.id.startsWith(u"yt:"_q)
-				&& !_homeArtistProfile.id.startsWith(u"yt:"_q)
-				&& Settings::Bool(u"player.hide_youtube_fallback"_q)) {
+			if (hideYoutube && release.id.startsWith(u"yt:"_q)) {
 				return true;
 			}
 			switch (_discographyFilter) {
@@ -11380,6 +17818,7 @@ protected:
 			}
 			Unexpected("Discography filter.");
 		});
+#endif
 		constexpr auto kPreviewCount = size_t(6);
 		const auto generation = _homeAlbumGeneration;
 		auto toggle = Fn<void()>();
@@ -11425,18 +17864,294 @@ protected:
 			nullptr, _discographyExpanded, _discographyOffset));
 	}
 
-	[[nodiscard]] QRect searchHintGeometry(const Layout &layout) const {
-		const auto areaHeight = std::max(layout.center.bottom() - layout.scrollTop, 0);
-		const auto availableHeight = std::max(areaHeight - style::ConvertScale(72), 0);
-		const auto width = std::min({
-			style::ConvertScale(StickerHint::kVideoMaxWidth),
-			std::max(layout.center.width(), 0),
-			availableHeight * StickerHint::kVideoWidth / StickerHint::kVideoHeight,
+	[[nodiscard]] QString followedArtistsKey() const {
+		return u"music.followed.%1"_q.arg(_controller->session().uniqueId());
+	}
+
+	[[nodiscard]] QJsonObject followedArtists() const {
+		return QJsonDocument::fromJson(Settings::String(followedArtistsKey()).toUtf8()).object();
+	}
+
+	void addLatestArtistRelease() {
+		const auto hideYouTube = !_homeArtistProfile.id.startsWith(u"yt:"_q)
+			&& Settings::Bool(u"player.hide_youtube_fallback"_q);
+		auto date = QString();
+		auto latest = Album();
+		for (const auto &album : _homeArtistAlbums) {
+			if (hideYouTube && album.id.startsWith(u"yt:"_q)) continue;
+			const auto when = album.releaseDate.isEmpty() && album.releaseYear
+				? QString::number(album.releaseYear) : album.releaseDate;
+			if (when > date) {
+				date = when;
+				latest = album;
+			}
+		}
+		auto single = Track();
+		if (date.isEmpty()) {
+			for (const auto &track : _homeArtistTracks) {
+				if (track.artistId == _homeArtistProfile.id && track.createdAt > single.createdAt) {
+					single = track;
+				}
+			}
+			if (single.id.isEmpty()) return;
+			date = QDateTime::fromSecsSinceEpoch(single.createdAt).toUTC()
+				.date().toString(Qt::ISODate);
+		}
+		const auto album = single.id.isEmpty();
+		const auto kind = album ? HomeReleaseKindText(latest.releaseKind) : PlaylistText("Трек");
+		const auto released = HomeReleaseDateText(date);
+		const auto side = style::ConvertScale(BoxParts::kOuterSide);
+		_tabList->add(object_ptr<HomeShelfHeader>(_tabList, PlaylistText("Последний релиз")));
+		_tabList->add(object_ptr<HomeArtistSummaryCard>(_tabList,
+			album ? latest.artworkUrl : single.artworkUrl,
+			released.isEmpty() ? kind : kind + u" · "_q + released,
+			album ? latest.title : single.title, PlaylistText("Открыть релиз"),
+			crl::guard(this, [=] {
+				if (album) openHomeAlbum(latest);
+				else openHomeTrack(single);
+			})),
+			QMargins(side, 0, side, style::ConvertScale(8)));
+	}
+
+	void addArtistHighlights(const std::vector<Track> &popular) {
+		const auto &artist = _homeArtistProfile;
+		const auto heading = [&](const char *title) {
+			_tabList->add(object_ptr<HomeShelfHeader>(_tabList, PlaylistText(title)));
+		};
+		const auto albums = [&](const char *title, const std::vector<Album> &items) {
+			if (items.empty()) return;
+			heading(title);
+			_tabList->add(object_ptr<HomeMixedGrid>(_tabList, _controller,
+				std::vector<Track>(), items, crl::guard(this, [=](Album album) {
+					openHomeAlbum(std::move(album));
+				}), nullptr, false, std::make_shared<int>(0)));
+		};
+		const auto songs = [&](const char *title, const std::vector<Track> &items, bool videos = false) {
+			if (items.empty()) return;
+			heading(title);
+			_tabList->add(object_ptr<HomeMixedGrid>(_tabList, _controller, items,
+				std::vector<Album>(), nullptr, crl::guard(this, [=](Track track) {
+					if (videos) QDesktopServices::openUrl(QUrl(track.permalink));
+					else openHomeTrack(std::move(track));
+				}), false, std::make_shared<int>(0), std::vector<Track>(), nullptr, !videos));
+		};
+
+		static const auto remix = QRegularExpression(
+			u"\\b(remix|rmx|cover|ремикс|кавер)\\b"_q,
+			QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+		static const auto collab = QRegularExpression(
+			u"\\b(feat|ft|featuring|при уч[а-я]*)\\b|\\s[&×]\\s"_q,
+			QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+		auto featured = std::vector<Track>();
+		auto remixes = std::vector<Track>();
+		auto seen = std::set<QString>();
+		auto genres = QStringList();
+		const auto collect = [&](const Track &track, bool own) {
+			if (!seen.insert(track.id).second) return;
+			if (own && genres.size() < 5 && !track.genre.trimmed().isEmpty()
+				&& !genres.contains(track.genre, Qt::CaseInsensitive)) genres << track.genre;
+			const auto text = track.artist + u" "_q + track.title;
+			if (remix.match(track.title).hasMatch()) {
+				remixes.push_back(track);
+			} else if (collab.match(text).hasMatch() || TrackArtistNames(track).size() > 1) {
+				featured.push_back(track);
+			}
+		};
+		for (const auto &track : popular) collect(track, true);
+		for (const auto &track : _artistMatches) collect(track, false);
+		songs("С участием артиста", featured);
+		albums("На альбомах других исполнителей", _artistAppearances);
+		if (artist.id.startsWith(u"yt:"_q) || !Settings::Bool(u"player.hide_youtube_fallback"_q)) {
+			songs("Клипы", artist.videos, true);
+		}
+		albums("Плейлисты с исполнителем", _artistPlaylists);
+		songs("Ремиксы и каверы", remixes);
+
+		const auto side = style::ConvertScale(BoxParts::kOuterSide);
+		const auto margins = QMargins(side, 0, side, style::ConvertScale(8));
+		const auto photo = artist.bannerUrl.isEmpty() ? artist.avatarUrl : artist.bannerUrl;
+		if (photo.isEmpty() && genres.empty() && artist.description.isEmpty()
+			&& artist.permalink.isEmpty() && _artistLinks.empty()) return;
+		heading("Об исполнителе");
+		if (!photo.isEmpty()) {
+			_tabList->add(object_ptr<HomeArtistSummaryCard>(_tabList, photo,
+				genres.empty() ? PlaylistText("Фото") : genres.join(u" · "_q),
+				artist.name, PlaylistText("Открыть"), crl::guard(this, [=] {
+					const auto generation = _homeAlbumGeneration;
+					LoadImage(photo, crl::guard(this, [=](QImage image) {
+						if (generation != _homeAlbumGeneration || _tab != Tab::Home || image.isNull()) return;
+						const auto source = QRect(mapFromGlobal(QCursor::pos()), QSize(style::ConvertScale(1), style::ConvertScale(1)));
+						Ui::CreateChild<HomeCoverPreview>(this, std::move(image), source);
+					}));
+				})), margins);
+		}
+		auto paragraphs = QStringList();
+		if (photo.isEmpty() && !genres.empty()) paragraphs << genres.join(u" · "_q);
+		if (!artist.description.isEmpty()) paragraphs << artist.description;
+		if (!artist.permalink.isEmpty()) paragraphs << artist.permalink;
+		for (const auto &link : _artistLinks) {
+			if (!artist.description.contains(link) && link != artist.permalink) paragraphs << link;
+		}
+		if (!paragraphs.empty()) {
+			const auto bio = _tabList->add(object_ptr<Ui::FlatLabel>(_tabList, st::boxLabel), margins);
+			bio->setSelectable(true);
+			bio->setMarkedText(TextUtilities::ParseEntities(paragraphs.join(u"\n\n"_q), TextParseLinks));
+		}
+	}
+
+	void setupArtistActions(HomeAlbumHeader *header, const std::vector<Track> &tracks) {
+		const auto profile = _homeArtistProfile;
+		auto stats = QStringList();
+		if (!profile.subscribers.isEmpty()) {
+			stats << (profile.id.startsWith(u"yt:"_q) ? profile.subscribers
+				: PlaylistText("Подписчиков: %1").arg(QLocale().toString(profile.subscribers.toLongLong())));
+		}
+		auto plays = qint64(0);
+		for (const auto &track : tracks) {
+			if (track.artistId == profile.id) plays += track.playbackCount;
+		}
+		if (plays > 0) stats << PlaylistText("Прослушиваний: %1").arg(QLocale().toString(plays));
+		header->setArtistDetails(stats.join(u" · "_q), profile.verified);
+		const auto link = ArtistLink(profile);
+		const auto controller = _controller;
+		const auto name = profile.name;
+		header->setArtistShare([=] {
+			const auto player = QPointer<FullscreenPlayer>(this);
+			Window::ShowChooseRecipientBox(controller, [=](not_null<Data::Thread*> thread) {
+				const auto opened = controller->content()->shareUrl(thread, link, name);
+				if (opened && player) player->close();
+				return opened;
+			});
 		});
-		const auto height = width * StickerHint::kVideoHeight / StickerHint::kVideoWidth;
-		const auto top = layout.scrollTop
-			+ std::max((areaHeight - height - style::ConvertScale(56)) / 2, 0);
-		return QRect(layout.center.center().x() - width / 2, top, width, height);
+	}
+
+	[[nodiscard]] QString searchHistoryKey(bool chats) const {
+		return (chats ? u"music.search.chats.%1"_q : u"music.search.catalog.%1"_q)
+			.arg(_controller->session().uniqueId());
+	}
+
+	[[nodiscard]] QStringList recentSearches() const {
+		const auto json = Settings::String(searchHistoryKey(_searchChats)).toUtf8();
+		auto result = QStringList();
+		for (const auto &value : QJsonDocument::fromJson(json).array()) {
+			if (value.isString() && !value.toString().isEmpty()) result.push_back(value.toString());
+			if (result.size() == 5) break;
+		}
+		return result;
+	}
+
+	void rememberSearch(QString query) {
+		query = query.trimmed();
+		if (query.isEmpty()) return;
+		auto list = recentSearches();
+		if (!list.empty() && list.front() == query) return;
+		list.removeIf([&](const QString &old) { return !old.compare(query, Qt::CaseInsensitive); });
+		list.prepend(query);
+		Settings::SetString(searchHistoryKey(_searchChats), QString::fromUtf8(
+			QJsonDocument(QJsonArray::fromStringList(list.mid(0, 5))).toJson(QJsonDocument::Compact)));
+	}
+
+	void startSuggestedSearch(const QString &query) {
+		rememberSearch(query);
+		_searchField->setText(query);
+		_searchField->setFocus();
+		runSearch();
+	}
+
+	void setSearchChat(PeerData *peer) {
+		_searchChat = peer ? peer->id : PeerId();
+		_searchField->setPlaceholderText(peer
+			? PlaylistText("Чат: %1").arg(peer->name())
+			: PlaylistText("Поиск по чатам"));
+		const auto action = PlaylistText(peer ? "Все чаты" : "Выбрать чат");
+		_chooseSearchChat->setText(rpl::single(action));
+		_chooseSearchChat->setToolTip(action);
+		runSearch();
+	}
+
+	void addSearchSuggestions() {
+		using Item = SearchSuggestionRow::Item;
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto side = s(BoxParts::kOuterSide);
+		const auto margins = QMargins(side, 0, side, s(12));
+		const auto addQuery = [&](const QString &query) -> Item {
+			return { query, [=] { startSuggestedSearch(query); } };
+		};
+		const auto recent = recentSearches();
+		if (!recent.empty()) {
+			_tabList->add(object_ptr<HomeShelfHeader>(_tabList, PlaylistText("Недавние запросы"), [=] {
+				Settings::Reset(searchHistoryKey(_searchChats));
+				scheduleTabRebuild();
+			}, PlaylistText("Очистить")));
+			auto chips = std::vector<Item>();
+			for (const auto &query : recent) chips.push_back(addQuery(query));
+			_tabList->add(object_ptr<SearchSuggestionRow>(_tabList, std::move(chips), false), margins);
+		}
+		if (_searchChats) {
+			addSuggestedChats();
+			return;
+		}
+
+		const auto stickerWidth = s(172);
+		const auto stickerHeight = stickerWidth * StickerHint::kVideoHeight / StickerHint::kVideoWidth;
+		const auto area = _tabList->add(object_ptr<Ui::FixedHeightWidget>(_tabList, stickerHeight),
+			QMargins(0, s(32), 0, s(8)));
+		const auto hint = Ui::CreateChild<StickerHint>(area, &_controller->session(),
+			[=](QPoint global) { _stickerHintMenu.show(this, this, _controller, global, kSearchHintStickerKey); },
+			StickerHint::Mode::Fullscreen);
+		area->widthValue() | rpl::on_next([=](int w) {
+			const auto sw = std::min(w, stickerWidth);
+			hint->setGeometry((w - sw) / 2, 0, sw, sw * StickerHint::kVideoHeight / StickerHint::kVideoWidth);
+		}, hint->lifetime());
+		hint->show();
+		const auto track = PlayingTrack();
+		if (!track.id.isEmpty() && !track.artist.trimmed().isEmpty()) {
+			const auto artist = track.artist.trimmed();
+			_tabList->add(object_ptr<SearchSuggestionRow>(_tabList, std::vector<Item>{
+				{ PlaylistText("Ещё от %1").arg(artist), [=] { startSuggestedSearch(artist); }, _cover },
+			}, true), margins);
+		}
+	}
+
+	void addSuggestedChats() {
+		using Item = SearchSuggestionRow::Item;
+		const auto side = style::ConvertScale(BoxParts::kOuterSide);
+		const auto margins = QMargins(side, 0, side, style::ConvertScale(12));
+		_tabList->add(object_ptr<HomeShelfHeader>(_tabList, PlaylistText("Чаты с музыкой")));
+		if (!_recentChatLookup) {
+			_recentChatLookup = std::make_unique<ChatMusicSearch>(&_controller->session(),
+				crl::guard(this, [=](std::vector<Track> tracks, QString error) {
+					_recentChatStatus = !error.isEmpty() ? error : PlaylistText("Недавних треков в чатах нет");
+					_recentChatFailed = !error.isEmpty();
+					_recentMusicChats.clear();
+					for (const auto &track : tracks) {
+						const auto &messages = QueueState().messages;
+						const auto it = messages.find(track.id);
+						if (it == messages.end() || ranges::contains(_recentMusicChats, it->second.peer)) continue;
+						_recentMusicChats.push_back(it->second.peer);
+						if (_recentMusicChats.size() == 5) break;
+					}
+					if (_tab == Tab::Search && _searchChats && !_searchChat
+						&& _searchField->text().trimmed().isEmpty()) scheduleTabRebuild();
+				}));
+			_recentChatLookup->search(QString());
+		}
+		auto chips = std::vector<Item>();
+		for (const auto id : _recentMusicChats) {
+			const auto peer = _controller->session().data().peerLoaded(id);
+			if (peer) chips.push_back({ peer->name(), [=] { setSearchChat(peer); }, {}, peer });
+		}
+		if (chips.empty()) {
+			_tabList->add(object_ptr<Ui::FlatLabel>(_tabList,
+				_recentChatStatus.isEmpty() ? PlaylistText("Ищу…") : _recentChatStatus, st::boxLabel), margins);
+		}
+		if (_recentChatFailed) chips.push_back({ PlaylistText("Повторить"), [=] {
+			_recentChatLookup.reset();
+			_recentChatStatus.clear();
+			_recentChatFailed = false;
+			scheduleTabRebuild();
+		} });
+		if (!chips.empty()) _tabList->add(object_ptr<SearchSuggestionRow>(_tabList, std::move(chips), false), margins);
 	}
 
 	void scheduleTabRebuild() {
@@ -11451,15 +18166,123 @@ protected:
 		});
 	}
 
+	static void updateArtworkRange(Ui::ScrollArea *scroll, Ui::RpWidget *content) {
+		if (scroll->isVisible()) {
+			const auto top = scroll->scrollTop();
+			const auto margin = style::ConvertScale(kArtworkViewportMargin);
+			content->setVisibleTopBottom(top - margin, top + scroll->viewport()->height() + margin);
+		}
+	}
+
+	void appendChatSearchRows(size_t from) {
+		for (auto i = from; i < _searchTracks.size(); ++i) {
+			const auto &track = _searchTracks[i];
+			const auto index = CanPlayTrack(track) ? int(_chatSearchPlayable->size()) : -1;
+			if (index >= 0) {
+				_chatSearchPlayable->push_back(track);
+			}
+			const auto row = _chatSearchRows->add(object_ptr<Row>(
+				_chatSearchRows, _controller, track, int(i), RowMode::Results,
+				_chatSearchPlayable, index));
+			setResultTrackLinks(row);
+			if (!_rebuildingTab && row->isEnabled()) {
+				_searchResultWidgets.push_back(row);
+			}
+		}
+		QueueState().results = *_chatSearchPlayable;
+		if (_chatSearch && _chatSearch->hasMore()) {
+			if (!_chatSearchMore) {
+				_chatSearchMore = _tabList->add(object_ptr<Ui::RoundButton>(
+					_tabList, rpl::single(PlaylistText("Показать ещё")), st::defaultLightButton));
+				_chatSearchMore->setClickedCallback([=] {
+					if (_chatSearch && _chatSearch->hasMore()) {
+						_chatSearchMore->setDisabled(true);
+						_chatSearch->searchMore();
+					}
+				});
+			}
+			_chatSearchMore->setDisabled(false);
+		} else {
+			delete std::exchange(_chatSearchMore, nullptr);
+		}
+		if (!_rebuildingTab) {
+			updateArtworkRange(_tabScroll, _tabContent);
+		}
+	}
+
+	void loadWaveMascots() {
+		if (_waveRequested) return;
+		_waveRequested = true;
+		_controller->session().api().request(MTPmessages_GetStickerSet(
+			MTP_inputStickerSetShortName(MTP_string(u"mokoru"_q)), MTP_int(0)
+		)).done(crl::guard(this, [this](const MTPmessages_StickerSet &set) {
+			set.match([&](const MTPDmessages_stickerSet &pack) {
+				auto docs = std::vector<DocumentData*>();
+				for (const auto &raw : pack.vdocuments().v) {
+					const auto doc = _controller->session().data().processDocument(raw);
+					if (doc->sticker()) docs.push_back(doc);
+					if (docs.size() == 5) break;
+				}
+				_waveMascots = std::move(docs);
+			}, [](const auto &) {});
+		})).fail(crl::guard(this, [this] { _waveRequested = false; })).send();
+	}
+
+	void scheduleHomeRecentRefresh() {
+		if (!_homeRecentSection || _homeRecentRefreshPending) {
+			return;
+		}
+		_homeRecentRefreshPending = true;
+		Ui::PostponeCall(this, [=] {
+			_homeRecentRefreshPending = false;
+			if (!_closing && !_tabRebuildPending && _homeRecentSection) {
+				const auto keep = _tabScroll->scrollTop();
+				_rebuildingTab = true;
+				refreshHomeRecentSection();
+				_tabScroll->scrollToY(keep);
+				_rebuildingTab = false;
+				scheduleHomeMoreIfNeeded();
+			}
+		});
+	}
+
+	void refreshHomeRecentSection() {
+		const auto section = _homeRecentSection;
+		section->clear();
+		const auto recent = RecentItems();
+		if (recent.empty()) {
+			section->resizeToWidth(_tabList->width());
+			return;
+		}
+		section->add(object_ptr<HomeShelfHeader>(section, PlaylistText("Недавно")));
+		section->add(object_ptr<HomeRecentGrid>(section, _controller, recent,
+			crl::guard(this, [=](Album album) { openHomeAlbum(std::move(album)); }),
+			crl::guard(this, [=](Track track) { openHomeTrack(std::move(track)); })));
+		section->resizeToWidth(_tabList->width());
+	}
+
 	void rebuildTab() {
+		if (_closing) return;
+		if (_rebuildingTab) {
+			scheduleTabRebuild();
+			return;
+		}
 		_tabRebuildPending = false;
 		_rebuildingTab = true;
 		const auto rebuildingGuard = gsl::finally([&] { _rebuildingTab = false; });
 		const auto keep = (_rebuiltTab == _tab) ? _tabScroll->scrollTop() : 0;
 		_rebuiltTab = _tab;
+		_libraryToolbar->toggle(_tab == Tab::Library, anim::type::instant);
 		_searchResultWidgets.clear();
+		_chatSearchRows = nullptr;
+		_chatSearchMore = nullptr;
+		_chatSearchPlayable.reset();
+		_homeRecentSection = nullptr;
+		const auto keepSidebar = _playlistScroll->scrollTop();
+		_playlistList->clear();
+		_listeningHeader = nullptr;
 		_tabList->clear();
-		_homeBack->setVisible(_tab == Tab::Home && _homeAlbumOpen);
+		_homeBack->setVisible(_tab == Tab::Home && homeDetailOpen());
 		_tabNote.clear();
 		updateMissingLyricsHint();
 		if (_tab != Tab::Playlists) {
@@ -11468,38 +18291,37 @@ protected:
 		const auto searching = (_tab == Tab::Search);
 		const auto emptySearch = searching && _searchField->text().trimmed().isEmpty()
 			&& !(_searchChats && _searchChat);
-		if (!emptySearch && !showsMissingLyrics()) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		auto widgets = RustPlayerView::TabWidgets{};
+		RustPlayerView::mokagram_fullscreen_tab(_tab, _searchChats, _searchFailed,
+			_searchField->isVisible(), emptySearch, showsMissingLyrics(), widgets);
+#else
+		const auto widgets = RustPlayerView::TabWidgets{
+			.search = searching,
+			.chooseChat = searching && _searchChats,
+			.filters = searching && !_searchChats,
+			.retry = searching && _searchFailed,
+			.focusSearch = searching && !_searchField->isVisible(),
+			.hideHint = !emptySearch && !showsMissingLyrics(),
+		};
+#endif
+		if (widgets.hideHint) {
 			_stickerHintMenu.hide();
 		}
-		if (!emptySearch) {
-			_searchEmptySticker = nullptr;
-		} else if (!_searchEmptySticker) {
-			_searchEmptySticker = base::make_unique_q<StickerHint>(
-				this,
-				&_controller->session(),
-				[=](QPoint global) {
-					_stickerHintMenu.show(
-						this, this, _controller, global, kSearchHintStickerKey);
-				},
-				StickerHint::Mode::Fullscreen);
-			_searchEmptySticker->setGeometry(searchHintGeometry(computeLayout()));
-			_searchEmptySticker->show();
-		}
-		const auto fresh = searching && !_searchField->isVisible();
-		_searchField->setVisible(searching);
-		_sourceSwitch->setVisible(searching);
-		_chooseSearchChat->setVisible(searching && _searchChats);
+		_searchField->setVisible(widgets.search);
+		_sourceSwitch->setVisible(widgets.search);
+		_chooseSearchChat->setVisible(widgets.chooseChat);
 		for (auto i = 0; i != int(_searchFilters.size()); ++i) {
-			_searchFilters[i]->setVisible(searching && !_searchChats && _searchFilterAvailable[i]);
+			_searchFilters[i]->setVisible(widgets.filters && _searchFilterAvailable[i]);
 		}
-		_searchRetry->setVisible(searching && _searchFailed);
-		if (fresh) {
+		_searchRetry->setVisible(widgets.retry);
+		if (widgets.focusSearch) {
 			_searchField->setFocus();
 		}
 		const auto tr = [](const char *text) {
 			return QString::fromUtf8(Mokagram::Lang::Tr(text));
 		};
-		const auto addRows = [&](const std::vector<Track> &tracks, RowMode mode = RowMode::Results, QString playlistId = {}, int visibleLimit = -1) {
+		const auto addRows = [&](const std::vector<Track> &tracks, RowMode mode = RowMode::Results, QString playlistId = {}, int visibleLimit = -1, Ui::VerticalLayout *parent = nullptr) {
 			auto playable = std::make_shared<std::vector<Track>>();
 			for (const auto &track : tracks) {
 				if (CanPlayTrack(track)) {
@@ -11509,13 +18331,13 @@ protected:
 			const auto album = (mode == RowMode::AlbumTrack)
 				? std::make_shared<Album>(_homeAlbum)
 				: nullptr;
-			QueueState().results = *playable;
+			if (_tab != Tab::Playlists && _tab != Tab::Now) QueueState().results = *playable;
 			auto resultIndex = 0;
 			const auto count = (visibleLimit < 0)
 				? int(tracks.size()) : std::min(int(tracks.size()), visibleLimit);
-			const auto list = AddMusicTrackList(_tabList);
+			const auto list = AddMusicTrackList(parent ? parent : _tabList);
 			const auto hiddenArtist = IsDetailTrackRow(mode)
-				? QStringView(_homeArtistOpen ? _homeArtistProfile.name : _homeAlbum.artist).trimmed()
+				? QStringView(homeArtistOpen() ? _homeArtistProfile.name : _homeAlbum.artist).trimmed()
 				: QStringView();
 			for (auto i = 0; i != count; ++i) {
 				const auto index = CanPlayTrack(tracks[i]) ? resultIndex++ : -1;
@@ -11535,25 +18357,42 @@ protected:
 			}
 		};
 		switch (_tab) {
-		case Tab::Now:
-			break;
+		case Tab::Now: {
+			if (_hasPlaybackTrack) break;
+			auto recent = std::vector<Track>();
+			for (auto &item : RecentItems()) {
+				if (!item.isAlbum && CanPlayTrack(item.track)) {
+					recent.push_back(std::move(item.track));
+					if (recent.size() == 8) break;
+				}
+			}
+			auto page = object_ptr<ListeningPage>(_tabList);
+			_listeningHeader = page->header = new ListeningHeader(
+				page.data(), recent, [=] { setTab(Tab::Search); }, [=] { update(); });
+			if (!recent.empty()) {
+				const auto history = page->history = new Ui::VerticalLayout(page.data());
+				history->add(object_ptr<HomeShelfHeader>(history, PlaylistText("Недавно")));
+				addRows(recent, RowMode::Results, {}, -1, history);
+			}
+			_tabList->add(std::move(page));
+		} break;
 		case Tab::Home: {
 			const auto &queue = QueueState();
 			const auto liked = LikedTracks();
-			if (_homeAlbumOpen) {
+			if (homeDetailOpen()) {
 				const auto count = int(_homeAlbumTracks.size());
-				const auto facts = (!_homeArtistOpen && !_homeAlbumIsTrack)
+				const auto facts = (!homeArtistOpen() && !homeTrackOpen())
 					? HomeReleaseFacts(
 						_homeAlbum.releaseYear,
 						std::max(count, _homeAlbum.trackCount),
 						_homeAlbumTracks,
 						_homeAlbumNote.isEmpty())
 					: QString();
-				const auto avatar = _homeArtistOpen ? QString()
-					: (_homeAlbumIsTrack && count > 0) ? _homeAlbumTracks.front().artistArtworkUrl
+				const auto avatar = homeArtistOpen() ? QString()
+					: (homeTrackOpen() && count > 0) ? _homeAlbumTracks.front().artistArtworkUrl
 					: _homeReleaseArtistAvatar;
 				auto openArtist = Fn<void()>();
-				if (!_homeArtistOpen && (!_homeAlbum.artistId.isEmpty() || count > 0)) {
+				if (!homeArtistOpen() && (!_homeAlbum.artistId.isEmpty() || count > 0)) {
 					openArtist = crl::guard(this, [=] {
 						if (!_homeAlbum.artistId.isEmpty()) {
 							showArtistProfile({
@@ -11575,32 +18414,37 @@ protected:
 					});
 				}
 				// https://soundcloud.com/tyankahikka/ahegao
-				const auto waffleTrack = _homeAlbumIsTrack && count == 1
+				const auto waffleTrack = homeTrackOpen() && count == 1
 					&& _homeAlbumTracks.front().id == u"2413072539"_q
 					? &_homeAlbumTracks.front()
 					: nullptr;
 				const auto albumHeader = _tabList->add(object_ptr<HomeAlbumHeader>(
-					_tabList, _homeAlbum, facts, avatar, _homeAlbumIsTrack,
+					_tabList, _homeAlbum, facts, avatar, homeTrackOpen(),
 					crl::guard(this, [=](QImage image, QRect source) {
 						source.moveTopLeft(mapFromGlobal(source.topLeft()));
 						Ui::CreateChild<HomeCoverPreview>(this, std::move(image), source);
-					}), _homeArtistOpen, _homeArtistBannerUrl, std::move(openArtist),
+					}), homeArtistOpen(), _homeArtistBannerUrl, std::move(openArtist),
 					crl::guard(this, [=] {
 						updateHomeArtistBar();
 						_queuePanel->update();
 						update();
 					}), waffleTrack), QMargins(0, 0, 0, style::ConvertScale(8)));
 				_homeAlbumHeader = albumHeader;
-				if (!_homeAlbumIsTrack && !_homeArtistOpen) InstallAlbumContextMenu(albumHeader, _controller, _homeAlbum);
+				if (!homeTrackOpen() && !homeArtistOpen()) InstallAlbumContextMenu(albumHeader, _controller, _homeAlbum);
 
-				if (_homeArtistOpen) {
+				if (homeArtistOpen()) {
 					const auto popular = HomeArtistPopular(
 						_homeArtistTracks, _homeArtistYouTubeTracks);
+					setupArtistActions(albumHeader, popular);
+					addLatestArtistRelease();
 					if (!popular.empty()) {
 						_tabList->add(object_ptr<HomeShelfHeader>(_tabList, tr("Популярное")));
-						addRows(popular, RowMode::DetailTrack, {}, _homeArtistVisibleTracks);
 						const auto count = int(popular.size());
-						if (_homeArtistVisibleTracks < count) {
+						const auto visibleCount = _homeArtistTracksExpanded
+							? count
+							: kArtistInitialVisibleTracks;
+						addRows(popular, RowMode::DetailTrack, {}, visibleCount);
+						if (visibleCount < count) {
 							const auto side = style::ConvertScale(BoxParts::kOuterSide);
 							const auto gap = style::ConvertScale(8);
 							const auto generation = _homeAlbumGeneration;
@@ -11610,10 +18454,9 @@ protected:
 								tr("Популярное"),
 								[=] {
 									crl::on_main(this, [=] {
-										if (_tab != Tab::Home || !_homeArtistOpen
+										if (_tab != Tab::Home || !homeArtistOpen()
 											|| generation != _homeAlbumGeneration) return;
-										_homeArtistVisibleTracks = std::min(
-											_homeArtistVisibleTracks + kArtistTrackPageSize, count);
+										_homeArtistTracksExpanded = true;
 										rebuildTab();
 									});
 								}), QMargins(side, gap, side, gap), style::al_right);
@@ -11648,11 +18491,12 @@ protected:
 						}
 						const auto s = [](int value) { return style::ConvertScale(value); };
 						const auto generation = _homeAlbumGeneration;
-						_tabList->add(object_ptr<HomeArtistLikesCard>(
+						_tabList->add(object_ptr<HomeArtistSummaryCard>(
 							_tabList,
 							_homeAlbum.artworkUrl,
 							counts.join(u" · "_q),
-							_homeArtistLikesOpen,
+							tr("Вам нравится"),
+							tr(_homeArtistLikesOpen ? "Свернуть" : "Показать все"),
 							crl::guard(this, [=] {
 								crl::on_main(this, [=] {
 									if (_tab == Tab::Home && generation == _homeAlbumGeneration) {
@@ -11672,12 +18516,11 @@ protected:
 						}
 					}
 					addHomeDiscography();
-					const auto similarArtists = HomeSimilarArtists(
-						_homeArtistProfile,
-						_homeSimilarTracks);
+					const auto similarArtists = HomeRecommendationArtists(
+						_homeSimilarTracks, &_homeArtistProfile);
 					if (!similarArtists.empty() || _homeSimilarLoading) {
 						_tabList->add(object_ptr<HomeShelfHeader>(
-							_tabList, tr("Похожие исполнители")));
+							_tabList, tr("Поклонникам также нравится")));
 						if (!similarArtists.empty()) {
 							_tabList->add(object_ptr<HomeMixedGrid>(
 								_tabList,
@@ -11702,6 +18545,7 @@ protected:
 								tr("Ищу похожих исполнителей…")));
 						}
 					}
+					addArtistHighlights(popular);
 					break;
 				}
 				if (!_homeAlbumNote.isEmpty()) {
@@ -11714,7 +18558,7 @@ protected:
 					}
 				} else if (!_homeAlbumTracks.empty()) {
 					_tabList->add(object_ptr<HomeShelfHeader>(_tabList, tr("Треки")));
-					addRows(_homeAlbumTracks, _homeAlbumIsTrack ? RowMode::DetailTrack : RowMode::AlbumTrack);
+					addRows(_homeAlbumTracks, homeTrackOpen() ? RowMode::DetailTrack : RowMode::AlbumTrack);
 				}
 				if (!_homeArtistAlbums.empty() || !_homeArtistTracks.empty()) {
 					_tabList->add(object_ptr<HomeShelfHeader>(
@@ -11745,16 +18589,43 @@ protected:
 				}
 				break;
 			}
+			const auto wrappedCard = [=](bool include) -> std::optional<HomeWrappedCard::Content> {
+				if (!include) return std::nullopt;
+				loadWaveMascots();
+				auto open = crl::guard(this, [=] {
+					if (!_homeSection) _homeFeedScroll = _tabScroll->scrollTop();
+					rememberNavigation();
+					_homeSection = kHomeWrappedSection;
+					rebuildTab();
+					_tabScroll->scrollToY(0);
+				});
+				return HomeWrappedCard::Content{ std::move(open), _waveMascots.value() };
+			};
+			if (_homeSection == kHomeWrappedSection) {
+				_tabList->add(object_ptr<HomeSectionHeader>(_tabList,
+					tr("mokaWrapped"), crl::guard(this, [=] {
+						if (!_navigationBack.empty() && _navigationBack.back().tab == Tab::Home) {
+							stepNavigation(true);
+							return;
+						}
+						rememberNavigation();
+						_homeSection = 0;
+						rebuildTab();
+						_tabScroll->scrollToY(_homeFeedScroll);
+					})));
+				const auto stories = _tabList->add(object_ptr<WrappedView>(
+					_tabList, _controller, _tabScroll, crl::guard(this, [=] { close(); })));
+				stories->setFocus();
+				break;
+			}
 			loadHomeSoundCloudSections();
 			if (_homeSection) {
-				const auto page = (_homeSection - 100) / 2;
-				const auto pageTracks = _homeSection >= 100
-					&& !((_homeSection - 100) % 2)
-					&& page < int(_homePages.size());
-				const auto title = (_homeSection == 2) ? tr("Избранное")
-					: (_homeSection == kHomeTrendingSection) ? tr("Trending")
-					: (_homeSection == 4) ? tr("Weekly Wave")
-					: (_homeSection == 5) ? tr("Daily Drops")
+				using Kind = HomeExpandedShelfKind;
+				const auto shelf = HomeExpandedShelf(_homeSection, int(_homePages.size()));
+				const auto title = (shelf.kind == Kind::Favorites) ? tr("Избранное")
+					: (shelf.kind == Kind::Trending) ? tr("Trending")
+					: (shelf.kind == Kind::Weekly) ? tr("Weekly Wave")
+					: (shelf.kind == Kind::Daily) ? tr("Daily Drops")
 					: tr("Для вас");
 				_tabList->add(object_ptr<HomeSectionHeader>(
 					_tabList, title, crl::guard(this, [=] {
@@ -11764,38 +18635,40 @@ protected:
 						_tabScroll->scrollToY(_homeFeedScroll);
 					})));
 				const auto emptyTracks = std::vector<Track>();
-				const auto &tracks = pageTracks ? _homePages[page].tracks
-					: (_homeSection == 2) ? liked
-					: (_homeSection == kHomeTrendingSection) ? _homeTrending
-					: (_homeSection == 4 || _homeSection == 5) ? emptyTracks
+				const auto page = (shelf.kind == Kind::RecommendationPage)
+					? &_homePages[shelf.page] : nullptr;
+				const auto &tracks = page ? page->tracks
+					: (shelf.kind == Kind::Favorites) ? liked
+					: (shelf.kind == Kind::Trending) ? _homeTrending
+					: (shelf.kind == Kind::Weekly || shelf.kind == Kind::Daily) ? emptyTracks
 					: queue.forYou;
-				auto albums = pageTracks ? _homePages[page].albums : std::vector<Album>();
-				if (_homeSection == 4 && !_homeWeeklyWave.id.isEmpty()) {
+				auto albums = page ? page->albums : std::vector<Album>();
+				if (shelf.kind == Kind::Weekly && !_homeWeeklyWave.id.isEmpty()) {
 					albums.push_back(_homeWeeklyWave);
-				} else if (_homeSection == 5 && !_homeDailyDrops.id.isEmpty()) {
+				} else if (shelf.kind == Kind::Daily && !_homeDailyDrops.id.isEmpty()) {
 					albums.push_back(_homeDailyDrops);
 				}
 				if (tracks.empty() && albums.empty()) {
 					_tabList->add(object_ptr<Ui::FlatLabel>(_tabList,
-						_homeSection == 2
+						(shelf.kind == Kind::Favorites)
 							? tr("Добавьте треки в избранное с помощью сердечка.")
 							: tr("Нет доступной музыки в этой подборке."),
 						st::boxLabel));
 				} else {
-					const auto offset = pageTracks ? _homePages[page].shelfOffset
-						: (_homeSection == 2) ? _homeLikedOffset
-						: (_homeSection == kHomeTrendingSection) ? _homeTrendingOffset
-						: (_homeSection == 4) ? _homeWeeklyWaveOffset
-						: (_homeSection == 5) ? _homeDailyDropsOffset
+					const auto offset = page ? page->shelfOffset
+						: (shelf.kind == Kind::Favorites) ? _homeLikedOffset
+						: (shelf.kind == Kind::Trending) ? _homeTrendingOffset
+						: (shelf.kind == Kind::Weekly) ? _homeWeeklyWaveOffset
+						: (shelf.kind == Kind::Daily) ? _homeDailyDropsOffset
 						: std::shared_ptr<int>();
 					_tabList->add(object_ptr<HomeMixedGrid>(_tabList, _controller,
 						tracks, albums,
 						crl::guard(this, [=](Album album) { openHomeAlbum(std::move(album)); }),
 						crl::guard(this, [=](Track track) { openHomeTrack(std::move(track)); }),
 						true, offset,
-						pageTracks ? HomeRecommendationArtists(tracks) : std::vector<Track>(),
+						shelf.includeArtists ? HomeRecommendationArtists(tracks) : std::vector<Track>(),
 						crl::guard(this, [=](Track track) { chooseTrackArtist(track); }),
-						!pageTracks || page == 0));
+						shelf.playbackControls, wrappedCard(page && shelf.page == 0)));
 				}
 				break;
 			}
@@ -11843,75 +18716,72 @@ protected:
 					false,
 					std::move(offset)));
 			};
-			const auto recent = RecentItems();
-			if (!recent.empty()) {
-				_tabList->add(object_ptr<HomeShelfHeader>(_tabList, tr("Недавно")));
-				_tabList->add(object_ptr<HomeRecentGrid>(_tabList, _controller, recent,
-					crl::guard(this, [=](Album album) { openHomeAlbum(std::move(album)); }),
-					crl::guard(this, [=](Track track) { openHomeTrack(std::move(track)); })));
-			}
-			if (_homeSoundCloudLoading) {
-				_tabList->add(object_ptr<HomeLoadingView>(
-					_tabList, tr("Загружаю подборки SoundCloud…")));
-			}
-			playlistSection(
-				tr("Weekly Wave"),
-				4,
-				_homeWeeklyWave,
-				_homeWeeklyWaveOffset);
-			if (!Mokagram::Settings::Bool(u"player.hide_trending"_q)) {
-				section(tr("Trending"), kHomeTrendingSection, _homeTrending);
-			}
-			playlistSection(
-				tr("Daily Drops"),
-				5,
-				_homeDailyDrops,
-				_homeDailyDropsOffset);
-			if (_homeSoundCloudLoaded
-				&& _homeTrending.empty()
-				&& _homeWeeklyWave.id.isEmpty()
-				&& _homeDailyDrops.id.isEmpty()) {
-				_tabList->add(object_ptr<HomeRetryView>(
-					_tabList,
-					_homeSoundCloudError.isEmpty()
-						? tr("Подборки SoundCloud недоступны.")
-						: _homeSoundCloudError,
-					crl::guard(this, [=] {
-						_homeSoundCloudLoaded = false;
-						_homeTrending.clear();
-						_homeWeeklyWave = {};
-						_homeDailyDrops = {};
-						loadHomeSoundCloudSections();
-					})));
-			}
-			if (_homePages.empty() && !queue.forYou.empty()) {
-				_homePages.push_back({ queue.forYou, {}, {} });
-				crl::on_main(this, [=] { loadHomeAlbums(0); });
-			}
-			for (auto i = 0; i != int(_homePages.size()); ++i) {
-				const auto &page = _homePages[i];
-				const auto title = i ? tr("Ещё для вас") : tr("Для вас");
-				_tabList->add(object_ptr<HomeShelfHeader>(
-					_tabList, title, crl::guard(this, [=] {
-						_homeFeedScroll = _tabScroll->scrollTop();
-						rememberNavigation();
-						_homeSection = 100 + 2 * i;
-						rebuildTab();
-						_tabScroll->scrollToY(0);
-					})));
-				_tabList->add(object_ptr<HomeMixedGrid>(_tabList, _controller,
-					page.tracks, page.albums,
-					crl::guard(this, [=](Album album) { openHomeAlbum(std::move(album)); }),
-					crl::guard(this, [=](Track track) { openHomeTrack(std::move(track)); }),
-					false, page.shelfOffset, HomeRecommendationArtists(page.tracks),
-					crl::guard(this, [=](Track track) { chooseTrackArtist(track); }),
-					i == 0));
-				if (!i) section(tr("Избранное"), 2, liked);
-			}
-			if (_homePages.empty() && !_homeLoaded) {
-				_tabList->add(object_ptr<HomeLoadingView>(
-					_tabList, tr("Подбираю музыку под ваш вкус…")));
-				if (!_homeLoading) {
+			using Feed = RustPlayerView::HomeFeedSection;
+			auto emitSection = [&](Feed kind, size_t page) {
+				switch (kind) {
+				case Feed::Recent:
+					_homeRecentSection = _tabList->add(object_ptr<Ui::VerticalLayout>(_tabList));
+					refreshHomeRecentSection();
+					loadWaveMascots();
+					_tabList->add(object_ptr<HomeWave>(_tabList, _controller, _waveMascots.value()));
+					break;
+				case Feed::SoundCloudLoading:
+					_tabList->add(object_ptr<HomeLoadingView>(
+						_tabList, tr("Загружаю подборки SoundCloud…")));
+					break;
+				case Feed::Weekly:
+					playlistSection(tr("Weekly Wave"), kHomeWeeklySection, _homeWeeklyWave, _homeWeeklyWaveOffset);
+					break;
+				case Feed::Trending:
+					section(tr("Trending"), kHomeTrendingSection, _homeTrending);
+					break;
+				case Feed::Daily:
+					playlistSection(tr("Daily Drops"), kHomeDailySection, _homeDailyDrops, _homeDailyDropsOffset);
+					break;
+				case Feed::SoundCloudRetry:
+					_tabList->add(object_ptr<HomeRetryView>(
+						_tabList,
+						_homeSoundCloudError.isEmpty()
+							? tr("Подборки SoundCloud недоступны.")
+							: _homeSoundCloudError,
+						crl::guard(this, [=] {
+							resetHomeDiscover();
+							_homeTrending.clear();
+							_homeWeeklyWave = {};
+							_homeDailyDrops = {};
+							loadHomeSoundCloudSections();
+						})));
+					break;
+				case Feed::SeedRecommendations:
+					_homePages.push_back({ queue.forYou, {}, {} });
+					crl::on_main(this, [=] { loadHomeAlbums(0); });
+					break;
+				case Feed::Recommendations: {
+					const auto i = int(page);
+					const auto &recommendations = _homePages[page];
+					const auto title = i ? tr("Ещё для вас") : tr("Для вас");
+					_tabList->add(object_ptr<HomeShelfHeader>(
+						_tabList, title, crl::guard(this, [=] {
+							_homeFeedScroll = _tabScroll->scrollTop();
+							rememberNavigation();
+							_homeSection = HomeRecommendationShelfId(i);
+							rebuildTab();
+							_tabScroll->scrollToY(0);
+						})));
+					_tabList->add(object_ptr<HomeMixedGrid>(_tabList, _controller,
+						recommendations.tracks, recommendations.albums,
+						crl::guard(this, [=](Album album) { openHomeAlbum(std::move(album)); }),
+						crl::guard(this, [=](Track track) { openHomeTrack(std::move(track)); }),
+						false, recommendations.shelfOffset,
+						HomeRecommendationArtists(recommendations.tracks),
+						crl::guard(this, [=](Track track) { chooseTrackArtist(track); }),
+						i == 0, wrappedCard(i == 0)));
+				} break;
+				case Feed::RecommendationLoading:
+					_tabList->add(object_ptr<HomeLoadingView>(
+						_tabList, tr("Подбираю музыку под ваш вкус…")));
+					break;
+				case Feed::LoadRecommendations:
 					_homeLoading = true;
 					crl::on_main(this, [=] {
 						BuildForYou(30, crl::guard(this, [=](std::vector<Track> tracks, QString note) {
@@ -11923,22 +18793,74 @@ protected:
 							if (_tab == Tab::Home) rebuildTab();
 						}));
 					});
+					break;
+				case Feed::RecommendationRetry: {
+					_tabList->add(object_ptr<HomeShelfHeader>(_tabList, tr("Для вас")));
+					_tabList->add(object_ptr<HomeMixedGrid>(_tabList, _controller,
+						std::vector<Track>(), std::vector<Album>(), nullptr, nullptr,
+						false, nullptr, std::vector<Track>(), nullptr, false, wrappedCard(true)));
+					const auto message = queue.forYouNote.isEmpty()
+						? tr("Добавьте треки в избранное, чтобы получить рекомендации.")
+						: queue.forYouNote;
+					_tabList->add(object_ptr<HomeRetryView>(_tabList, message, crl::guard(this, [=] {
+						_homeLoaded = false;
+						rebuildTab();
+					})));
+				} break;
+				case Feed::Favorites:
+					section(tr("Избранное"), kHomeFavoritesSection, liked);
+					break;
 				}
-			} else if (_homePages.empty()) {
-				const auto message = queue.forYouNote.isEmpty()
-					? tr("Добавьте треки в избранное, чтобы получить рекомендации.")
-					: queue.forYouNote;
-				_tabList->add(object_ptr<HomeRetryView>(_tabList, message, crl::guard(this, [=] {
-					_homeLoaded = false;
-					rebuildTab();
-				})));
+			};
+			const auto feed = RustPlayerView::HomeFeedInput{
+				.pages = _homePages.size(),
+				.recent = true,
+				.soundcloudLoading = _homeDiscover.pending != 0,
+				.soundcloudLoaded = _homeDiscover.loaded,
+				.weekly = !_homeWeeklyWave.id.isEmpty(),
+				.trending = !_homeTrending.empty(),
+				.hideTrending = Mokagram::Settings::Bool(u"player.hide_trending"_q),
+				.daily = !_homeDailyDrops.id.isEmpty(),
+				.cachedRecommendations = !queue.forYou.empty(),
+				.recommendationsLoading = _homeLoading,
+				.recommendationsLoaded = _homeLoaded,
+				.favorites = !liked.empty(),
+			};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			RustPlayerView::mokagram_home_feed(
+				feed, &emitSection, [](void *context, Feed kind, size_t page) {
+					(*static_cast<decltype(emitSection)*>(context))(kind, page);
+				});
+#else
+			if (feed.recent) emitSection(Feed::Recent, 0);
+			if (feed.soundcloudLoading) emitSection(Feed::SoundCloudLoading, 0);
+			if (feed.weekly) emitSection(Feed::Weekly, 0);
+			if (feed.trending && !feed.hideTrending) emitSection(Feed::Trending, 0);
+			if (feed.daily) emitSection(Feed::Daily, 0);
+			if (feed.soundcloudLoaded && !feed.trending && !feed.weekly && !feed.daily) {
+				emitSection(Feed::SoundCloudRetry, 0);
+			}
+			if (_homePages.empty() && feed.cachedRecommendations) {
+				emitSection(Feed::SeedRecommendations, 0);
+			}
+			for (auto i = size_t(0); i != _homePages.size(); ++i) {
+				emitSection(Feed::Recommendations, i);
+				if (i == 0 && feed.favorites) emitSection(Feed::Favorites, 0);
 			}
 			if (_homePages.empty()) {
-				section(tr("Избранное"), 2, liked);
+				if (feed.recommendationsLoaded) {
+					emitSection(Feed::RecommendationRetry, 0);
+				} else {
+					emitSection(Feed::RecommendationLoading, 0);
+					if (!feed.recommendationsLoading) emitSection(Feed::LoadRecommendations, 0);
+				}
+				if (feed.favorites) emitSection(Feed::Favorites, 0);
 			}
+#endif
 		} break;
 		case Tab::Search:
 			if (emptySearch) {
+				addSearchSuggestions();
 				break;
 			} else if (_searchPending) {
 				const auto category = _searchChats
@@ -11954,66 +18876,69 @@ protected:
 					? tr("Введи название или исполнителя.")
 					: _searchStatus;
 			} else {
-				addRows(_searchTracks);
-				if (_searchChats && _chatSearch && _chatSearch->hasMore()) {
-					const auto more = _tabList->add(object_ptr<Ui::RoundButton>(
-						_tabList,
-						rpl::single(tr("Показать ещё")),
-						st::defaultLightButton));
-					more->setClickedCallback([=] {
-						if (_chatSearch && _chatSearch->hasMore()) {
-							more->setDisabled(true);
-							_chatSearch->searchMore();
-						}
-					});
-				}
+				_chatSearchRows = AddMusicTrackList(_tabList);
+				_chatSearchPlayable = std::make_shared<std::vector<Track>>();
+				appendChatSearchRows(0);
 			}
 			break;
 		case Tab::Library: {
-			// Аккаунт первым: лайки из SoundCloud и свои — один список.
-			_tabList->add(object_ptr<SoundCloudAccountBar>(
-				_tabList,
-				[=] { ShowSoundCloudLogin(nullptr); },
-				[=] { Mokagram::Music::Account::Logout(); }),
-				QMargins(12, 4, 12, 8));
-			const auto liked = LikedTracks();
+			const auto toolbar = _libraryToolbar->entity();
+			const auto side = style::ConvertScale(BoxParts::kOuterSide);
+			const auto margins = QMargins(side, 0, side, style::ConvertScale(8));
+			if (toolbar->accountExpanded()) {
+				_tabList->add(object_ptr<SoundCloudAccountBar>(
+					_tabList,
+					[=] { ShowSoundCloudLogin(nullptr); },
+					[=] { Account::Logout(); }), margins);
+			}
+			auto liked = LikedTracks();
+			const auto libraryEmpty = liked.empty();
+			const auto saved = followedArtists();
+			auto artists = std::vector<Track>();
+			for (const auto &value : saved) {
+				const auto item = value.toObject();
+				auto artist = Track();
+				artist.artist = item.value("name").toString();
+				artist.artistId = item.value("id").toString();
+				artist.artistArtworkUrl = item.value("avatar").toString();
+				if (!artist.artist.isEmpty()) artists.push_back(std::move(artist));
+			}
+			if (!artists.empty()) {
+				_tabList->add(object_ptr<HomeShelfHeader>(_tabList, tr("Подписки")));
+				_tabList->add(object_ptr<HomeMixedGrid>(_tabList, _controller,
+					std::vector<Track>(), std::vector<Album>(), nullptr, nullptr, artists.size() > 12,
+					std::make_shared<int>(0), artists, crl::guard(this, [=](Track artist) {
+						showArtistProfile({ artist.artistId, artist.artist, artist.artistArtworkUrl, {} });
+					})));
+				if (libraryEmpty) break;
+			}
+			toolbar->applyTo(liked);
 			if (liked.empty()) {
-				_tabNote = tr("Пока пусто. Нажми сердечко у трека, и он появится здесь.");
+				_tabList->add(object_ptr<Ui::FlatLabel>(_tabList,
+					tr(libraryEmpty
+						? "Пока пусто. Нажми сердечко у трека, и он появится здесь."
+						: "Ничего не найдено"), st::boxLabel), margins);
 			} else {
 				addRows(liked);
 			}
 		} break;
 		case Tab::Playlists: {
 			const auto playlists = Playlists();
-			const auto found = std::find_if(playlists.begin(), playlists.end(), [=](const Playlist &p) {
-				return p.id == _openedPlaylist;
-			});
-			if (found != playlists.end()) {
-				_tabList->add(object_ptr<HomeSectionHeader>(_tabList, found->name, [=] {
-					rememberNavigation();
-					_openedPlaylist.clear();
-					rebuildTab();
-				}));
-				if (found->tracks.empty()) {
-					_tabNote = found->remote
-						? tr("В этом плейлисте SoundCloud нет доступных треков.")
-						: tr("Добавь треки через их контекстное меню.");
-				} else {
-					addRows(
-						found->tracks,
-						RowMode::Results,
-						found->remote ? QString() : found->id);
-				}
-			} else {
+			auto found = std::ranges::find(playlists, _openedPlaylist, &Playlist::id);
+			if (found == playlists.end()) {
 				_openedPlaylist.clear();
-				_tabList->add(object_ptr<HomeSectionHeader>(_tabList, tr("Создать плейлист"), [=] {
+				if (_playlistSplit) found = playlists.begin();
+			}
+			if (_playlistSplit || found == playlists.end()) {
+				const auto list = _playlistSplit ? _playlistList : _tabList;
+				list->add(object_ptr<HomeSectionHeader>(list, tr("Создать плейлист"), [=] {
 					PlaylistNameBox(_controller, tr("Создать плейлист"), {}, crl::guard(this, [=](QString name) {
 						rememberNavigation();
 						_openedPlaylist = CreatePlaylist(name);
 					}));
 				}, true));
-				_tabList->add(object_ptr<SoundCloudAccountBar>(
-					_tabList,
+				list->add(object_ptr<SoundCloudAccountBar>(
+					list,
 					[=] { ShowSoundCloudLogin(nullptr); },
 					[=] { Mokagram::Music::Account::Logout(); },
 					true),
@@ -12022,18 +18947,48 @@ protected:
 						style::ConvertScale(4),
 						style::ConvertScale(12),
 						style::ConvertScale(8)));
+				const auto open = [=](QString id) {
+					if (_openedPlaylist == id) return;
+					rememberNavigation();
+					_openedPlaylist = std::move(id);
+					_tabScroll->scrollToY(0);
+					scheduleTabRebuild();
+				};
 				for (const auto &playlist : playlists) {
-					_tabList->add(object_ptr<PlaylistRow>(_tabList, _controller, playlist, [=](QString id) {
+					const auto selected = _playlistSplit
+						&& found != playlists.end() && playlist.id == found->id;
+					list->add(object_ptr<PlaylistRow>(list, _controller, playlist, selected, open));
+				}
+			}
+			if (found != playlists.end()) {
+				if (!_playlistSplit) {
+					_tabList->add(object_ptr<HomeSectionHeader>(_tabList, tr("Плейлисты"), [=] {
 						rememberNavigation();
-						_openedPlaylist = std::move(id);
-						rebuildTab();
+						_openedPlaylist.clear();
+						_tabScroll->scrollToY(0);
+						scheduleTabRebuild();
 					}));
 				}
-				if (playlists.empty()) {
-					_tabNote = _playlistsSyncLoading
-						? tr("Загружаю плейлисты SoundCloud…")
-						: tr("Создай плейлист или добавь трек через контекстное меню.");
+				_tabList->add(object_ptr<PlaylistPreviewHeader>(_tabList, *found));
+				if (found->tracks.empty()) {
+					const auto note = found->remote
+						? tr("В этом плейлисте SoundCloud нет доступных треков.")
+						: tr("Добавь треки через их контекстное меню.");
+					_tabList->add(object_ptr<Ui::FlatLabel>(_tabList, note, st::boxLabel),
+						QMargins(style::ConvertScale(16), 0, style::ConvertScale(16), 0));
+				} else {
+					addRows(found->tracks, RowMode::Results, found->remote ? QString() : found->id);
 				}
+			} else if (playlists.empty()) {
+				const auto note = _playlistsSyncLoading
+					? tr("Загружаю плейлисты SoundCloud…")
+					: tr("Создай плейлист или добавь трек через контекстное меню.");
+				_tabList->add(object_ptr<Ui::FlatLabel>(_tabList, note, st::boxLabel),
+					QMargins(style::ConvertScale(16), style::ConvertScale(12), style::ConvertScale(16), 0));
+			}
+			if (_playlistSplit) {
+				_playlistList->resizeToWidth(_playlistScroll->width());
+				_playlistScroll->scrollToY(keepSidebar);
 			}
 		} break;
 		case Tab::Count: Unexpected("Invalid music tab");
@@ -12060,7 +19015,9 @@ protected:
 			}
 		}
 		_tabContent->resizeToWidth(_tabScroll->width());
+		centerListeningPage();
 		_tabScroll->scrollToY(keep);
+		updateArtworkRange(_tabScroll, _tabContent);
 		updateHomeArtistBar();
 		_queuePanel->update();
 		update();
@@ -12233,21 +19190,12 @@ protected:
 					tracks.push_back(std::move(item.track));
 				}
 			}
-			fillQueueRows(_queueList, tracks, RowMode::QueueHistory, 0, 1, terms);
+			SyncQueueRows(_controller, _queueList, tracks, RowMode::QueueHistory, 0, 1, terms);
 		} else {
-			const auto [tracks, mode] = queueTracks(playing.id);
-			const auto queued = (mode == RowMode::Queue);
+			const auto [tracks, queued, current] = queueTracks(playing.id);
 			const auto order = Core::App().settings().playerOrderMode();
 			const auto step = (queued || order == Media::OrderMode::Reverse) ? 1 : -1;
 			const auto queueIndex = QueueState().index;
-			const auto current = [&] {
-				if (queued && (!hasCurrent || (queueIndex >= 0
-					&& queueIndex < int(tracks.size()) && tracks[queueIndex].id == playing.id))) {
-					return queueIndex;
-				}
-				const auto at = ranges::find(tracks, playing.id, &Track::id);
-				return (at != end(tracks)) ? int(at - begin(tracks)) : -1;
-			}();
 			// Do not consume the selected row until playback actually starts.
 			const auto first = queued ? current + 1 : (current < 0 ? -1 : current + step);
 			if (animateAdvance && hasCurrent && terms.empty()) {
@@ -12269,7 +19217,7 @@ protected:
 			for (auto i = 0; i != advance.consumed; ++i) {
 				delete _queueList->widgetAt(0).get();
 			}
-			fillQueueRows(_queueList, tracks, queued ? RowMode::QueueUpcoming : RowMode::Context,
+			SyncQueueRows(_controller, _queueList, tracks, queued ? RowMode::QueueUpcoming : RowMode::Context,
 				first, step, terms);
 			if (queued) {
 				_queueUpcomingFirst = first;
@@ -12280,7 +19228,7 @@ protected:
 		}
 		_queueNowLabel->toggle(hasCurrent, anim::type::instant);
 		_queueNextLabel->toggle(!_queueHistory, anim::type::instant);
-		fillQueueRows(_queueNow, std::span(&playing, hasCurrent ? 1 : 0),
+		SyncQueueRows(_controller, _queueNow, std::span(&playing, hasCurrent ? 1 : 0),
 			RowMode::QueueCurrent, 0, 1, {});
 		const auto empty = (_queueList->count() == 0);
 		_queueEmpty->toggle(empty, anim::type::instant);
@@ -12289,6 +19237,7 @@ protected:
 				: _queueHistory ? "Нет недавно прослушанных треков" : "Нет следующих треков"));
 		}
 		_queueContent->resizeToWidth(_queueScroll->width());
+		updateArtworkRange(_queueScroll, _queueContent);
 		updateQueueEdgeFade(_queueScroll, _queueEdgeFade);
 		if (!advance.outgoing.isNull()) {
 			_queueAdvanceListShift = (advance.nextTop >= 0 && _queueList->count())
@@ -12302,176 +19251,224 @@ protected:
 		}
 	}
 
-	[[nodiscard]] std::pair<const std::vector<Track>&, RowMode> queueTracks(
-			const QString &playingId) {
+	struct QueueViewData {
+		const std::vector<Track> &tracks;
+		bool queued;
+		int current;
+	};
+
+	[[nodiscard]] QueueViewData queueTracks(const QString &playingId) {
 		const auto &queue = QueueState();
-		const auto inQueue = playingId.isEmpty()
-			|| ranges::contains(queue.tracks, playingId, &Track::id);
-		if (!inQueue) {
-			// Играет трек из чата: очередь это музыка того же чата.
-			const auto current = Media::Player::instance()->current(AudioMsgId::Type::Song);
-			const auto peer = current.contextId().peer;
-			if (peer && peer != _contextPeer) {
-				_contextPeer = peer;
-				ContextTracks().clear();
-				if (const auto session = QueueState().session.get()) {
-					_context = std::make_unique<ChatMusicSearch>(
-						session,
-						crl::guard(this, [=](std::vector<Track> list, QString) {
-							ContextTracks() = std::move(list);
-							refreshQueueViews();
-						}),
-						peer);
-					_context->search(QString());
-				}
+		const auto index = queue.index;
+		const auto lookup = [&](const std::vector<Track> &tracks) {
+			const auto at = ranges::find(tracks, playingId, &Track::id);
+			return (at != end(tracks)) ? int(at - begin(tracks)) : -1;
+		};
+		if (playingId.isEmpty() || (index >= 0 && index < int(queue.tracks.size())
+			&& queue.tracks[index].id == playingId)) {
+			return { queue.tracks, true, index };
+		}
+		if (const auto found = lookup(queue.tracks); found >= 0) {
+			return { queue.tracks, true, found };
+		}
+		// Играет трек из чата: очередь это музыка того же чата.
+		const auto current = Media::Player::instance()->current(AudioMsgId::Type::Song);
+		const auto peer = current.contextId().peer;
+		if (peer && peer != _contextPeer) {
+			_contextPeer = peer;
+			ContextTracks().clear();
+			if (const auto session = queue.session.get()) {
+				_context = std::make_unique<ChatMusicSearch>(
+					session,
+					crl::guard(this, [=](std::vector<Track> list, QString) {
+						ContextTracks() = std::move(list);
+						refreshQueueViews();
+					}),
+					peer);
+				_context->search(QString());
 			}
 		}
-		return inQueue
-			? std::pair<const std::vector<Track>&, RowMode>(queue.tracks, RowMode::Queue)
-			: std::pair<const std::vector<Track>&, RowMode>(ContextTracks(), RowMode::Context);
+		return { ContextTracks(), false, lookup(ContextTracks()) };
 	}
 
-	void fillQueueRows(
-			not_null<Ui::VerticalLayout*> list,
-			std::span<const Track> tracks,
-			RowMode mode,
-			int first,
-			int step,
-			const QStringList &terms) {
-		auto shown = 0;
-		for (auto i = first; i >= 0 && i < int(tracks.size()); i += step) {
-			const auto &track = tracks[i];
-			if (!terms.empty()) {
-				const auto text = track.title + u" "_q + track.artist;
-				if (!std::ranges::all_of(terms, [&](const auto &term) {
-					return text.contains(term, Qt::CaseInsensitive);
-				})) {
-					continue;
-				}
-			}
-			const auto rowIndex = shown++;
-			if (rowIndex < list->count()) {
-				const auto existing = list->widgetAt(rowIndex).get();
-				const auto row = dynamic_cast<Row*>(existing);
-				if (row && row->matchesQueueTrack(track, mode, i)) {
-					continue;
-				}
-				delete existing;
-			}
-			list->insert(rowIndex, object_ptr<Row>(
-				list,
-				_controller,
-				track,
-				i,
-				mode));
-		}
-		while (list->count() > shown) {
-			delete list->widgetAt(list->count() - 1).get();
-		}
-	}
 
 	void paintEvent(QPaintEvent *e) override {
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		p.setClipRect(e->rect());
+#endif
 		const auto s = [](int v) { return style::ConvertScale(v); };
 		const auto plainBackground = _plainAnim.unitValue(_tab == Tab::Now ? 0. : 1.);
-		if (plainBackground < 1.) {
-			paintBackgroundPart(p, e->rect());
-		} else {
-			_preparedBackdrop = QImage();
-		}
-		// Вне «Сейчас играет» экран в цветах клиента, как остальные окна.
-		if (plainBackground > 0.) {
-			p.setOpacity(plainBackground);
-			p.fillRect(e->rect(), st::boxBg);
-			p.setOpacity(1.);
-		}
-		const auto layout = computeLayout();
-		if (_tab == Tab::Home && _homeAlbumOpen
-			&& Mokagram::Settings::Bool(u"player.cover_colors"_q)) {
-			PaintHomeSideGlow(p, size(), _tabScroll->geometry(),
-				homeSideGlowColor(), IsLightMusicTheme(),
-				_homeSideGlowPulsing ? _backgroundPulse : 0.);
-		}
-		if (_tab == Tab::Search && showCatalogFilterSkeleton()) {
-			auto color = st::windowSubTextFg->c;
-			color.setAlphaF(0.18);
-			p.setPen(Qt::NoPen);
-			p.setBrush(color);
-			p.save();
-			p.setClipRect(layout.center, Qt::IntersectClip);
-			const auto radius = MusicControlRadius(s(16));
-			for (const auto chip : _searchFilters) {
-				p.drawRoundedRect(chip->geometry(), radius, radius);
+		const auto paintBackground = [&](PaintOp op, double opacity = 0.) {
+			switch (op) {
+			case PaintOp::Backdrop: paintBackgroundPart(p, e->rect()); break;
+			case PaintOp::ClearBackdrop: _preparedBackdrop = QImage(); break;
+			case PaintOp::PlainBackdrop:
+				p.setOpacity(opacity);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				PaintViewSolid(p, e->rect(), st::boxBg->c);
+#else
+				p.fillRect(e->rect(), st::boxBg);
+#endif
+				p.setOpacity(1.);
+				break;
+			default: Unexpected("Unexpected player background paint command.");
 			}
-			p.restore();
+		};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		RustPlayerView::mokagram_player_view_paint_background(
+			plainBackground, ViewPaintSink(paintBackground));
+#else
+		paintBackground(plainBackground < 1. ? PaintOp::Backdrop : PaintOp::ClearBackdrop);
+		if (plainBackground > 0.) {
+			paintBackground(PaintOp::PlainBackdrop, plainBackground);
 		}
-		// The track and moving selection indicator are shared across the tabs.
-		const auto colors = navColors();
-		PaintMusicTabTrack(p, layout.nav, colors.track, s(20));
-		const auto inset = s(4);
-		const auto segment = std::max(layout.nav.width() - 2 * inset, 0) / float64(layout.verticalNav ? 3 : _nav.size());
-		const auto last = double(_nav.size() - 1);
-		const auto at = layout.verticalNav
-			? navColumn(int(_tab), 3)
-			: std::clamp(_navSlide.value(double(int(_tab))), 0., last);
-		const auto stretch = layout.verticalNav
-			? 0.
-			: segment * std::min(
-				0.18 * std::min(std::abs(_navSlide.velocity()) / std::sqrt(kFastSpatial.stiffness), 1.),
-				2. * std::min(at, last - at));
-		const auto active = QRectF(
-			layout.nav.x() + inset + segment * at - stretch / 2.,
-			layout.nav.y() + inset + (layout.verticalNav ? s(40) * (int(_tab) / 3) : 0),
-			segment + stretch,
-			s(40) - 2 * inset);
-		PaintMusicTabSelection(p, active, colors.selected);
-		if (showsMissingLyrics() && _missingLyricsSticker) {
-			const auto top = _missingLyricsSticker->y() + _missingLyricsSticker->height() + s(12);
-			p.setFont(PlayerStyle::kTrackTitle.musicFont());
-			p.setPen(MusicSecondaryColor());
-			p.drawText(QRect(layout.lyrics.x() + s(10), top,
-				std::max(0, layout.lyrics.width() - 2 * s(10)),
-				std::max(0, layout.lyrics.bottom() + 1 - top)),
-				Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap, missingLyricsCaption());
+#endif
+		const auto layout = computeLayout();
+		using RustPlayerView::CoverDamage;
+		auto damage = CoverDamage::None;
+		if (showListeningHeader()) {
+			if (_listeningHeader) _listeningHeader->paintBackground(p, size());
+		} else if (!_coverMorph.animating()) {
+			const auto cover = expandedCoverRect(layout).toAlignedRect().intersected(rect());
+			if (e->region().intersects(cover)) {
+				// A partial repaint must reuse the cached video frame.
+				damage = QRegion(cover).subtracted(e->region()).isEmpty()
+					? CoverDamage::Full
+					: CoverDamage::Partial;
+			}
 		}
-		if (_tab != Tab::Now && !(_tab == Tab::Home && _homeAlbumOpen)) {
-			if (!_tabNote.isEmpty()) {
+		const auto home = (_tab == Tab::Home);
+		const auto homeDetail = home && homeDetailOpen();
+		const auto search = (_tab == Tab::Search);
+		const auto scene = RustPlayerView::ScenePaint{
+			.damage = damage,
+			.home = home,
+			.homeDetail = homeDetail,
+			.now = (_tab == Tab::Now),
+			.search = search,
+			.barShown = layout.barShown,
+			.coverColors = homeDetail && Mokagram::Settings::Bool(u"player.cover_colors"_q),
+			.filterSkeleton = search && showCatalogFilterSkeleton(),
+			.lyricsCaption = showsMissingLyrics() && _missingLyricsSticker,
+			.tabNote = !_tabNote.isEmpty(),
+			.searchCaption = false,
+		};
+		const auto paint = [&](PaintOp op, double = 0.) {
+			switch (op) {
+			case PaintOp::HomeGlow:
+				PaintHomeSideGlow(p, size(), _tabScroll->geometry(),
+					homeSideGlowColor(), IsLightMusicTheme(),
+					_homeSideGlowPulsing ? _backgroundPulse : 0.);
+				break;
+			case PaintOp::FilterSkeleton: {
+				auto color = st::windowSubTextFg->c;
+				color.setAlphaF(0.18);
+				p.setPen(Qt::NoPen);
+				p.setBrush(color);
+				p.save();
+				p.setClipRect(layout.center, Qt::IntersectClip);
+				const auto radius = MusicControlRadius(s(16));
+				for (const auto chip : _searchFilters) {
+					p.drawRoundedRect(chip->geometry(), radius, radius);
+				}
+				p.restore();
+			} break;
+			case PaintOp::Navigation: {
+				const auto colors = navColors();
+				const auto videoChrome = _tab == Tab::Now && !_clipVideoId.isEmpty()
+					&& Appearance::UseMaterial3();
+				if (videoChrome) {
+					p.setPen(Qt::NoPen);
+					p.setBrush(colors.track);
+					p.drawRoundedRect(layout.nav, s(20), s(20));
+				} else {
+					PaintViewTabTrack(p, layout.nav, colors.track, s(20));
+				}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				auto selection = RustPlayerView::Selection{};
+				RustPlayerView::mokagram_player_view_nav_selection(
+					FullscreenViewMetrics(),
+					ViewRect(layout.nav),
+					layout.verticalNav,
+					int(_tab),
+					_navSlide.value(double(int(_tab))),
+					_navSlide.velocity(),
+					kFastSpatial.stiffness,
+					selection);
+				const auto active = QRectF(selection.x, selection.y, selection.width, selection.height);
+#else
+				const auto inset = s(4);
+				const auto segment = std::max(layout.nav.width() - 2 * inset, 0) / float64(layout.verticalNav ? 3 : _nav.size());
+				const auto last = double(_nav.size() - 1);
+				const auto at = layout.verticalNav
+					? navColumn(int(_tab), 3)
+					: std::clamp(_navSlide.value(double(int(_tab))), 0., last);
+				const auto stretch = layout.verticalNav
+					? 0.
+					: segment * std::min(
+						0.18 * std::min(std::abs(_navSlide.velocity()) / std::sqrt(kFastSpatial.stiffness), 1.),
+						2. * std::min(at, last - at));
+				const auto active = QRectF(
+					layout.nav.x() + inset + segment * at - stretch / 2.,
+					layout.nav.y() + inset + (layout.verticalNav ? s(40) * (int(_tab) / 3) : 0),
+					segment + stretch,
+					s(40) - 2 * inset);
+#endif
+				if (videoChrome) {
+					p.setPen(Qt::NoPen);
+					p.setBrush(colors.selected);
+					p.drawRoundedRect(active, active.height() / 2., active.height() / 2.);
+				} else {
+					PaintViewTabSelection(p, active, colors.selected);
+				}
+			} break;
+			case PaintOp::LyricsCaption: {
+				const auto top = _missingLyricsSticker->y() + _missingLyricsSticker->height() + s(12);
+				p.setFont(PlayerStyle::kTrackTitle.musicFont());
+				p.setPen(MusicSecondaryColor());
+				PlayerText::DrawLabel(p, QRect(layout.lyrics.x() + s(10), top,
+					std::max(0, layout.lyrics.width() - 2 * s(10)),
+					std::max(0, layout.lyrics.bottom() + 1 - top)),
+					Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap, missingLyricsCaption());
+			} break;
+			case PaintOp::TabNote: {
 				p.setFont(PlayerStyle::kTrackArtist.musicFont());
 				p.setPen(MusicSecondaryColor());
 				const auto noteWidth = std::max(_tabScroll->width() - s(2 * BoxParts::kOuterSide), 0);
-				p.drawText(
+				PlayerText::DrawLabel(p,
 					QRect(_tabScroll->x() + s(BoxParts::kOuterSide), layout.scrollTop + ((_tab == Tab::Playlists) ? s(64) : 0), noteWidth, s(80)),
 					Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
 					_tabNote);
+			} break;
+			case PaintOp::BarSurface:
+				if (_tab != Tab::Now) paintPlaybackBarBackground(p, layout);
+				break;
+			case PaintOp::FullCover: paintFullscreenCover(p, layout, true); break;
+			case PaintOp::PartialCover: paintFullscreenCover(p, layout, false); break;
+			case PaintOp::BarDetails:
+				if (_tab != Tab::Now) paintPlaybackBar(p, layout);
+				break;
+			default: Unexpected("Unexpected player scene paint command.");
 			}
-			if (_tab == Tab::Search && _searchEmptySticker) {
-				const auto sticker = _searchEmptySticker->geometry();
-				p.setFont(PlayerStyle::kTrackArtist.musicFont());
-				p.setPen(MusicSecondaryColor());
-				p.drawText(QRect(layout.center.x() + s(10), sticker.bottom() + s(12),
-					std::max(layout.center.width() - s(20), 0), s(44)),
-					Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
-					QString::fromUtf8(Mokagram::Lang::Tr("Кажется тут ничего нет.. напиши что нибудь в поиск")));
-			}
-
+		};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		RustPlayerView::mokagram_player_view_paint_scene(scene, ViewPaintSink(paint));
+#else
+		if (scene.coverColors) paint(PaintOp::HomeGlow);
+		if (scene.filterSkeleton) paint(PaintOp::FilterSkeleton);
+		paint(PaintOp::Navigation);
+		if (scene.now && scene.lyricsCaption) paint(PaintOp::LyricsCaption);
+		if (!scene.now && !scene.homeDetail) {
+			if (scene.tabNote) paint(PaintOp::TabNote);
 		}
-
-		// Обложка: сжимается на паузе, при смене трека плавно перетекает в новую.
-		if (layout.barShown && _tab != Tab::Home) {
-			paintPlaybackBarBackground(p, layout);
-		}
-		const auto cover = expandedCoverRect(layout).toAlignedRect().intersected(rect());
-		if (!_coverMorph.animating() && e->region().intersects(cover)) {
-			// Partial repaints must reuse the frame already shown on the rest of the cover.
-			const auto fullCover = QRegion(cover).subtracted(e->region()).isEmpty();
-			paintFullscreenCover(p, layout, fullCover);
-		}
-		if (!layout.barShown || _tab == Tab::Home) {
-			return;
-		}
-
-		paintPlaybackBarDetails(p, layout);
+		const auto bar = scene.barShown && !scene.home;
+		if (bar) paint(PaintOp::BarSurface);
+		if (damage == CoverDamage::Full) paint(PaintOp::FullCover);
+		if (damage == CoverDamage::Partial) paint(PaintOp::PartialCover);
+		if (bar) paint(PaintOp::BarDetails);
+#endif
 	}
 
 	void paintFullscreenCover(
@@ -12483,38 +19480,74 @@ protected:
 		const auto flying = _coverMorph.animating();
 		const auto expanded = flying ? _coverTransition.expanded() : 1.;
 		const auto coverRect = flying ? _coverTransition.rect() : expandedCoverRect(layout);
-		auto rounded = QPainterPath();
-		if (!flying && !coverRect.isEmpty()) {
-			rounded = Ui::SquirclePath(coverRect, BoxParts::CardRadius()
-				* (0.94 + 0.06 * _playAnim.value(_isPlaying ? 1. : 0.)), 0.);
+		const auto radius = BoxParts::CardRadius()
+			* (0.94 + 0.06 * _playAnim.value(_isPlaying ? 1. : 0.));
+		std::optional<QPainterPath> rounded;
+		const auto coverPath = [&]() -> const QPainterPath & {
+			if (flying) {
+				return _coverTransition.path();
+			}
+			if (!rounded) {
+				rounded = coverRect.isEmpty()
+					? QPainterPath()
+					: Ui::SquirclePath(coverRect, radius, 0.);
+			}
+			return *rounded;
+		};
+		const auto refreshFrame = [&] {
+			_spotifyPaletteFrame = motionFrame(_spotifyCanvas, layout.cover.size());
+			_coverVideoFrame = _spotifyPaletteFrame;
+			if (_coverVideoFrame.isNull()) {
+				_coverVideoFrame = _canvas.frameForPaint();
+			}
+			if (_coverVideoFrame.isNull()) {
+				_coverVideoFrame = motionFrame(_clipPreview, layout.cover.size());
+				if (!_coverVideoFrame.isNull()) updateClipBackdrop(_coverVideoFrame);
+			}
+			if (_coverVideoFrame.isNull()) {
+				_coverVideoFrame = motionFrame(_motionCover, layout.cover.size());
+			}
+		};
+		const auto base = Appearance::UseMaterial3()
+			? anim::color(QColor(0x32, 0x32, 0x32), QColor(0x23, 0x23, 0x25), expanded)
+			: st::windowBgOver->c;
+		const auto artwork = !coverRect.isEmpty();
+		if (artwork && fade > 0. && expanded > 0. && fullCover) {
+			refreshFrame();
 		}
-		const auto &coverPath = flying ? _coverTransition.path() : rounded;
-		const auto drawCover = [&](const QPixmap &pixmap, double opacity, bool current) {
-			if (opacity <= 0. || coverRect.isEmpty()) {
+		bool raster = false;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (artwork && _coverVideoFrame.isNull() && !_cover.isNull()) {
+			if (!flying && !_playAnim.animating()) {
+				raster = _fullscreenCoverRaster.paint(
+					p, coverRect, radius, 0., base, &_cover, expanded,
+					fade < 1. ? &_coverWas : nullptr, fade);
+			}
+			if (!raster) {
+				const auto size = coverRect.size();
+				const auto layers = std::array{
+					ViewCoverLayer(fade < 1. ? _coverWas.toImage() : QImage(), size, base, 1. - fade),
+					ViewCoverLayer(fade > 0. ? _cover.toImage() : QImage(), size, base, fade),
+					ViewCoverLayer(_coverVideoFrame, size, QColor(), fade * expanded),
+				};
+				raster = PaintViewRaster(p, coverRect, coverPath(), layers, expanded);
+			}
+		}
+#endif
+		const auto drawCover = [&](const QPixmap &pixmap, double opacity, bool canvas) {
+			if (raster) {
 				return;
 			}
 			p.save();
 			p.setOpacity(opacity);
-			p.setClipPath(coverPath, Qt::IntersectClip);
+			p.setClipPath(coverPath(), Qt::IntersectClip);
 			if (pixmap.isNull()) {
-				p.fillRect(coverRect, Appearance::UseMaterial3()
-					? anim::color(QColor(0x32, 0x32, 0x32), QColor(0x23, 0x23, 0x25), expanded)
-					: st::windowBgOver->c);
+				p.fillRect(coverRect, base);
 			} else {
 				p.drawPixmap(coverRect, pixmap, CoverSourceRect(pixmap.size(), coverRect.size()));
 			}
-			if (current && expanded > 0.) {
+			if (canvas) {
 				p.setOpacity(opacity * expanded);
-				if (fullCover) {
-					_spotifyPaletteFrame = motionFrame(_spotifyCanvas, layout.cover.size());
-					_coverVideoFrame = _spotifyPaletteFrame;
-					if (_coverVideoFrame.isNull()) {
-						_coverVideoFrame = _canvas.frameForPaint();
-					}
-					if (_coverVideoFrame.isNull()) {
-						_coverVideoFrame = motionFrame(_motionCover, layout.cover.size());
-					}
-				}
 				if (!_coverVideoFrame.isNull()) {
 					p.drawImage(coverRect, _coverVideoFrame,
 						CoverSourceRect(_coverVideoFrame.size(), coverRect.size()));
@@ -12524,28 +19557,6 @@ protected:
 			}
 			p.restore();
 		};
-		drawCover(_coverWas, 1. - fade, false);
-		drawCover(_cover, fade, true);
-		p.save();
-		p.setClipPath(coverPath, Qt::IntersectClip);
-		p.setOpacity(expanded);
-		auto shade = QLinearGradient(coverRect.topLeft(), coverRect.bottomLeft());
-		shade.setColorAt(0., QColor(0, 0, 0, 20));
-		shade.setColorAt(0.5, QColor(0, 0, 0, 0));
-		shade.setColorAt(0.72, QColor(0, 0, 0, 80));
-		shade.setColorAt(1., QColor(0, 0, 0, 230));
-		p.fillRect(coverRect, shade);
-		if (!layout.cover.isEmpty()) {
-			p.translate(coverRect.topLeft());
-			p.scale(coverRect.width() / layout.cover.width(), coverRect.height() / layout.cover.height());
-			p.translate(-layout.cover.topLeft());
-			_canvas.paintLoading(p, QRect(
-				layout.cover.x() + s(24),
-				layout.cover.y() + s(16),
-				std::max(layout.cover.width() - s(48), 0),
-				s(4)), _accent);
-		}
-
 		// Название и исполнитель; под курсором подчёркнуты и ведут на их страницы.
 		using namespace PlayerStyle;
 		const auto lines = metadataLines(layout.info, false);
@@ -12554,74 +19565,167 @@ protected:
 				const QString &artist,
 				double opacity,
 				bool current) {
-			if (opacity <= 0. || layout.cover.isEmpty()) {
-				return;
-			}
 			p.setPen(QColor(255, 255, 255, int(255 * opacity)));
 			paintMovingTitle(p, lines.title, title, false, current);
 			const auto artistHover = current && _hover == InfoHover::Artist;
 			const auto font = kTrackArtist.musicFont(artistHover);
 			p.setFont(font);
 			p.setPen(QColor(255, 255, 255, int((artistHover ? 255 : 210) * opacity)));
-			p.drawText(
+			PlayerText::DrawLabel(p,
 				lines.artist,
 				Qt::AlignLeft | Qt::AlignVCenter,
 				QFontMetrics(font).elidedText(artist, Qt::ElideRight, lines.artist.width()));
 		};
-		drawInfo(_wasTitle, _wasArtist, 1. - fade, false);
-		drawInfo(_title, _artist, fade, true);
+		const auto paint = [&](PaintOp op, double opacity = 0.) {
+			switch (op) {
+			case PaintOp::CoverPrevious: drawCover(_coverWas, opacity, false); break;
+			case PaintOp::CoverCurrent: drawCover(_cover, opacity, false); break;
+			case PaintOp::CoverCurrentWithCanvas: drawCover(_cover, opacity, true); break;
+			case PaintOp::CoverShade: {
+				p.save();
+				p.setClipPath(coverPath(), Qt::IntersectClip);
+				p.setOpacity(opacity);
+				if (raster) break;
+				auto shade = QLinearGradient(coverRect.topLeft(), coverRect.bottomLeft());
+				shade.setColorAt(0., QColor(0, 0, 0, 20));
+				shade.setColorAt(0.5, QColor(0, 0, 0, 0));
+				shade.setColorAt(0.72, QColor(0, 0, 0, 80));
+				shade.setColorAt(1., QColor(0, 0, 0, 230));
+				p.fillRect(coverRect, shade);
+			} break;
+			case PaintOp::CoverLoading:
+				p.translate(coverRect.topLeft());
+				p.scale(coverRect.width() / layout.cover.width(), coverRect.height() / layout.cover.height());
+				p.translate(-layout.cover.topLeft());
+				_canvas.paintLoading(p, QRect(
+					layout.cover.x() + s(24),
+					layout.cover.y() + s(16),
+					std::max(layout.cover.width() - s(48), 0),
+					s(4)), _accent);
+				break;
+			case PaintOp::CoverPreviousText: drawInfo(_wasTitle, _wasArtist, opacity, false); break;
+			case PaintOp::CoverCurrentText: drawInfo(_title, _artist, opacity, true); break;
+			default: Unexpected("Unexpected cover paint command.");
+			}
+		};
+		const auto metadata = !layout.cover.isEmpty();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		RustPlayerView::mokagram_player_view_paint_cover(
+			fade, expanded, artwork, metadata, ViewPaintSink(paint));
+#else
+		if (artwork && fade < 1.) paint(PaintOp::CoverPrevious, 1. - fade);
+		if (artwork && fade > 0.) {
+			paint(expanded > 0. ? PaintOp::CoverCurrentWithCanvas : PaintOp::CoverCurrent, fade);
+		}
+		paint(PaintOp::CoverShade, expanded);
+		if (metadata) {
+			paint(PaintOp::CoverLoading);
+			if (fade < 1.) paint(PaintOp::CoverPreviousText, 1. - fade);
+			if (fade > 0.) paint(PaintOp::CoverCurrentText, fade);
+		}
+#endif
 		p.restore();
 	}
 
 
 	void paintPlaybackBarBackground(QPainter &p, const Layout &layout) const {
+		const auto rect = QRectF(layout.bar);
+		if (showingClip()) {
+			const auto radius = BoxParts::CardRadius();
+			p.save();
+			p.setClipRect(rect, Qt::IntersectClip);
+			p.fillPath(Ui::SquirclePath(rect.adjusted(0, -radius, 0, 0),
+				radius, PlaybackCornerSmoothing()), _playbackColors.surface);
+			p.restore();
+			return;
+		}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_barSurfaceRaster.paint(p, rect, PlaybackBarRadius(),
+				PlaybackCornerSmoothing(), _playbackColors.surface)) {
+			return;
+		}
+#endif
 		p.setPen(Qt::NoPen);
-		p.fillPath(PlaybackBarPath(QRectF(layout.bar)), _playbackColors.surface);
+		p.fillPath(PlaybackBarPath(rect), _playbackColors.surface);
 	}
 
-	void paintPlaybackBarDetails(QPainter &p, const Layout &layout) const {
+	void paintPlaybackBar(QPainter &p, const Layout &layout, bool homeSurface = false) const {
 		using namespace PlayerStyle;
-		// На «Сейчас играет» обложки в капсуле нет: там большая.
 		const auto fade = _infoFade.unitValue(1.);
-		if (!layout.ultra && _tab != Tab::Now) {
-			p.save();
-			p.setClipPath(Ui::SquirclePath(QRectF(layout.barCover), barCoverRadius(layout),
-				PlaybackCornerSmoothing()), Qt::IntersectClip);
-			const auto draw = [&](const QPixmap &pixmap, double opacity) {
-				p.setOpacity(opacity);
-				if (pixmap.isNull()) {
-					p.fillRect(layout.barCover, st::windowBgOver);
-				} else {
-					p.drawPixmap(QRectF(layout.barCover), pixmap,
-						CoverSourceRect(pixmap.size(), layout.barCover.size()));
+		const auto paint = [&](PaintOp op, double opacity = 0.) {
+			switch (op) {
+			case PaintOp::BarSurface: paintPlaybackBarBackground(p, layout); break;
+			case PaintOp::BarArtwork: {
+				const auto rect = QRectF(layout.barCover);
+				const auto radius = barCoverRadius(layout);
+				const auto smoothing = PlaybackCornerSmoothing();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				if (opacity >= 1. && _barCoverRaster.paint(
+						p, rect, radius, smoothing, st::windowBgOver->c, &_cover)) {
+					break;
 				}
-			};
-			draw(_coverWas, 1. - fade);
-			draw(_cover, fade);
-			p.restore();
-		}
-		if (!layout.ultra && !layout.compact && layout.barInfo.width() > 0) {
-			// Без маленькой обложки текст сдвигается влево на её место.
-			const auto info = barInfoRect(layout);
-			const auto lines = metadataLines(info, true);
-			p.setPen(_playbackColors.onSurface);
-			paintMovingTitle(p, lines.title, _title, true, true);
-			const auto font = kCompactArtist.musicFont(_hover == InfoHover::BarArtist);
-			p.setFont(font);
-			p.setPen(_hover == InfoHover::BarArtist
-				? _playbackColors.onSurface
-				: _playbackColors.onSurfaceVariant);
-			p.drawText(
-				lines.artist,
-				Qt::AlignLeft | Qt::AlignVCenter,
-				QFontMetrics(font).elidedText(_artist, Qt::ElideRight, lines.artist.width()));
-		}
-
-		// Время по сторонам полосы перемотки.
-		p.setFont(kTimeLabel.musicFont());
-		p.setPen(_playbackColors.onSurfaceVariant);
-		p.drawText(layout.timeNow, Qt::AlignRight | Qt::AlignVCenter, _timeNow);
-		p.drawText(layout.timeTotal, Qt::AlignLeft | Qt::AlignVCenter, _timeTotal);
+#endif
+				const auto path = Ui::SquirclePath(rect, radius, smoothing);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				const auto layers = std::array{
+					ViewCoverLayer(opacity < 1. ? _coverWas.toImage() : QImage(), rect.size(),
+						st::windowBgOver->c, 1. - opacity),
+					ViewCoverLayer(opacity > 0. ? _cover.toImage() : QImage(), rect.size(),
+						st::windowBgOver->c, opacity),
+					ViewRasterLayer(),
+				};
+				if (PaintViewRaster(p, rect, path, layers)) break;
+#endif
+				p.save();
+				p.setClipPath(path, Qt::IntersectClip);
+				const auto draw = [&](const QPixmap &pixmap, double alpha) {
+					p.setOpacity(alpha);
+					if (pixmap.isNull()) {
+						p.fillRect(layout.barCover, st::windowBgOver);
+					} else {
+						p.drawPixmap(QRectF(layout.barCover), pixmap,
+							CoverSourceRect(pixmap.size(), layout.barCover.size()));
+					}
+				};
+				draw(_coverWas, 1. - opacity);
+				draw(_cover, opacity);
+				p.restore();
+			} break;
+			case PaintOp::BarText: {
+				const auto info = barInfoRect(layout);
+				const auto lines = metadataLines(info, true);
+				p.setPen(_playbackColors.onSurface);
+				paintMovingTitle(p, lines.title, _title, true, true);
+				const auto font = kCompactArtist.musicFont(_hover == InfoHover::BarArtist);
+				p.setFont(font);
+				p.setPen(_hover == InfoHover::BarArtist
+					? _playbackColors.onSurface
+					: _playbackColors.onSurfaceVariant);
+				PlayerText::DrawLabel(p,
+					lines.artist,
+					Qt::AlignLeft | Qt::AlignVCenter,
+					QFontMetrics(font).elidedText(_artist, Qt::ElideRight, lines.artist.width()));
+			} break;
+			case PaintOp::BarTimes:
+				p.setFont(kTimeLabel.musicFont());
+				p.setPen(_playbackColors.onSurfaceVariant);
+				PlayerText::DrawLabel(p, layout.timeNow, Qt::AlignRight | Qt::AlignVCenter, _timeNow);
+				PlayerText::DrawLabel(p, layout.timeTotal, Qt::AlignLeft | Qt::AlignVCenter, _timeTotal);
+				break;
+			default: Unexpected("Unexpected playback bar paint command.");
+			}
+		};
+		const auto artwork = !layout.ultra && _tab != Tab::Now;
+		const auto metadata = !layout.ultra && !layout.compact && layout.barInfo.width() > 0;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		RustPlayerView::mokagram_player_view_paint_bar(
+			homeSurface, artwork, metadata, fade, ViewPaintSink(paint));
+#else
+		if (homeSurface) paint(PaintOp::BarSurface);
+		if (artwork) paint(PaintOp::BarArtwork, fade);
+		if (metadata) paint(PaintOp::BarText);
+		paint(PaintOp::BarTimes);
+#endif
 	}
 
 private:
@@ -12676,21 +19780,27 @@ private:
 		_canvasAccentTo = accent;
 		_canvasFade.stop();
 		_canvasFade.start(0., 1., kAmbientEffects);
+		updateAmbientTimer();
 		updatePlaybackBarColors();
 	}
 
 	void updatePlaybackBarColors(bool paletteChanged = false) {
 		auto accent = QColor();
 		const auto now = (_tab == Tab::Now);
+		const auto video = hasClipPalette();
 		if (now && Mokagram::Settings::Bool(u"player.cover_colors"_q)) {
-			accent = _coverAccent.isValid() || _canvasBackground.isNull()
-				? _coverAccent
-				: anim::color(_canvasAccentFrom, _canvasAccentTo, _canvasFade.unitValue(1.));
+			accent = video
+				? _clipBarAccent
+				: (_coverAccent.isValid() || _canvasBackground.isNull())
+					? _coverAccent
+					: anim::color(_canvasAccentFrom, _canvasAccentTo, _canvasFade.unitValue(1.));
 		}
-		if (!paletteChanged && _playbackBarAccent == accent && _playbackBarIsNow == now) return;
+		if (!paletteChanged && _playbackBarAccent == accent && _playbackBarIsNow == now
+			&& _playbackBarIsVideo == video) return;
 		_playbackBarAccent = accent;
 		_playbackBarIsNow = now;
-		_playbackColors = MakePlaybackBarColors(accent, now);
+		_playbackBarIsVideo = video;
+		_playbackColors = MakePlaybackBarColors(accent, now, video);
 		repaintPlaybackBar();
 		for (const auto child : _playbackBar->children()) {
 			if (const auto widget = qobject_cast<QWidget*>(child)) {
@@ -12700,26 +19810,60 @@ private:
 	}
 
 	void repaintPlaybackBar() {
-		if (_tab == Tab::Home) {
+		if (_tab == Tab::Home || _tab == Tab::Now) {
 			_playbackBar->update();
 		} else {
 			update(_playbackBar->geometry());
 		}
 	}
 
+	void updateCoveredContent() {
+		if (!isVisible() || _closing || graphicsEffect()
+			|| !testAttribute(Qt::WA_OpaquePaintEvent)) {
+			_coveredContent.destroy();
+			return;
+		}
+		// The covered chat can repaint on window deactivation even when the
+		// player is idle. Stop its updates until the overlay is hidden or fades.
+		const auto content = _controller->content().get();
+		if (content->parentWidget() == parentWidget() && content->updatesEnabled()) {
+			content->setUpdatesEnabled(false);
+			_coveredContent.add([weak = QPointer<MainWidget>(content)] {
+				if (weak) {
+					weak->setUpdatesEnabled(true);
+				}
+			});
+		}
+	}
+
 	void repaintBackdrop() {
-		_backdropDirty = true;
-		updatePlaybackBarColors();
-		update();
-		_view->update();
+		repaintBackdropLayers();
 		_queuePanel->update();
 	}
 
+	void repaintBackdropLayers(bool repaintClipCorners = true) {
+		_backdropDirty = true;
+		updatePlaybackBarColors();
+		auto damage = QRegion(rect());
+		if (_view->isVisible()) {
+			damage -= _view->geometry();
+			_view->update();
+		}
+		if (_clipView->isVisible()) {
+			damage -= _clipView->geometry();
+			// The squircle extends sideways beyond the radius at the top edge.
+			if (repaintClipCorners) {
+				_clipView->update(0, 0, _clipView->width(), clipBackdropRadius());
+			}
+		}
+		update(damage);
+	}
+
 	void repaintAnimatedBackdrop(crl::time now, bool finished = false) {
-		const auto frame = now / kBackdropFrameInterval;
+		const auto frame = now / (showingClip() ? kSeekFrameInterval : kBackdropFrameInterval);
 		if (frame != _animatedBackdropFrame || finished) {
 			_animatedBackdropFrame = frame;
-			repaintBackdrop();
+			repaintBackdropLayers();
 		}
 	}
 
@@ -12736,29 +19880,97 @@ private:
 		_backgroundPulse = std::max(target, _backgroundPulse * release);
 	}
 
-	void updateBackdropPalette() {
-		if (_tab == Tab::Now && crl::now() >= _canvasPaletteNext) {
-			_canvasPaletteNext = crl::now() + 3000;
-			auto frame = _spotifyPaletteFrame;
-			if (frame.isNull()) frame = _canvas.frame();
-			if (!frame.isNull()) {
-				auto background = Images::BlurLargeImage(
-					frame.scaled(32, 32, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-						.convertToFormat(QImage::Format_ARGB32_Premultiplied), 10);
-				{
-					auto shade = QPainter(&background);
-					shade.fillRect(background.rect(), QColor(0x14, 0x14, 0x15, 180));
-				}
-				setCanvasPalette(std::move(background), ComputeAccent(frame));
-			} else if (!_canvasBackground.isNull()) {
-				setCanvasPalette(CoverBackgroundForPlayback(), CurrentCoverAccent());
-			}
+	void setBackdropFromFrame(const QImage &frame, QColor shade) {
+		const auto sample = frame.scaled(32, 32, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+		auto background = Images::BlurLargeImage(
+			sample.convertToFormat(QImage::Format_ARGB32_Premultiplied), 10);
+		{
+			auto painter = QPainter(&background);
+			painter.fillRect(background.rect(), shade);
 		}
+		setCanvasPalette(std::move(background), ComputeAccent(sample));
+	}
+
+	[[nodiscard]] bool hasClipPalette() const {
+		return _tab == Tab::Now && !_clipBackground.isNull()
+			&& Mokagram::Settings::Bool(u"player.cover_colors"_q);
+	}
+
+	void updateBackdropPalette() {
+		if (_tab != Tab::Now || showingClip() || hasClipPalette() || crl::now() < _canvasPaletteNext) {
+			return;
+		}
+		_canvasPaletteNext = crl::now() + 3000;
+		auto frame = _spotifyPaletteFrame;
+		if (frame.isNull()) frame = _canvas.frame();
+		if (!frame.isNull()) {
+			setBackdropFromFrame(frame, QColor(0x14, 0x14, 0x15, 180));
+		} else if (!_canvasBackground.isNull()) {
+			setCanvasPalette(CoverBackgroundForPlayback(), CurrentCoverAccent());
+		}
+	}
+
+	void updateClipBackdrop(const QImage &frame) {
+		if (frame.isNull() || !Mokagram::Settings::Bool(u"player.cover_colors"_q)
+			|| _clipFrameKey == frame.cacheKey()) {
+			return;
+		}
+		const auto now = crl::now();
+		// The palette follows a 420 ms envelope. Sample it independently of
+		// video presentation, keeping the first frame and paused seeks immediate.
+		if (_isPlaying && _clipFrameKey && now - _clipFrameAt < kClipPaletteInterval) {
+			return;
+		}
+		_clipFrameKey = frame.cacheKey();
+		const auto blend = _clipBackground.isNull() ? 1.
+			: 1. - std::exp(-std::clamp(double(now - _clipFrameAt), 8., 100.) / 420.);
+		_clipFrameAt = now;
+		const auto sample = frame.scaled(32, 24, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+		const auto edge = [&](QRect rect) {
+			return sample.copy(rect).scaled(1, 1, Qt::IgnoreAspectRatio,
+				Qt::SmoothTransformation).pixelColor(0, 0);
+		};
+		const auto approach = [&](QColor previous, QColor next) {
+			return previous.isValid() && blend < 1. ? anim::color(previous, next, blend) : next;
+		};
+		const auto accentBand = QRect(0, 12, 32, 12);
+		auto accent = ComputeAccent(sample.copy(accentBand));
+		if (!accent.isValid()) accent = edge(accentBand);
+		_clipBarAccent = approach(_clipBarAccent, accent);
+		_clipSideColors[0] = approach(_clipSideColors[0], edge(QRect(0, 0, 8, 24)));
+		_clipSideColors[1] = approach(_clipSideColors[1], edge(QRect(24, 0, 8, 24)));
+		auto background = Images::BlurLargeImage(
+			sample.convertToFormat(QImage::Format_ARGB32_Premultiplied), 8);
+		if (blend < 1.) {
+			auto painter = QPainter(&_clipBackground);
+			painter.setOpacity(blend);
+			painter.drawImage(0, 0, background);
+		} else {
+			_clipBackground = std::move(background);
+			updateAmbientTimer();
+		}
+		repaintBackdropLayers(!showingClip());
 	}
 
 	void paintBackgroundPart(QPainter &p, QRect area, QPoint origin = {}) {
 		if (size().isEmpty() || area.isEmpty()) return;
 		updateBackdropPalette();
+		if (hasClipPalette()) {
+			if (_backdropDirty || _clipRasterViewport != size() || _clipBackdropRaster.isNull()) {
+				prepareBackdropRaster();
+				_clipBackdropRaster = _backdropRaster.convertToFormat(QImage::Format_RGB32);
+				_clipRasterViewport = size();
+				_preparedBackdrop = QImage();
+				_backdropDirty = false;
+			}
+			p.save();
+			p.setClipRect(area, Qt::IntersectClip);
+			p.setRenderHint(QPainter::SmoothPixmapTransform);
+			p.drawImage(QRect(-origin, size()), _clipBackdropRaster);
+			paintBackdropGrain(p, area, origin);
+			p.restore();
+			return;
+		}
 		const auto ratio = devicePixelRatioF();
 		const auto pixels = QSize(
 			int(std::ceil(width() * ratio)),
@@ -12783,7 +19995,7 @@ private:
 		p.restore();
 	}
 
-	void prepareBackdrop() {
+	void prepareBackdropRaster() {
 		if (!_canvasBackground.isNull()) {
 			const auto accent = anim::color(
 				_canvasAccentFrom, _canvasAccentTo, _canvasFade.unitValue(1.));
@@ -12798,18 +20010,23 @@ private:
 			_backdropRaster = QImage(rasterSize, QImage::Format_RGBA64_Premultiplied);
 		}
 		_backdropRaster.fill(MusicBackdropBase());
-		{
-			auto raster = QPainter(&_backdropRaster);
-			auto hq = PainterHighQualityEnabler(raster);
-			raster.scale(
-				rasterSize.width() / double(width()),
-				rasterSize.height() / double(height()));
-			paintBackdrop(raster);
+		paintBackdrop(_backdropRaster);
+		if (showingClip() && !_clipBackground.isNull()
+			&& Mokagram::Settings::Bool(u"player.cover_colors"_q)) {
+			paintClipSideGlow(_backdropRaster);
 		}
+	}
+
+	void prepareBackdrop() {
+		prepareBackdropRaster();
 		auto p = QPainter(&_preparedBackdrop);
 		p.setRenderHint(QPainter::SmoothPixmapTransform);
 		const auto area = QRectF(QPointF(), _preparedBackdrop.deviceIndependentSize());
 		p.drawImage(area, _backdropRaster);
+		paintBackdropGrain(p, area);
+	}
+
+	void paintBackdropGrain(QPainter &p, QRectF area, QPoint origin = {}) const {
 		if (!Appearance::UseMaterial3() || IsLightMusicTheme()) {
 			return;
 		}
@@ -12829,10 +20046,40 @@ private:
 			}
 			return QBrush(image);
 		}();
+		p.save();
+		p.setBrushOrigin(-origin);
 		p.fillRect(area, grain);
+		p.restore();
 	}
 
-	void paintBackdrop(QPainter &p) {
+	void paintClipSideGlow(QImage &image) {
+		auto p = QPainter(&image);
+		p.scale(image.width() / double(width()), image.height() / double(height()));
+		const auto stage = _clipView->geometry();
+		const auto pulse = animatesBackdrop() && !PowerSaving::On(PowerSaving::kAnimations)
+			&& QGuiApplication::applicationState() == Qt::ApplicationActive
+			? _backgroundPulse : 0.;
+		for (auto i = 0; i != 2; ++i) {
+			const auto edge = (i == 0) ? stage.left() : stage.right();
+			const auto gutter = (i == 0) ? edge : width() - edge;
+			const auto center = QPointF(edge, stage.center().y());
+			const auto radius = std::max(gutter * (1.45 + pulse * .85), stage.height() * .28);
+			auto glow = QRadialGradient(center, radius);
+			auto color = _clipSideColors[i];
+			color.setAlpha(int(108 + pulse * 116));
+			glow.setColorAt(0., color);
+			color.setAlpha(int(55 + pulse * 60));
+			glow.setColorAt(.55, color);
+			color.setAlpha(0);
+			glow.setColorAt(1., color);
+			p.fillRect(rect(), glow);
+		}
+	}
+
+	void paintBackdrop(QImage &image) {
+		if (image.isNull()) {
+			return;
+		}
 		const auto area = rect();
 		const auto light = IsLightMusicTheme();
 		const auto base = MusicBackdropBase();
@@ -12841,46 +20088,545 @@ private:
 			&& QGuiApplication::applicationState() == Qt::ApplicationActive
 			? _backgroundPulse
 			: 0.;
-		if (Mokagram::Settings::Bool(u"player.cover_colors"_q)) {
-			if (_canvasBackground.isNull()) {
-				_backdrop.paint(p, area, area);
-			} else {
-				p.drawImage(area, canvasBackgroundFrame());
-			}
-			auto shade = light || !Appearance::UseMaterial3() ? base : QColor(0x10, 0x10, 0x12);
-			shade.setAlpha(light ? 234 : 100);
-			p.fillRect(area, shade);
-			if (_accent.isValid() && Mokagram::Settings::Bool(u"player.dynamic_background"_q)) {
-				const auto phase = crl::now() / 14000.;
-				const auto center = QPointF(width() * (0.5 + 0.25 * std::sin(phase)),
-					height() * (0.5 + 0.25 * std::cos(phase * 0.7)));
-				auto glow = QRadialGradient(center, std::max(width(), height()) * 0.7);
-				auto color = _accent;
-				color.setAlpha(light ? int(16 + 8 * pulse) : int(60 + 24 * pulse));
-				glow.setColorAt(0., color);
-				color.setAlpha(0);
-				glow.setColorAt(1., color);
-				p.fillRect(area, glow);
-			}
-		} else {
-			p.fillRect(area, base);
-		}
-		const auto layout = computeLayout();
-		if (!layout.cover.isEmpty() && _accent.isValid()) {
-			const auto cover = QRectF(layout.cover);
-			auto glow = QRadialGradient(
-				cover.center(),
-				std::max(cover.width(), cover.height()) * 0.8);
+		const auto colors = Mokagram::Settings::Bool(u"player.cover_colors"_q);
+		const auto ambient = colors && _accent.isValid()
+			&& Mokagram::Settings::Bool(u"player.dynamic_background"_q);
+		const auto clipCanvas = hasClipPalette();
+		const auto canvas = clipCanvas || !_canvasBackground.isNull();
+		const auto canvasFrame = [&] { return clipCanvas ? _clipBackground : canvasBackgroundFrame(); };
+		const auto cover = _accent.isValid() ? QRectF(computeLayout().cover) : QRectF();
+		auto shade = light || !Appearance::UseMaterial3() ? base : QColor(0x10, 0x10, 0x12);
+		shade.setAlpha(light ? 234 : 100);
+		struct Glow {
+			QPointF center;
+			double radius = 0.;
+			QColor color;
+		};
+		const auto ambientGlow = [&] {
+			const auto phase = crl::now() / 14000.;
+			auto color = _accent;
+			color.setAlpha(light ? int(16 + 8 * pulse) : int(60 + 24 * pulse));
+			return Glow{
+				QPointF(width() * (0.5 + 0.25 * std::sin(phase)),
+					height() * (0.5 + 0.25 * std::cos(phase * 0.7))),
+				std::max(width(), height()) * 0.7,
+				color,
+			};
+		};
+		const auto coverGlow = [&] {
 			auto color = _accent;
 			color.setAlpha(light ? int(14 + 10 * pulse) : int(45 + 38 * pulse));
-			glow.setColorAt(0., color);
-			color.setAlpha(0);
-			glow.setColorAt(1., color);
+			return Glow{ cover.center(), std::max(cover.width(), cover.height()) * 0.8, color };
+		};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto source = colors ? (canvas ? canvasFrame() : _backdrop.frame()) : QImage();
+		const auto layer = ViewRasterLayer{
+			.image = source.convertToFormat(QImage::Format_ARGB32_Premultiplied),
+			.source = source.rect(),
+			.color = {},
+			.opacity = 1.,
+		};
+		const auto glow = [](const Glow &value) {
+			return RustPlayerView::RasterGlow{
+				{ value.center.x(), value.center.y() }, value.radius, value.color.rgba(),
+			};
+		};
+		if (RustPlayerView::mokagram_player_view_backdrop({
+				.pixels = reinterpret_cast<std::uint16_t*>(image.bits()),
+				.width = std::size_t(image.width()),
+				.height = std::size_t(image.height()),
+				.area = ViewSize(size()),
+				.base = (colors && !canvas ? QColor(0x14, 0x14, 0x15) : base).rgba(),
+				.shade = colors ? shade.rgba() : 0U,
+				.ambient = ambient ? glow(ambientGlow()) : RustPlayerView::RasterGlow(),
+				.cover = cover.isEmpty() ? RustPlayerView::RasterGlow() : glow(coverGlow()),
+			}, ViewRasterSource(layer))) {
+			return;
+		}
+#endif
+		auto p = QPainter(&image);
+		const auto hq = PainterHighQualityEnabler(p);
+		p.scale(image.width() / double(width()), image.height() / double(height()));
+		const auto paintGlow = [&](Glow value) {
+			auto glow = QRadialGradient(value.center, value.radius);
+			glow.setColorAt(0., value.color);
+			value.color.setAlpha(0);
+			glow.setColorAt(1., value.color);
 			p.fillRect(area, glow);
+		};
+		const auto paint = [&](PaintOp op, double = 0.) {
+			switch (op) {
+			case PaintOp::BackdropArtwork: _backdrop.paint(p, area, area); break;
+			case PaintOp::BackdropCanvas: p.drawImage(area, canvasFrame()); break;
+			case PaintOp::BackdropShade: p.fillRect(area, shade); break;
+			case PaintOp::BackdropAmbient: paintGlow(ambientGlow()); break;
+			case PaintOp::BackdropSolid: p.fillRect(area, base); break;
+			case PaintOp::BackdropCoverGlow: paintGlow(coverGlow()); break;
+			default: Unexpected("Unexpected backdrop paint command.");
+			}
+		};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		RustPlayerView::mokagram_player_view_paint_backdrop(
+			colors, canvas, ambient, !cover.isEmpty(), ViewPaintSink(paint));
+#else
+		if (colors) {
+			paint(canvas ? PaintOp::BackdropCanvas : PaintOp::BackdropArtwork);
+			paint(PaintOp::BackdropShade);
+			if (ambient) paint(PaintOp::BackdropAmbient);
+		} else {
+			paint(PaintOp::BackdropSolid);
+		}
+		if (!cover.isEmpty()) paint(PaintOp::BackdropCoverGlow);
+#endif
+	}
+
+	[[nodiscard]] Media::Streaming::Instance *activeClip() const {
+		return _clipFor
+			? Media::Player::instance()->songVideo(_clipFor)
+			: nullptr;
+	}
+
+	void layoutClip(const Layout &layout) {
+		const auto buttonWidth = clipHeaderWidth();
+		const auto video = showingClip() && !_closing;
+		const auto top = clipTop(layout.nav);
+		const auto stage = QRect(layout.bar.x(), top, layout.bar.width(),
+			std::max(layout.bar.y() - top, 0));
+		_clipView->setGeometry(stage);
+		_clipView->setVisible(video && !stage.isEmpty());
+
+		_clipToggle->setVisible(buttonWidth > 0);
+		if (buttonWidth > 0) {
+			if (Appearance::UseMaterial3()) {
+				_clipToggle->setColors(navColors());
+			}
+			_clipToggle->setFullWidth(buttonWidth);
+			_clipToggle->move(
+				layout.collapse.x() - style::ConvertScale(PlayerStyle::kSpace8) - buttonWidth,
+				layout.collapse.y() + (_collapse->height() - _clipToggle->height()) / 2);
+			_clipToggle->raise();
+		}
+	}
+
+	[[nodiscard]] int clipBackdropRadius() const {
+		return std::min({ BoxParts::CardRadius(), _clipView->width() / 2, _clipView->height() });
+	}
+
+	// Opt-in local diagnostics. No per-frame log writes or identifying metadata.
+	static void RecordClipPaintPerformance(
+			crl::time now,
+			bool shown,
+			const std::array<qint64, 4> &stageUs) {
+		struct Window {
+			crl::time started = 0;
+			crl::time last = 0;
+			int paints = 0;
+			int frames = 0;
+			qint64 maxPaintUs = 0;
+			std::array<qint64, 4> totals = {};
+		};
+		static auto window = Window();
+		if (!window.paints || now - window.last > 2000) {
+			window = Window{ .started = now };
+		}
+		window.last = now;
+		++window.paints;
+		window.frames += shown ? 1 : 0;
+		auto total = qint64(0);
+		for (auto i = std::size_t(0); i != stageUs.size(); ++i) {
+			window.totals[i] += stageUs[i];
+			total += stageUs[i];
+		}
+		window.maxPaintUs = std::max(window.maxPaintUs, total);
+		if (now - window.started < 5000) {
+			return;
+		}
+		LOG(("[moka-clip-perf] window_ms=%1 paints=%2 frames=%3 setup_avg_us=%4 frame_avg_us=%5 palette_avg_us=%6 draw_avg_us=%7 max_paint_us=%8")
+			.arg(now - window.started).arg(window.paints).arg(window.frames)
+			.arg(window.totals[0] / window.paints).arg(window.totals[1] / window.paints)
+			.arg(window.totals[2] / window.paints).arg(window.totals[3] / window.paints)
+			.arg(window.maxPaintUs));
+		window = Window();
+	}
+
+	void setClipCaptions(const Lyrics &lyrics) {
+		_clipCaptionLines.clear();
+		if (lyrics.synced) {
+			for (const auto &line : lyrics.lines) {
+				if (line.timeMs >= 0 && !line.text.trimmed().isEmpty()) {
+					_clipCaptionLines.push_back(line);
+				}
+			}
+			std::ranges::stable_sort(_clipCaptionLines, {}, &LyricLine::timeMs);
+		}
+		_clipCaptionIndex = -1;
+		if (showingClip()) _clipView->update();
+	}
+
+	void paintClipCaptions(QPainter &p, const QRect &video) {
+		if (_clipCaptionLines.empty()) return;
+		const auto position = _view->karaokePosition();
+		const auto after = std::ranges::upper_bound(_clipCaptionLines, position, {}, &LyricLine::timeMs);
+		if (after == _clipCaptionLines.begin()) return;
+		const auto &line = *std::prev(after);
+		if (line.untilMs > 0 && position >= line.untilMs) return;
+
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		auto font = st::semiboldFont->f;
+		font.setPixelSize(s(15));
+		const auto maxWidth = std::min(s(760), video.width() - s(64));
+		if (maxWidth <= 0 || video.height() < s(100)) return;
+		const auto index = int(std::prev(after) - _clipCaptionLines.begin());
+		if (index != _clipCaptionIndex || maxWidth != _clipCaptionWidth) {
+			_clipCaptionIndex = index;
+			_clipCaptionWidth = maxWidth;
+			layoutClipCaptionWords(line, after == _clipCaptionLines.end()
+				? line.timeMs + 2800 : after->timeMs, font, maxWidth);
+		}
+
+		const auto pageEnd = std::ranges::upper_bound(_clipCaptionWords, position, {}, &ClipCaptionWord::start);
+		if (pageEnd == _clipCaptionWords.begin()) return;
+		const auto page = std::prev(pageEnd)->page;
+		const auto pageStart = std::ranges::lower_bound(_clipCaptionWords, page, {}, &ClipCaptionWord::page);
+		const auto motion = !anim::Disabled() && !PowerSaving::On(PowerSaving::kAnimations);
+		// StreamingText WordReveal: reproduce the motion curve in the Qt painter.
+		static const auto reveal = [] {
+			auto curve = QEasingCurve(QEasingCurve::BezierSpline);
+			curve.addCubicBezierSegment(QPointF(.23, 1.), QPointF(.32, 1.), QPointF(1., 1.));
+			return curve;
+		}();
+		const auto lineHeight = QFontMetrics(font).height() + s(4);
+		auto rows = 0;
+		auto visibleWidth = 0.;
+		const auto appearance = [&](const ClipCaptionWord &word) {
+			const auto t = std::clamp((position - word.start) / (motion ? 400. : 150.), 0., 1.);
+			return motion ? reveal.valueForProgress(t) : t;
+		};
+		for (auto it = pageStart; it != pageEnd; ++it) {
+			const auto &word = *it;
+			const auto progress = appearance(word);
+			if (progress <= 0.) continue;
+			rows = word.row + 1;
+			visibleWidth = std::max(visibleWidth, word.x + word.width * progress);
+		}
+		if (!rows) return;
+		const auto padding = s(13);
+		const auto width = visibleWidth + 2 * padding;
+		const auto height = rows * lineHeight + s(12);
+		const auto plate = QRectF(video.center().x() - width / 2.,
+			video.y() + video.height() - height - s(28), width, height);
+		p.save();
+		PaintSeekPreviewPill(p, plate, .62);
+		p.setClipRect(plate.adjusted(padding / 2., 0., -padding / 2., 0.), Qt::IntersectClip);
+		p.setFont(font);
+		for (auto it = pageStart; it != pageEnd; ++it) {
+			const auto &word = *it;
+			const auto progress = appearance(word);
+			const auto textRect = QRectF(plate.x() + padding + word.x,
+				plate.y() + s(6) + word.row * lineHeight + (motion ? (1. - progress) * s(6) : 0.),
+				word.width + s(2), lineHeight);
+			const auto draw = [&](double alpha) {
+				auto ink = QColor(Qt::white);
+				ink.setAlphaF(alpha);
+				p.setPen(ink);
+				PlayerText::DrawLabel(p, textRect, Qt::AlignLeft | Qt::AlignVCenter, word.text);
+			};
+			const auto sung = std::clamp(
+				(position - word.start) / double(std::max(qint64(1), word.end - word.start)), 0., 1.);
+			if (it == std::prev(pageEnd) && sung < 1.) {
+				draw(.46 * progress);
+				p.save();
+				p.setClipRect(QRectF(textRect.topLeft(),
+					QSizeF(textRect.width() * sung, textRect.height())), Qt::IntersectClip);
+				draw(1.);
+				p.restore();
+			} else {
+				draw(1.);
+			}
+		}
+		p.restore();
+	}
+
+	void layoutClipCaptionWords(const LyricLine &line, qint64 next, const QFont &font, int limit) {
+		static const auto token = QRegularExpression(u"\\S+"_q);
+		auto it = token.globalMatch(line.text);
+		const auto length = std::max(qint64(1), qint64(line.text.size()));
+		const auto lineEnd = line.untilMs > line.timeMs
+			? std::min(next, line.untilMs) : next - 150;
+		const auto duration = std::clamp(lineEnd - line.timeMs, qint64(1), length * 85);
+		const auto metrics = QFontMetrics(font);
+		const auto space = metrics.horizontalAdvance(u' ');
+		auto x = 0;
+		auto row = 0;
+		auto page = 0;
+		_clipCaptionWords.clear();
+		while (it.hasNext()) {
+			const auto match = it.next();
+			const auto text = match.captured();
+			const auto width = metrics.horizontalAdvance(text);
+			if (x > 0 && x + width > limit) {
+				x = 0;
+				if (++row == 2) {
+					row = 0;
+					++page;
+				}
+			}
+			const auto timing = std::ranges::find_if(line.words, [&](const LyricWord &word) {
+				return word.from <= match.capturedStart() && match.capturedStart() < word.to;
+			});
+			const auto timed = timing != line.words.end() && timing->startMs >= line.timeMs;
+			auto start = timed ? timing->startMs : line.timeMs + duration * match.capturedStart() / length;
+			if (!_clipCaptionWords.empty()) start = std::max(start, _clipCaptionWords.back().start);
+			const auto end = timed && timing->endMs > start
+				? timing->endMs : std::max(start + 1, line.timeMs + duration * match.capturedEnd() / length);
+			_clipCaptionWords.push_back({ text, start, end, x, width, row, page });
+			x += width + space;
+		}
+	}
+
+	void paintClip(QPainter &p) {
+		static const auto perfEnabled = (qEnvironmentVariableIntValue("MOKAGRAM_CLIP_PERF") == 1);
+		auto perfTimer = QElapsedTimer();
+		if (perfEnabled) {
+			perfTimer.start();
+		}
+		const auto perfUs = [&] {
+			return perfEnabled ? (perfTimer.nsecsElapsed() / 1000) : qint64(0);
+		};
+		const auto area = _clipView->rect();
+		const auto radius = clipBackdropRadius();
+		const auto hq = PainterHighQualityEnabler(p);
+		const auto paintCorners = [&] {
+			paintBackgroundPart(p, QRect(0, 0, area.width(), radius), _clipView->pos());
+			const auto path = Ui::SquirclePath(QRectF(area).adjusted(0, 0, 0, radius),
+				radius, PlaybackCornerSmoothing());
+			p.setClipPath(path, Qt::IntersectClip);
+		};
+		const auto clip = activeClip();
+		const auto source = _clipSize;
+		const auto size = source.scaled(area.size(), Qt::KeepAspectRatio);
+		if (!clip || !clip->ready() || size.isEmpty()) {
+			paintCorners();
+			p.fillRect(area, _playbackColors.surface);
+			return;
+		}
+		// Combine the usual small enlargement with the decoder's YUV conversion.
+		// Cap the worker output on high-DPI screens to bound the frame buffers.
+		const auto limit = (source * 1.35).boundedTo(QSize(1920, 1080));
+		const auto pixels = source.scaled(
+			(size * style::DevicePixelRatio()).boundedTo(limit), Qt::KeepAspectRatio);
+		const auto frameStart = perfUs();
+		const auto info = clip->frameWithInfo({
+			.resize = pixels,
+			.outer = pixels,
+		});
+		const auto &frame = info.image;
+		const auto frameReady = perfUs();
+		const auto target = QRect(QPoint((area.width() - size.width()) / 2,
+			(area.height() - size.height()) / 2), size);
+		const auto newFrame = !frame.isNull() && (info.index < 0 || info.index != _clipPaintIndex);
+		// The last displayed frame may have arrived between palette samples.
+		// On pause, let the cache key check it even if the decoder index is unchanged.
+		if (newFrame || (!_isPlaying && !frame.isNull())) {
+			_clipPaintIndex = info.index;
+			updateClipBackdrop(frame);
+		}
+		const auto backdropReady = perfUs();
+		paintCorners();
+		const auto surface = _playbackColors.surface;
+		if (frame.isNull()) {
+			p.fillRect(area, surface);
+			return;
+		}
+		for (const auto &margin : QRegion(area).subtracted(target)) {
+			p.fillRect(margin, surface);
+		}
+		p.drawImage(target, frame);
+		const auto feather = std::min(style::ConvertScale(20), target.height() / 8);
+		if (feather > 0) {
+			const auto bottom = target.y() + target.height();
+			auto fade = QLinearGradient(0, bottom - feather, 0, bottom);
+			auto transparent = surface;
+			transparent.setAlpha(0);
+			fade.setColorAt(0., transparent);
+			auto middle = surface;
+			middle.setAlpha(96);
+			fade.setColorAt(.5, middle);
+			fade.setColorAt(1., surface);
+			p.fillRect(QRect(target.x(), bottom - feather, target.width(), feather), fade);
+		}
+		paintClipCaptions(p, target);
+		clip->markFrameShown();
+		if (perfEnabled) {
+			RecordClipPaintPerformance(crl::now(), newFrame, {
+				frameStart,
+				frameReady - frameStart,
+				backdropReady - frameReady,
+				perfUs() - backdropReady,
+			});
+		}
+	}
+
+	void cancelClipDownload() {
+		_clipLoading = false;
+		_clipToggle->setLoading(false);
+		if (const auto cancel = std::exchange(_cancelClipDownload, {})) {
+			cancel();
+		}
+	}
+
+	void leaveClip() {
+		cancelClipDownload();
+		_clipView->hide();
+		if (activeClip()) {
+			Media::Player::instance()->switchSongVideo(_clipFor, {});
+		}
+	}
+
+	[[nodiscard]] int clipMaxHeight() const {
+		const auto display = screen();
+		return display
+			? std::clamp(qRound(display->size().height() * devicePixelRatioF()),
+				1, kYouTubeMusicVideoMaxHeight)
+			: kYouTubeMusicVideoMaxHeight;
+	}
+
+	void prepareClip() {
+		const auto maxHeight = clipMaxHeight();
+		if (std::exchange(_clipDownloadHeight, maxHeight) != maxHeight) {
+			if (const auto cancel = std::exchange(_cancelClipDownload, {})) {
+				cancel();
+			}
+			_clipPreview = nullptr;
+			_clipPath.reset();
+		}
+		if (_clipPath || _cancelClipDownload) {
+			return;
+		}
+		_cancelClipDownload = DownloadYouTubeMusicVideo(_clipVideoId, maxHeight,
+			crl::guard(this, [=](YouTubeMusicVideo path) {
+				_cancelClipDownload = nullptr;
+				_clipPath = std::move(path);
+				if (_clipPath) {
+					const auto file = _clipPath;
+					_clipPreview = Media::Clip::MakeReader(*file, [=](Media::Clip::Notification) {
+						if (_tab == Tab::Now && !showingClip()) update(computeLayout().cover);
+						if (_clipPath == file && _clipPreview
+							&& _clipPreview->state() == Media::Clip::State::Error) {
+							// This destroys the reader and its callback.
+							_clipPreview.setBad();
+						}
+					});
+					update(computeLayout().cover);
+				}
+				if (!std::exchange(_clipLoading, false)) {
+					return;
+				}
+				_clipFailed = !_clipPath || !Media::Player::instance()->switchSongVideo(
+					_clipFor, _clipPath);
+				refresh();
+			}));
+	}
+
+	void toggleClip() {
+		if (_clipVideoId.isEmpty() || _closing || _tab != Tab::Now) {
+			return;
+		}
+		const auto player = Media::Player::instance();
+		_clipFailed = false;
+		if (activeClip()) {
+			player->switchSongVideo(_clipFor, {});
+		} else if (_clipLoading) {
+			cancelClipDownload();
+		} else if (_clipPath && _clipDownloadHeight == clipMaxHeight()) {
+			_clipFailed = !player->switchSongVideo(_clipFor, _clipPath);
+		} else {
+			_clipLoading = true;
+			prepareClip();
+		}
+		refresh();
+	}
+
+	void refreshClip(const Track &track, const AudioMsgId &current) {
+		const auto eligible = !track.id.isEmpty()
+			&& !track.title.isEmpty() && !track.artist.isEmpty() && current.audio();
+		const auto id = eligible ? AudioMsgId(current.audio(), current.contextId()) : AudioMsgId();
+		const auto changed = (_clipFor != id);
+		if (changed) {
+			cancelClipDownload();
+			_clipFor = id;
+			++_clipLookupGeneration;
+			_clipLookupStarted = false;
+			_clipVideoId.clear();
+			_clipPreview = nullptr;
+			_clipPath.reset();
+			_clipFailed = false;
+		}
+		const auto clip = activeClip();
+		const auto state = Media::Player::instance()->getState(AudioMsgId::Type::Song);
+		const auto stopped = Media::Player::IsStopped(state.state);
+		const auto active = clip && !stopped;
+		if (clip && clip->failed()) {
+			_clipFailed = true;
+			_clipPath.reset();
+		}
+		_clipToggle->setDisabled(stopped && !_clipLoading);
+		const auto clipSize = !active ? QSize() : clip->info().video.size;
+		const auto sizeChanged = std::exchange(_clipSize, clipSize) != clipSize;
+		const auto modeChanged = std::exchange(_clipActive, active) != active;
+		if (changed || modeChanged) {
+			_clipFrameKey = 0;
+			_clipPaintIndex = -1;
+			if (changed) {
+				_clipBarAccent = {};
+				_clipBackground = {};
+			}
+			_canvasPaletteNext = 0;
+			repaintBackdrop();
+		}
+		const auto label = PlaylistText(active ? "Аудио"
+			: _clipFailed ? "Клип недоступен"
+			: "Клип");
+		const auto labelChanged = label != _clipLabel;
+		if (labelChanged) {
+			_clipLabel = label;
+			_clipToggle->setText(rpl::single(label));
+			_clipToggle->setAccessibleName(_clipToggle->accessibilityName());
+			_clipToggle->setFullWidth(0);
+			_clipHeaderNaturalWidth = _clipToggle->width();
+		}
+		_clipToggle->setLoading(_clipLoading);
+		if (changed || labelChanged || modeChanged || (active && sizeChanged)) {
+			relayout();
+		}
+		if (modeChanged) {
+			updateMissingLyricsHint();
+		}
+		if (active && _tab == Tab::Now) {
+			_clipView->update();
+		}
+		if (!stopped && _clipFor && !std::exchange(_clipLookupStarted, true)) {
+			const auto generation = _clipLookupGeneration;
+			FindYouTubeMusicVideo(track, crl::guard(this, [=](QString videoId) {
+				if (_closing || generation != _clipLookupGeneration || videoId.isEmpty()) {
+					return;
+				}
+				_clipVideoId = std::move(videoId);
+				prepareClip();
+				relayout();
+			}));
 		}
 	}
 
 	void refresh() {
+		if (_closing) {
+			return;
+		}
+		const auto instance = Media::Player::instance();
+		const auto current = instance->current(AudioMsgId::Type::Song);
+		const auto state = instance->getState(AudioMsgId::Type::Song);
+		_refreshedSong = current;
+		_refreshedSongState = state.state;
 		_backdrop.refresh([=] { repaintBackdrop(); }, isVisible());
 		const auto track = PlayingTrack();
 		if (_canvasPaletteFor != track.id) {
@@ -12893,17 +20639,20 @@ private:
 			_canvasPaletteNext = 0;
 			_coverAccent = {};
 			_accent = {};
+			updateAmbientTimer();
 			repaintBackdrop();
 		}
-		if (_closing) {
-			return;
-		}
 		setPlaybackBarShown(!track.id.isEmpty());
+		refreshClip(track, current);
 		if (track.id.isEmpty()) {
+			if (_playbackArtworkFor && _tab == Tab::Search && !_searchChats && _searchField->text().trimmed().isEmpty()) {
+				scheduleTabRebuild();
+			}
 			if (!_lyricsFor.isEmpty()) {
 				_lyricsFor.clear();
 				_lyricsAudio = {};
 				++_lyricsRequest;
+				setClipCaptions({});
 				_view->setSyncProgress({});
 			}
 			_playbackArtworkFor = AudioMsgId();
@@ -12921,12 +20670,9 @@ private:
 			_spotifyCanvas = nullptr;
 			_canvas.refresh({}, {}, {}, false);
 			_upcomingCanvas.refresh({}, {}, {}, false);
+			_refreshedCanvasLoading = _canvas.loading();
 			return;
 		}
-		const auto instance = Media::Player::instance();
-		const auto current = instance->current(AudioMsgId::Type::Song);
-		const auto state = instance->getState(AudioMsgId::Type::Song);
-		const auto frequency = std::max<int64>(state.frequency, 1);
 		if (_playbackArtworkFor != current) {
 			_playbackArtworkFor = current;
 			_playbackArtworkLifetime.destroy();
@@ -12974,10 +20720,14 @@ private:
 					? cover.scaled(kMaxCoverSize, kMaxCoverSize,
 						Qt::KeepAspectRatio, Qt::SmoothTransformation)
 					: cover);
+			if (_tab == Tab::Search && !_searchChats && _searchField->text().trimmed().isEmpty()) {
+				scheduleTabRebuild();
+			}
 			_coverAccent = ComputeAccent(cover);
 			if (_canvasBackground.isNull()) _accent = _coverAccent;
+			updateAmbientTimer();
 			updateCoverTitleScroll();
-			if (_tab == Tab::Home) {
+			if (_tab == Tab::Home || _tab == Tab::Now) {
 				_playbackBar->update();
 			}
 			repaintBackdrop();
@@ -13035,32 +20785,8 @@ private:
 		_heartOwn = !track.id.isEmpty();
 		_heart->setVisible(_heartOwn);
 		_heart->setLiked(IsLiked(track.id));
-		_seek->setProgress(state.length > 0
-			? state.position / float64(state.length)
-			: 0.);
-		_seek->setDuration(state.length * 1000 / frequency);
-		const auto now = FormatSeekTime(state.position / frequency);
-		const auto total = FormatSeekTime(state.length / frequency);
-		const auto nowChanged = (_timeNow != now);
-		const auto totalChanged = (_timeTotal != total);
-		if (nowChanged || totalChanged) {
-			_timeNow = now;
-			_timeTotal = total;
-			const auto layout = computeLayout();
-			auto dirty = QRegion();
-			if (nowChanged) dirty += layout.timeNow;
-			if (totalChanged) dirty += layout.timeTotal;
-			if (_tab == Tab::Home) {
-				_playbackBar->update(dirty.translated(-_playbackBar->pos()));
-			} else {
-				update(dirty);
-			}
-		}
-		_view->setPosition(
-			state.position * 1000 / frequency,
-			playing && !state.waitingForData,
-			state.id.changeablePlaybackSpeed()
-				? Core::App().settings().audioPlaybackSpeed() : 1.);
+		_refreshedCanvasLoading = _canvas.loading();
+		refreshPosition(state, playing);
 		if (_queueFor != track.id) {
 			_queueFor = track.id;
 			refreshQueueViews();
@@ -13073,6 +20799,7 @@ private:
 			_lyricsProvider = provider;
 			_lyricsAudio = current;
 			const auto request = ++_lyricsRequest;
+			setClipCaptions({});
 			if (std::exchange(_lyricsMissing, false) && _tab == Tab::Now) {
 				relayout();
 				rebuildTab();
@@ -13086,6 +20813,7 @@ private:
 				crl::guard(this, [=](Lyrics lyrics) {
 					if (_lyricsRequest == request) {
 						_lyricsMissing = !lyrics.found || lyrics.lines.empty();
+						setClipCaptions(lyrics);
 						_view->setLyrics(std::move(lyrics));
 						if (_tab == Tab::Now) {
 							syncMissingLyricsQueue();
@@ -13101,6 +20829,59 @@ private:
 					}
 				}));
 		}
+	}
+
+
+	void refreshPosition(const Media::Player::TrackState &state, bool playing) {
+		const auto frequency = std::max<int64>(state.frequency, 1);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		auto timing = RustPlayerView::CompactPlayback{};
+		RustPlayerView::mokagram_player_seek_timing(
+			state.position, state.length, state.frequency, timing);
+		_seek->setProgress(timing.progress);
+		_seek->setDuration(timing.durationMs);
+#else
+		_seek->setProgress(state.length > 0
+			? state.position / float64(state.length)
+			: 0.);
+		_seek->setDuration(state.length * 1000 / frequency);
+#endif
+		const auto now = std::max<int64>(state.position / frequency, 0);
+		const auto total = std::max<int64>(state.length / frequency, 0);
+		const auto nowChanged = (_timeNowSeconds != now);
+		const auto totalChanged = (_timeTotalSeconds != total);
+		if (nowChanged || totalChanged) {
+			const auto layout = computeLayout();
+			auto dirty = QRegion();
+			if (nowChanged) {
+				_timeNowSeconds = now;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				_timeNow = PlayerTimeLabel(timing.position);
+#else
+				_timeNow = FormatSeekTime(now);
+#endif
+				dirty += layout.timeNow;
+			}
+			if (totalChanged) {
+				_timeTotalSeconds = total;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				_timeTotal = PlayerTimeLabel(timing.length);
+#else
+				_timeTotal = FormatSeekTime(total);
+#endif
+				dirty += layout.timeTotal;
+			}
+			if (_tab == Tab::Home) {
+				_playbackBar->update(dirty.translated(-_playbackBar->pos()));
+			} else {
+				update(dirty);
+			}
+		}
+		const auto position = state.position * 1000 / frequency;
+		const auto speed = state.id.changeablePlaybackSpeed()
+			? Core::App().settings().audioPlaybackSpeed() : 1.;
+		const auto advancing = playing && !state.waitingForData;
+		_view->setPosition(position, advancing, speed);
 	}
 
 	const not_null<Window::SessionController*> _controller;
@@ -13136,11 +20917,16 @@ private:
 	QColor _playbackBarAccent;
 	QColor _coverAccent;
 	bool _playbackBarIsNow = false;
+	bool _playbackBarIsVideo = false;
 	const not_null<Ui::RpWidget*> _playbackBar;
+	ListeningHeader *_listeningHeader = nullptr;
 	bool _hasPlaybackTrack = false;
 	PlayerSpring _barSlide{ [this] {
 		layoutPlaybackBar(computeLayout());
 		updateHomeArtistBar();
+		if (!_barSlide.animating()) {
+			updateCoverTitleScroll();
+		}
 	} };
 	const not_null<SeekBar*> _seek;
 	const not_null<RoundGlyph*> _heart;
@@ -13156,7 +20942,9 @@ private:
 	} };
 	Ui::RpWidget *_homeArtistBar = nullptr;
 	QGraphicsOpacityEffect *_tabScrollFade = nullptr;
-	std::tuple<QSize, int, QRect, int, int, int> _tabScrollFadeKey;
+	std::tuple<QSize, int, QRect, int, int, int, bool, QColor> _tabScrollFadeKey;
+	Ui::RpWidget *_homeBarFade = nullptr;
+	QImage _homeBarFadeImage;
 	QGraphicsOpacityEffect *_homeArtistBarOpacity = nullptr;
 	const not_null<RoundGlyph*> _filter;
 	base::unique_qptr<Ui::PopupMenu> _filterMenu;
@@ -13164,8 +20952,36 @@ private:
 	const not_null<VolumeControl*> _volume;
 	const not_null<Ui::RpWidget*> _tabTransition;
 	const not_null<Ui::RpWidget*> _coverOverlay;
+	const not_null<Ui::RpWidget*> _clipView;
+	const not_null<ClipHeaderButton*> _clipToggle;
+	AudioMsgId _clipFor;
+	uint64 _clipLookupGeneration = 0;
+	bool _clipLookupStarted = false;
+	QString _clipVideoId;
+	int _clipDownloadHeight = 0;
+	YouTubeMusicVideo _clipPath;
+	QSize _clipSize;
+	qint64 _clipFrameKey = 0;
+	int _clipPaintIndex = -1;
+	crl::time _clipFrameAt = 0;
+	QSize _clipRasterViewport;
+	QImage _clipBackdropRaster;
+	QColor _clipBarAccent;
+	std::array<QColor, 2> _clipSideColors;
+	QImage _clipBackground;
+	Media::Clip::ReaderPointer _clipPreview;
+	QString _clipLabel;
+	int _clipHeaderNaturalWidth = 0;
+	Fn<void()> _cancelClipDownload;
+	bool _clipLoading = false;
+	bool _clipActive = false;
+	bool _clipFailed = false;
 	Ui::PaddingWrap<Ui::VerticalLayout> *_tabContent = nullptr;
+	Ui::SlideWrap<LibraryToolbar> *_libraryToolbar = nullptr;
 	Ui::VerticalLayout *_tabList = nullptr;
+	Ui::ScrollArea *_playlistScroll = nullptr;
+	Ui::VerticalLayout *_playlistList = nullptr;
+	bool _playlistSplit = false;
 	QPointer<HomeAlbumHeader> _homeAlbumHeader;
 	std::array<NavItem*, int(Tab::Count)> _nav = {};
 	PlayerSpring _navSlide{ [this] { update(computeLayout().nav); } };
@@ -13201,11 +21017,18 @@ private:
 	SearchCategory _searchCategory = SearchCategory::All;
 	std::vector<CatalogItem> _catalogItems;
 	int _searchReturnScroll = 0;
-	bool _homeBackToSearch = false;
 	QTimer _searchTimer;
 	std::unique_ptr<ChatMusicSearch> _chatSearch;
+	MusicTrackList *_chatSearchRows = nullptr;
+	Ui::RoundButton *_chatSearchMore = nullptr;
+	std::shared_ptr<std::vector<Track>> _chatSearchPlayable;
 	std::vector<Track> _searchTracks;
 	QString _searchStatus;
+	QString _completedQuery;
+	std::unique_ptr<ChatMusicSearch> _recentChatLookup;
+	std::vector<PeerId> _recentMusicChats;
+	QString _recentChatStatus;
+	bool _recentChatFailed = false;
 	int _searchGen = 0;
 	bool _searchChats = false;
 	bool _lyricsMissing = false;
@@ -13244,8 +21067,13 @@ private:
 	std::vector<Track> _homeArtistYouTubeTracks;
 	bool _homeArtistYouTubeDeferred = false;
 	bool _homeArtistYouTubeLoading = false;
-	int _homeArtistVisibleTracks = kArtistTrackPageSize;
+	bool _homeArtistTracksExpanded = false;
 	std::vector<Album> _homeArtistAlbums;
+	std::vector<Album> _artistAppearances;
+	std::vector<Album> _artistPlaylists;
+	std::vector<Track> _artistMatches;
+	std::set<QString> _artistLookups;
+	QStringList _artistLinks;
 	QString _homeArtistBannerUrl;
 	DiscographyFilter _discographyFilter = DiscographyFilter::All;
 	std::shared_ptr<int> _discographyOffset = std::make_shared<int>(0);
@@ -13266,26 +21094,24 @@ private:
 	QString _homeReleaseArtistAvatar;
 	QTimer _homeMoreRetryTimer;
 	int _homeSection = 0;
+	bool _waveRequested = false;
+	rpl::variable<std::vector<DocumentData*>> _waveMascots;
+	Ui::VerticalLayout *_homeRecentSection = nullptr;
+	bool _homeRecentRefreshPending = false;
 	int _homeFeedScroll = 0;
-	int _homeAlbumReturnScroll = 0;
-	int _homeArtistFeedScroll = 0;
+	RustPlayerView::HomeNavigation _homeNavigation = {};
 	int _homeAlbumGeneration = 0;
-	int _homeMoreFailures = 0;
-	bool _homeAlbumOpen = false;
-	bool _homeArtistOpen = false;
+	RustPlayerView::HomePagination _homePagination = {};
 	bool _homeArtistLikesOpen = false;
-	bool _homeReturnToArtist = false;
-	bool _homeAlbumIsTrack = false;
 	bool _homeAlbumLoading = false;
-	bool _homeMoreLoading = false;
-	bool _homeMoreCheckQueued = false;
 	bool _rebuildingTab = false;
+	bool _switchingTab = false;
+	bool _navigationQueued = false;
+	std::optional<std::pair<Tab, bool>> _pendingTab;
 	bool _tabRebuildPending = false;
 	bool _homeLoading = false;
 	bool _homeLoaded = false;
-	bool _homeSoundCloudLoading = false;
-	bool _homeSoundCloudLoaded = false;
-	int _homeSoundCloudGeneration = 0;
+	RustPlayerView::HomeDiscover _homeDiscover = {};
 	std::unique_ptr<ChatMusicSearch> _context;
 	PeerId _contextPeer;
 	QString _queueFor;
@@ -13315,16 +21141,20 @@ private:
 	double _backgroundBass = 0.;
 	double _backgroundPulse = 0.;
 	crl::time _animatedBackdropFrame = -1;
-	[[nodiscard]] bool animatesBackdrop() const {
+	[[nodiscard]] bool dynamicBackdropEnabled() const {
 		return _isPlaying && _tab == Tab::Now && !anim::Disabled()
 			&& Mokagram::Settings::Bool(u"player.dynamic_background"_q);
+	}
+	[[nodiscard]] bool animatesBackdrop() const {
+		return dynamicBackdropEnabled()
+			&& (hasClipPalette() || _accent.isValid() || (!_canvasBackground.isNull() && _canvasAccentTo.isValid()));
 	}
 	void updateAmbientTimer() {
 		const auto active = !_closing && isVisible()
 			&& QGuiApplication::applicationState() == Qt::ApplicationActive
 			&& !PowerSaving::On(PowerSaving::kAnimations);
 		const auto homePulse = active && _isPlaying && !anim::Disabled()
-			&& _tab == Tab::Home && _homeAlbumOpen && _homeSideGlow.alpha()
+			&& _tab == Tab::Home && homeDetailOpen() && _homeSideGlow.alpha()
 			&& HomeSideGlowWidth(width(), _tabScroll->geometry())
 				> style::ConvertScale(kHomeSideGlowMin)
 			&& Mokagram::Settings::Bool(u"player.cover_colors"_q)
@@ -13334,9 +21164,15 @@ private:
 			_backgroundBass = _backgroundPulse = 0.;
 			repaintHomeSideGlow();
 		}
+		const auto usesSpectrum = active && (animatesBackdrop() || homePulse);
+		if (usesSpectrum && !_songVisualizer) {
+			_songVisualizer = Media::Audio::SubscribeToSongVisualizer();
+		} else if (!usesSpectrum) {
+			_songVisualizer.destroy();
+		}
 		const auto wave = _seek->waveAnimating();
-		const auto needed = active && (animatesBackdrop() || homePulse || wave);
-		const auto interval = (wave || homePulse) ? kSeekFrameInterval : kBackdropFrameInterval;
+		const auto needed = usesSpectrum || (active && wave);
+		const auto interval = (wave || homePulse || showingClip()) ? kSeekFrameInterval : kBackdropFrameInterval;
 		if (needed && (!_ambientTimer.isActive() || _ambientTimer.interval() != interval)) {
 			_ambientAt = crl::now();
 			_ambientTimer.start(interval);
@@ -13346,25 +21182,28 @@ private:
 	}
 	bool _homeSideGlowPulsing = false;
 	QTimer _ambientTimer;
+	rpl::lifetime _songVisualizer;
 	crl::time _ambientAt = 0;
 	Media::Clip::ReaderPointer _motionCover;
 	Media::Clip::ReaderPointer _playlistsSticker;
-	base::unique_qptr<StickerHint> _searchEmptySticker;
 	base::unique_qptr<StickerHint> _missingLyricsSticker;
 	HintStickerMenu _stickerHintMenu;
 	Media::Clip::ReaderPointer _spotifyCanvas;
 	QString _motionFor;
 	Fn<void()> _cancelMotion;
 	QColor _accent;
+	rpl::lifetime _coveredContent;
 	PlayerSpring _fade{ [this] {
 		if (_fade.animating()) {
-			static_cast<QGraphicsOpacityEffect*>(graphicsEffect())
-				->setOpacity(_fade.unitValue(_closing ? 0. : 1.));
+			if (const auto effect = qobject_cast<QGraphicsOpacityEffect*>(graphicsEffect())) {
+				effect->setOpacity(_fade.unitValue(_closing ? 0. : 1.));
+			}
 		} else if (_closing) {
 			hide();
 			deleteLater();
 		} else {
 			setGraphicsEffect(nullptr);
+			updateCoveredContent();
 		}
 	} };
 	PlayerSpring _playAnim{ [this] { update(computeLayout().cover); } };
@@ -13375,20 +21214,42 @@ private:
 		update();
 		_playbackBar->update();
 		_queuePanel->update();
-		if (!_plainAnim.animating()) updateCoverTitleScroll();
+		if (!_plainAnim.animating()) {
+			if (_tab == Tab::Home) updateHomeArtistBar();
+			updateCoverTitleScroll();
+		}
 	} };
 	PlayerSpring _infoFade{ [this] {
+		// Now Playing fades the artwork and its captions together. Its bar
+		// shows the new title immediately and has no separate thumbnail.
+		if (_tab == Tab::Now && !_coverMorph.animating() && !_plainAnim.animating()) {
+			const auto layout = computeLayout();
+			if (!layout.cover.isEmpty()) {
+				update(layout.cover.united(expandedCoverRect(layout).toAlignedRect()));
+			}
+			return;
+		}
 		update();
 		_playbackBar->update();
 		_coverOverlay->update();
 	} };
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	mutable PlayerSurfaceRaster _barSurfaceRaster;
+	mutable PlayerSurfaceRaster _barCoverRaster;
+	PlayerSurfaceRaster _fullscreenCoverRaster;
+#endif
 	QPixmap _cover;
+	AudioMsgId _refreshedSong;
+	Media::Player::State _refreshedSongState = Media::Player::State::Stopped;
+	bool _refreshedCanvasLoading = false;
 	AudioMsgId _playbackArtworkFor;
 	std::shared_ptr<Data::DocumentMedia> _playbackArtworkMedia;
 	rpl::lifetime _playbackArtworkLifetime;
 	mutable std::array<MovingTitlePath, 2> _titlePaths;
-	QTimer _coverTitleTimer;
+	std::array<QRect, 2> _titleRects;
+	Ui::Animations::Basic _coverTitleAnimation{ [this] { repaintMovingTitles(); } };
 	std::array<crl::time, 2> _titleElapsed = {};
+	mutable std::array<double, 2> _titleResumeAt = {};
 	crl::time _titleTickAt = 0;
 	bool _coverTitleMoves = false;
 	bool _barTitleMoves = false;
@@ -13398,8 +21259,23 @@ private:
 	QString _artist;
 	QString _wasTitle;
 	QString _wasArtist;
+	int64 _timeNowSeconds = 0;
+	int64 _timeTotalSeconds = 0;
 	QString _timeNow = u"0:00"_q;
 	QString _timeTotal = u"0:00"_q;
+	std::vector<LyricLine> _clipCaptionLines;
+	int _clipCaptionIndex = -1;
+	struct ClipCaptionWord {
+		QString text;
+		qint64 start = 0;
+		qint64 end = 0;
+		int x = 0;
+		int width = 0;
+		int row = 0;
+		int page = 0;
+	};
+	std::vector<ClipCaptionWord> _clipCaptionWords;
+	int _clipCaptionWidth = 0;
 	QString _lyricsFor;
 	int _lyricsProvider = 0;
 	AudioMsgId _lyricsAudio;
@@ -13478,7 +21354,8 @@ bool ToggleTrackLike(
 
 void ShowFullscreenPlayerAt(
 		not_null<Window::SessionController*> controller,
-		bool openHome) {
+		bool openHome,
+		bool forceNow = false) {
 	BindController(controller);
 	auto &instance = FullscreenInstance();
 	if (instance && !instance->canReuse(controller)) {
@@ -13495,6 +21372,8 @@ void ShowFullscreenPlayerAt(
 	if (instance) {
 		if (openHome) {
 			instance->showHome();
+		} else if (forceNow) {
+			instance->showNow();
 		}
 		instance->show();
 		instance->raise();
@@ -13514,8 +21393,72 @@ void ShowFullscreenPlayer(not_null<Window::SessionController*> controller) {
 	ShowFullscreenPlayerAt(controller, false);
 }
 
+void PlayTyankaHikkaFullscreen(not_null<Window::SessionController*> controller) {
+	const auto id = u"2413072539"_q;
+	BindController(controller);
+	if (PlayingTrack().id == id) {
+		ShowFullscreenPlayerAt(controller, false, true);
+		return;
+	}
+	static auto opening = rpl::lifetime();
+	opening.destroy();
+	Media::Player::instance()->trackChanged(
+	) | rpl::filter([id](AudioMsgId::Type type) {
+		return type == AudioMsgId::Type::Song && PlayingTrack().id == id;
+	}) | rpl::take(1) | rpl::on_next([
+		weak = base::make_weak(controller.get())
+	](AudioMsgId::Type) {
+		if (const auto strong = weak.get()) {
+			ShowFullscreenPlayerAt(strong, false, true);
+		}
+	}, opening);
+	PlayAll({ Track{
+		.id = id,
+		.title = u"тянка хикка - АХЕГАО (prod. Aki)"_q,
+		.artist = u"tyankahikka"_q,
+		.permalink = u"https://soundcloud.com/tyankahikka/ahegao"_q,
+	} });
+}
+
 void ShowFullscreenPlayerHome(not_null<Window::SessionController*> controller) {
 	ShowFullscreenPlayerAt(controller, true);
+}
+
+bool OpenArtistLink(
+		not_null<Window::SessionController*> controller,
+		const QString &target) {
+	const auto open = [weak = base::make_weak(controller.get())](ArtistInfo artist) {
+		const auto window = weak.get();
+		if (!window) return;
+		if (artist.name.trimmed().isEmpty()) {
+			window->showToast(PlaylistText("Не удалось открыть карточку исполнителя."));
+			return;
+		}
+		ShowFullscreenPlayerAt(window, true);
+		FullscreenInstance()->showLinkedArtist(std::move(artist));
+	};
+	// Earlier versions shared just the decimal SoundCloud ID.
+	const auto soundCloud = target.startsWith(u"sc"_q) ? target.mid(2) : target;
+	const auto id = soundCloud.toULongLong();
+	if (id && QString::number(id) == soundCloud) {
+		LoadArtistInfo(soundCloud, open);
+		return true;
+	}
+	const auto youtube = target.startsWith(u"yt_"_q);
+	if (!youtube && !target.startsWith(u"name_"_q)) return false;
+	const auto hex = target.mid(youtube ? 3 : 5).toLatin1();
+	if (hex.isEmpty() || hex.size() > 2048) return false;
+	const auto decoded = QString::fromUtf8(QByteArray::fromHex(hex));
+	if (decoded.toUtf8().toHex() != hex) return false;
+	if (youtube) {
+		LoadYouTubeMusicArtistInfo(u"yt:"_q + decoded, open);
+	} else {
+		if (decoded.trimmed().isEmpty() || std::ranges::any_of(decoded, [](QChar ch) {
+			return ch.category() == QChar::Other_Control;
+		})) return false;
+		open(ArtistInfo{ .name = decoded });
+	}
+	return true;
 }
 
 void Presence::OpenTrack(
@@ -13606,22 +21549,33 @@ bool UsesQueue(const AudioMsgId &id) {
 }
 
 bool NextAvailable() {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+	return QueuePolicy::mokagram_queue_next_available(
+		QueuePolicyState(QueueState()),
+		QueuePolicyStreamEnabled);
+#else
 	const auto &queue = QueueState();
 	const auto &settings = Core::App().settings();
 	return !queue.tracks.empty()
 		&& (queue.index + 1 < int(queue.tracks.size())
 			|| (queue.radio && !queue.radio->exhausted)
-			|| (!queue.radio && ((queue.stream && StreamEnabled())
+			|| (!queue.radio && ((queue.isStream() && StreamEnabled())
 				|| settings.playerRepeatMode() == Media::RepeatMode::All
 				|| settings.playerOrderMode() == Media::OrderMode::Shuffle)));
+#endif
 }
 
 bool PreviousAvailable() {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+	return QueuePolicy::mokagram_queue_previous_available(
+		QueuePolicyState(QueueState()));
+#else
 	const auto &queue = QueueState();
 	return !queue.tracks.empty()
 		&& (queue.index > 0
 			|| (!queue.radio && Core::App().settings().playerRepeatMode()
 				== Media::RepeatMode::All));
+#endif
 }
 
 [[nodiscard]] bool FeedbackAllowed() {
@@ -13638,10 +21592,9 @@ void MoreLikeThis() {
 	}
 	auto &queue = QueueState();
 	BoostTrack(queue.current);
-	if (queue.stream && StreamEnabled()) {
+	if (queue.isStream() && StreamEnabled()) {
 		DropUpcoming([](const Track &) { return true; }, queue.index + 1, true);
-		++queue.streamEpoch;
-		queue.refilling = false;
+		queue.invalidateStream();
 		RefillStream();
 	}
 	if (const auto controller = queue.controller.get()) {
@@ -13670,14 +21623,21 @@ void DislikeArtist() {
 
 void Step(int delta) {
 	auto &queue = QueueState();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+	ApplyQueueAdvance(queue, QueuePolicy::mokagram_queue_step(
+		QueuePolicyState(queue),
+		delta,
+		QueuePolicyStreamEnabled,
+		QueuePolicyRandomIndex));
+#else
 	const auto count = int(queue.tracks.size());
 	if (!count) {
 		return;
 	}
 	auto target = queue.index + delta;
-	if (delta > 0 && (queue.radio || (queue.stream && StreamEnabled()))) {
+	if (delta > 0 && (queue.radio || (queue.isStream() && StreamEnabled()))) {
 		if (target >= count) {
-			queue.waiting = true;
+			queue.waitForRefill(false);
 			RefillStream();
 			return;
 		}
@@ -13698,6 +21658,7 @@ void Step(int delta) {
 		target = count - 1;
 	}
 	PlayIndex(target);
+#endif
 }
 
 rpl::producer<> QueueChanges() {
@@ -14330,7 +22291,8 @@ void TogetherJoinBox(not_null<Window::SessionController*> controller) {
 
 void AddTogetherActions(
 		not_null<Ui::PopupMenu*> menu,
-		not_null<Window::SessionController*> controller) {
+		not_null<Window::SessionController*> controller,
+		bool compact = false) {
 	if (!kShowTogetherInPlayer) {
 		return;
 	}
@@ -14338,7 +22300,7 @@ void AddTogetherActions(
 		menu->addSeparator();
 	}
 	const auto add = [&](const QString &text, Fn<void()> callback, const style::icon *icon) {
-		menu->addAction(text, std::move(callback), icon);
+		AddMusicPopupAction(menu, text, std::move(callback), icon, compact);
 	};
 	if (TogetherActive()) {
 		const auto code = TogetherState().code;
@@ -14382,11 +22344,12 @@ void AddTogetherActions(
 	}, &st::menuIconProfile);
 }
 
-void ShowCurrentTrackMenu(
+static void ShowCurrentTrackMenuImpl(
 		not_null<Window::SessionController*> controller,
 		QPoint globalPosition,
 		QWidget *parent,
-		bool islandMenu) {
+		bool islandMenu,
+		bool compact) {
 	BindController(controller);
 	const auto track = PlayingTrack();
 	QueueState().controller = base::make_weak(controller);
@@ -14394,6 +22357,11 @@ void ShowCurrentTrackMenu(
 	menu = base::make_unique_q<Ui::PopupMenu>(
 		parent ? parent : controller->widget().get(),
 		st::popupMenuWithIcons);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (compact) {
+		menu->setBehavior(&CompactPopupBehavior());
+	}
+#endif
 	if (islandMenu) {
 		if (!track.id.isEmpty() && CanForwardTrack(track)) {
 			menu->addAction(QString::fromUtf8(Mokagram::Lang::Tr("Переслать")), [=] {
@@ -14406,45 +22374,68 @@ void ShowCurrentTrackMenu(
 		menu->popup(globalPosition);
 		return;
 	}
-	if (track.id.isEmpty()) {
+	if (track.id.isEmpty() && !compact) {
 		AddTogetherActions(menu.get(), controller);
 		menu->popup(globalPosition);
 		return;
 	}
 	const auto add = [&](const QString &text, Fn<void()> callback, const style::icon *icon) {
-		menu->addAction(text, std::move(callback), icon);
+		AddMusicPopupAction(menu.get(), text, std::move(callback), icon, compact);
 	};
-	AddRadioAction(menu.get(), controller, track);
-	AddToPlaylistMenu(menu.get(), controller, track);
 	const auto instance = Media::Player::instance();
 	const auto showPause = Media::Player::ShowPauseIcon(
 		instance->getState(AudioMsgId::Type::Song).state);
-	add(QString::fromUtf8(Mokagram::Lang::Tr("Пауза / играть")), [=] {
-		instance->playPause(AudioMsgId::Type::Song);
-	}, showPause ? &st::windowTaskbarThumbPause : &st::windowTaskbarThumbPlay);
+	const auto addPlayPause = [&] {
+		add(QString::fromUtf8(Mokagram::Lang::Tr("Пауза / играть")), [=] {
+			instance->playPause(AudioMsgId::Type::Song);
+		}, showPause ? &st::windowTaskbarThumbPause : &st::windowTaskbarThumbPlay);
+	};
 	const auto audioId = instance->current(AudioMsgId::Type::Song);
-	if (audioId.changeablePlaybackSpeed()) {
+	const auto addSpeed = [&] {
 		const auto currentSpeed = Core::App().settings().audioPlaybackSpeed();
 		const auto speedText = [](double rate) {
 			return QLocale().toString(rate, 'g', 3) + u"×"_q;
 		};
-		auto submenu = std::make_unique<Ui::PopupMenu>(menu.get(), st::popupMenuWithIcons);
-		for (const auto rate : { 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2. }) {
-			const auto selected = std::abs(rate - currentSpeed) < 0.001;
-			const auto action = submenu->addAction(speedText(rate), [=] {
+		const auto title = PlaylistText("Скорость воспроизведения") + u" · "_q + speedText(currentSpeed);
+		auto owned = std::unique_ptr<Ui::PopupMenu>();
+		const auto submenu = [&]() -> not_null<Ui::PopupMenu*> {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (compact) {
+				return AddCompactPopupSubmenu(menu.get(), title, &st::menuIconTimer);
+			}
+#endif
+			owned = std::make_unique<Ui::PopupMenu>(menu.get(), st::popupMenuWithIcons);
+			return owned.get();
+		}();
+		const auto addRate = [&](double rate, bool selected) {
+			const auto action = AddMusicPopupAction(submenu, speedText(rate), [=] {
 				Core::App().settings().setAudioPlaybackSpeed(rate);
 				Core::App().saveSettingsDelayed();
 				instance->updatePlaybackSpeed();
-			}, selected ? &st::mediaPlayerMenuCheck : nullptr);
+			}, selected ? &st::mediaPlayerMenuCheck : nullptr, compact);
 			action->setCheckable(true);
 			action->setChecked(selected);
+		};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (compact) {
+			RustPlayerView::CompactSpeedChoice choices[7] = {};
+			RustPlayerView::mokagram_compact_menu_speeds(currentSpeed, choices);
+			for (const auto &choice : choices) {
+				addRate(choice.rate, choice.selected);
+			}
+		} else
+#endif
+		{
+			for (const auto rate : { 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2. }) {
+				addRate(rate, std::abs(rate - currentSpeed) < 0.001);
+			}
 		}
 		if (Media::Audio::SupportsMusicPitchWithSpeed()) {
 			const auto key = u"player.pitch_with_speed"_q;
 			const auto enabled = Mokagram::Settings::Bool(key);
 			submenu->addSeparator();
-			const auto action = submenu->addAction(
-				QString::fromUtf8(Mokagram::Lang::Tr("Менять высоту тона")), [=] {
+			const auto action = AddMusicPopupAction(submenu,
+				PlaylistText("Менять высоту тона"), [=] {
 					Mokagram::Settings::SetBool(key, !Mokagram::Settings::Bool(key));
 					const auto type = AudioMsgId::Type::Song;
 					const auto state = instance->getState(type);
@@ -14461,23 +22452,19 @@ void ShowCurrentTrackMenu(
 					} else {
 						instance->finishSeeking(type, progress);
 					}
-				}, enabled ? &st::mediaPlayerMenuCheck : &st::menuIconSoundSelect);
+				}, enabled ? &st::mediaPlayerMenuCheck : &st::menuIconSoundSelect, compact);
 			action->setCheckable(true);
 			action->setChecked(enabled);
 		}
-		menu->addAction(
-			QString::fromUtf8(Mokagram::Lang::Tr("Скорость воспроизведения"))
-				+ u" · "_q + speedText(currentSpeed),
-			std::move(submenu),
-			&st::menuIconTimer);
-	}
-	if (const auto document = audioId.audio()) {
-		auto info = std::make_unique<Ui::PopupMenu>(menu.get(), st::popupMenuWithIcons);
+		if (owned) {
+			menu->addAction(title, std::move(owned), &st::menuIconTimer);
+		}
+	};
+	const auto addRecording = [&](DocumentData *document) {
+		auto entries = std::vector<std::pair<QString, QString>>();
 		const auto addInfo = [&](const char *label, const QString &value) {
 			if (!value.isEmpty()) {
-				info->addAction(
-					QString::fromUtf8(Mokagram::Lang::Tr(label)) + u" · "_q + value,
-					[=] { QGuiApplication::clipboard()->setText(value); });
+				entries.emplace_back(PlaylistText(label) + u" · "_q + value, value);
 			}
 		};
 		const auto format = QFileInfo(document->filename()).suffix().toUpper();
@@ -14494,12 +22481,80 @@ void ShowCurrentTrackMenu(
 					QString::fromUtf8(Mokagram::Lang::Tr("%1 кбит/с")).arg(bitrate));
 			}
 		}
-		if (!info->empty()) {
-			menu->addAction(
-				QString::fromUtf8(Mokagram::Lang::Tr("Сведения о записи")),
-				std::move(info),
-				&st::menuIconInfo);
+		if (entries.empty()) {
+			return;
 		}
+		const auto title = PlaylistText("Сведения о записи");
+		auto owned = std::unique_ptr<Ui::PopupMenu>();
+		const auto info = [&]() -> not_null<Ui::PopupMenu*> {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (compact) {
+				return AddCompactPopupSubmenu(menu.get(), title, &st::menuIconInfo);
+			}
+#endif
+			owned = std::make_unique<Ui::PopupMenu>(menu.get(), st::popupMenuWithIcons);
+			return owned.get();
+		}();
+		for (const auto &[label, value] : entries) {
+			AddMusicPopupAction(info, label, [value = value] {
+				QGuiApplication::clipboard()->setText(value);
+			}, nullptr, compact);
+		}
+		if (owned) {
+			menu->addAction(title, std::move(owned), &st::menuIconInfo);
+		}
+	};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (compact) {
+		const auto hasTrack = !track.id.isEmpty();
+		const auto queued = hasTrack && UsesQueue(audioId);
+		const auto document = audioId.audio();
+		AppendCompactMenu(false, {
+			.hasTrack = hasTrack,
+			.telegram = hasTrack && IsTelegramTrack(track),
+			.forward = hasTrack && CanForwardTrack(track),
+			.hasMessage = hasTrack && bool(TrackMessage(track)),
+			.canChangeSpeed = hasTrack && audioId.changeablePlaybackSpeed(),
+			.hasRecording = document != nullptr,
+			.previous = queued && PreviousAvailable(),
+			.next = queued && NextAvailable(),
+		}, [&](CompactMenuItem item) {
+			if (AppendCompactTrackMenuItem(menu.get(), controller, track, parent, item)) {
+				return;
+			}
+			switch (item) {
+			case CompactMenuItem::PlayPause: addPlayPause(); break;
+			case CompactMenuItem::Speed: addSpeed(); break;
+			case CompactMenuItem::Recording: addRecording(document); break;
+			case CompactMenuItem::Previous:
+				add(PlaylistText("Предыдущий"), [] { Step(-1); }, &st::menuIconAbove);
+				break;
+			case CompactMenuItem::Next:
+				add(PlaylistText("Следующий"), [] { Step(1); }, &st::menuIconBelow);
+				break;
+			case CompactMenuItem::Separator: menu->addSeparator(); break;
+			case CompactMenuItem::Search:
+				add(PlaylistText("Поиск музыки"), [=] { ShowMusicBox(controller); }, &st::menuIconSearch);
+				break;
+			case CompactMenuItem::Queue:
+				add(PlaylistText("Очередь"), [=] { ShowPlayerBox(controller); }, &st::menuIconChats);
+				break;
+			case CompactMenuItem::Together: AddTogetherActions(menu.get(), controller, true); break;
+			default: break;
+			}
+		});
+		menu->popup(globalPosition);
+		return;
+	}
+#endif
+	AddRadioAction(menu.get(), controller, track);
+	AddToPlaylistMenu(menu.get(), controller, track);
+	addPlayPause();
+	if (audioId.changeablePlaybackSpeed()) {
+		addSpeed();
+	}
+	if (const auto document = audioId.audio()) {
+		addRecording(document);
 	}
 	if (UsesQueue(instance->current(AudioMsgId::Type::Song))
 		&& PreviousAvailable()) {
@@ -14543,446 +22598,1165 @@ void ShowCurrentTrackMenu(
 	menu->popup(globalPosition);
 }
 
-void ShowPlayerBox(not_null<Window::SessionController*> controller) {
-	BindController(controller);
-	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
-		Mokagram::Plugins::RoundedWindow(box);
-		const auto content = box->verticalLayout();
-		content->setFocusPolicy(Qt::TabFocus);
-		const auto instance = Media::Player::instance();
-		content->events(
-		) | rpl::filter([](not_null<QEvent*> e) {
-			if (e->type() == QEvent::KeyPress) {
-				const auto key = static_cast<QKeyEvent*>(e.get());
-				return key->key() == Qt::Key_Menu
-					|| (key->key() == Qt::Key_F10
-						&& key->modifiers() == Qt::ShiftModifier);
-			}
-			return e->type() == QEvent::ContextMenu;
-		}) | rpl::on_next([=](not_null<QEvent*> e) {
-			e->accept();
-			if (e->type() == QEvent::KeyPress) {
-				ShowCurrentTrackMenu(controller,
-					content->mapToGlobal(content->rect().center()));
+void ShowCurrentTrackMenu(
+		not_null<Window::SessionController*> controller,
+		QPoint globalPosition,
+		QWidget *parent,
+		bool islandMenu) {
+	ShowCurrentTrackMenuImpl(controller, globalPosition, parent, islandMenu, false);
+}
+
+namespace {
+
+using BuildPlayerPage = Fn<void(
+	not_null<Ui::VerticalLayout*>,
+	not_null<Ui::VerticalLayout*>,
+	Fn<void()>)>;
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+// The client text engine supplies glyphs and line breaks for the selected language.
+class CompactClassicHeaderButton final : public Ui::IconButton {
+public:
+	CompactClassicHeaderButton(QWidget *parent, bool close)
+	: Ui::IconButton(parent, HeaderStyle(close)) {
+	}
+
+protected:
+	void paintEvent(QPaintEvent *) override {
+		auto p = QPainter(this);
+		const auto &button = st();
+		paintRipple(p, button.rippleAreaPosition);
+		const auto opacity = iconOverOpacity();
+		const auto &over = button.iconOver.empty() ? button.icon : button.iconOver;
+		const auto &icon = (opacity == 1.) ? over : button.icon;
+		const auto position = QPoint((width() - icon.width()) / 2, (height() - icon.height()) / 2);
+		const auto paint = [&](const style::icon &asset) {
+			const auto ratio = devicePixelRatioF();
+			auto image = QImage(size() * ratio, QImage::Format_ARGB32_Premultiplied);
+			if (image.isNull()) {
 				return;
+			}
+			image.setDevicePixelRatio(ratio);
+			image.fill(Qt::transparent);
+			{
+				auto glyphs = QPainter(&image);
+				asset.paint(glyphs, position, width());
+			}
+			PaintViewBitmap(p, rect(), image, 0.);
+		};
+		paint(icon);
+		if (opacity > 0. && opacity < 1. && &over != &icon) {
+			p.setOpacity(opacity);
+			paint(over);
+		}
+	}
+
+private:
+	static const style::IconButton &HeaderStyle(bool close) {
+		const auto compact = [](style::IconButton button) {
+			const auto size = style::ConvertScale(Mokagram::Plugins::kMaterialHeaderButtonSize);
+			button.width = button.height = size;
+			button.iconPosition = QPoint(-1, -1);
+			button.rippleAreaPosition = QPoint();
+			button.rippleAreaSize = size;
+			return button;
+		};
+		static const auto closeButton = compact(st::boxTitleClose);
+		static const auto searchButton = compact(st::infoTopBarSearch);
+		return close ? closeButton : searchButton;
+	}
+};
+
+class CompactCaption final : public Ui::RpWidget {
+public:
+	CompactCaption(QWidget *parent, const QString &text, const style::FlatLabel &st)
+	: Ui::RpWidget(parent)
+	, _style(st)
+	, _text(st.minWidth ? st.minWidth : Ui::kQFixedMax) {
+		_text.setText(st.style, text, { TextParseMultiline, 0, 0, Qt::LayoutDirectionAuto });
+		setNaturalWidth(_text.maxWidth());
+		resizeToWidth(widthNoMargins(), true);
+	}
+
+	QMargins getMargins() const override {
+		return _style.margin;
+	}
+
+	QAccessible::Role accessibilityRole() override {
+		return QAccessible::Role::StaticText;
+	}
+
+	QString accessibilityName() override {
+		return _text.toString();
+	}
+
+protected:
+	int resizeGetHeight(int newWidth) override {
+		_textWidth = newWidth;
+		_textHeight = _text.countHeight(newWidth, false);
+		_mask = {};
+		return layout(newWidth + _style.margin.left() + _style.margin.right()).height;
+	}
+
+	void paintEvent(QPaintEvent *) override {
+		const auto ratio = devicePixelRatioF();
+		const auto pixels = size() * ratio;
+		const auto color = _style.textFg->c;
+		if (_mask.size() != pixels || _mask.devicePixelRatio() != ratio || _color != color) {
+			_mask = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+			if (_mask.isNull()) {
+				return;
+			}
+			_mask.setDevicePixelRatio(ratio);
+			_mask.fill(Qt::transparent);
+			_color = color;
+			const auto placement = layout(width());
+			auto glyphs = QPainter(&_mask);
+			glyphs.setPen(color);
+			_text.draw(glyphs, {
+				.position = { placement.textX, placement.textY },
+				.availableWidth = _textWidth ? _textWidth : widthNoMargins(),
+				.align = _style.align,
+				.clip = rect(),
+				.palette = &_style.palette,
+				.spoiler = Ui::Text::DefaultSpoilerCache(),
+				.now = crl::now(),
+				.elisionHeight = placement.elisionHeight,
+			});
+		}
+		auto p = QPainter(this);
+		PaintViewCover(p, rect(), _mask, 0.);
+	}
+
+private:
+	RustPlayerView::CompactCaptionLayout layout(int fullWidth) const {
+		const auto align = (_style.align & Qt::AlignLeft) ? 0
+			: (_style.align & Qt::AlignHCenter) ? 1 : 2;
+		auto result = RustPlayerView::CompactCaptionLayout{};
+		RustPlayerView::mokagram_compact_caption(
+			{ fullWidth, height() }, { _textWidth, _textHeight },
+			{ _textWidth && align == 2 ? _style.margin.right() : _style.margin.left(),
+				_style.margin.top() },
+			_style.maxHeight, _text.maxWidth(),
+			std::max(_style.style.lineHeight, _style.style.font->height),
+			std::uint8_t(align), result);
+		return result;
+	}
+
+	const style::FlatLabel &_style;
+	Ui::Text::String _text;
+	int _textWidth = 0;
+	int _textHeight = 0;
+	QImage _mask;
+	QColor _color;
+};
+#endif
+
+void BuildCompactPlayer(
+		not_null<Window::SessionController*> controller,
+		not_null<Ui::VerticalLayout*> headerLayout,
+		not_null<Ui::VerticalLayout*> content,
+		Fn<void()> closePlayer,
+		bool sidebar) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (sidebar) {
+		headerLayout->setProperty(kRustCompactPlayerViewProperty, true);
+		content->setProperty(kRustCompactPlayerViewProperty, true);
+	}
+#endif
+	content->setFocusPolicy(Qt::TabFocus);
+	const auto instance = Media::Player::instance();
+	content->events(
+	) | rpl::filter([=](not_null<QEvent*> e) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			return CompactContextActionFor(e) != RustPlayerView::CompactContextAction::Pass;
+		}
+#endif
+		if (e->type() == QEvent::KeyPress) {
+			const auto key = static_cast<QKeyEvent*>(e.get());
+			return key->key() == Qt::Key_Menu
+				|| (key->key() == Qt::Key_F10
+					&& key->modifiers() == Qt::ShiftModifier);
+		}
+		return e->type() == QEvent::ContextMenu;
+	}) | rpl::on_next([=](not_null<QEvent*> e) {
+		e->accept();
+		const auto menuPosition = [&] {
+			const auto center = [&] { return content->mapToGlobal(content->rect().center()); };
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (sidebar) {
+				return CompactContextActionFor(e) == RustPlayerView::CompactContextAction::Center
+					? center()
+					: static_cast<QContextMenuEvent*>(e.get())->globalPos();
+			}
+#endif
+			if (e->type() == QEvent::KeyPress) {
+				return center();
 			}
 			const auto event = static_cast<QContextMenuEvent*>(e.get());
-			ShowCurrentTrackMenu(controller,
-				event->reason() == QContextMenuEvent::Keyboard
-					? content->mapToGlobal(content->rect().center())
-					: event->globalPos());
-		}, box->lifetime());
+			return event->reason() == QContextMenuEvent::Keyboard ? center() : event->globalPos();
+		}();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		ShowCurrentTrackMenuImpl(controller, menuPosition, nullptr, false, sidebar);
+#else
+		ShowCurrentTrackMenu(controller, menuPosition);
+#endif
+	}, content->lifetime());
 
-		// Смена трека: старая обложка с названием плавно растворяется в новой.
-		struct InfoFade {
-			Ui::Animations::Simple animation;
-			QPixmap was;
-			QPixmap last;
-		};
-		const auto fade = box->lifetime().make_state<InfoFade>();
-		using namespace PlayerStyle;
-		const auto s = [](int value) { return style::ConvertScale(value); };
-		const auto pad = s(kSpace16);
-		const auto inset = s(kSpace24);
-		const auto actionSize = s(40);
+	// Смена трека: старая обложка с названием плавно растворяется в новой.
+	struct InfoFade {
+		Ui::Animations::Simple animation;
+		QPixmap was;
+		QPixmap last;
+		crl::time titleStarted = crl::now();
+		std::array<MovingTitlePath, 2> titlePaths;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		QImage squareCover;
+		qint64 coverKey = 0;
+#endif
+	};
+	const auto fade = content->lifetime().make_state<InfoFade>();
+	using namespace PlayerStyle;
+	const auto s = [](int value) { return style::ConvertScale(value); };
+	const auto pad = s(kSpace16);
+	const auto inset = sidebar ? pad : s(kSpace24);
+	const auto titleStyle = sidebar ? kCompactTitle : kTrackTitle;
+	const auto artistStyle = sidebar ? kCompactArtist : kTrackArtist;
 
-		const auto header = content->add(
-			object_ptr<Ui::RpWidget>(content),
-			QMargins(pad, pad, pad, 0));
-		header->resize(header->width(), s(40));
-		const auto close = Mokagram::Plugins::MakeHeaderButton(
-			header,
-			true,
-			[=] { box->closeBox(); });
-		const auto title = Ui::CreateChild<Ui::FlatLabel>(
-			header,
-			QString::fromUtf8(Mokagram::Lang::Tr("Сейчас играет")),
-			st::boxTitle);
-		const auto searchButton = Mokagram::Plugins::MakeHeaderButton(
-			header,
-			false,
-			[=] {
-				box->closeBox();
-				ShowMusicBox(controller);
+	const auto header = headerLayout->add(
+		object_ptr<Ui::RpWidget>(headerLayout),
+		QMargins(pad, pad, pad, 0));
+	header->resize(header->width(), s(40));
+	const auto makeHeaderButton = [=](bool close, Fn<void()> callback)
+			-> not_null<Ui::AbstractButton*> {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar && !Appearance::UseMaterial3()) {
+			const auto button = Ui::CreateChild<CompactClassicHeaderButton>(header, close);
+			button->setClickedCallback(std::move(callback));
+			return button;
+		}
+		if (sidebar) {
+			const auto button = Ui::CreateChild<Ui::AbstractButton>(header);
+			const auto side = Mokagram::Plugins::kMaterialHeaderButtonSize;
+			button->resize(side, side);
+			button->setPointerCursor(true);
+			button->setClickedCallback(std::move(callback));
+			button->paintOn([=](QPainter &p) {
+				using Icon = RustPlayerView::CompactIcon;
+				PaintViewSolid(p, button->rect(), st::windowBg->c, side / 2., true);
+				PaintCompactIcon(p, button->rect(), close ? Icon::Close : Icon::Search,
+					st::windowFg->c);
 			});
-		header->widthValue(
-		) | rpl::on_next([=](int width) {
-			close->move(0, (header->height() - close->height()) / 2);
-			title->move(
-				(width - title->width()) / 2,
-				(header->height() - title->height()) / 2);
-			searchButton->move(
-				width - searchButton->width(),
-				(header->height() - searchButton->height()) / 2);
-		}, header->lifetime());
+			return button;
+		}
+#endif
+		return Mokagram::Plugins::MakeHeaderButton(header, close, std::move(callback));
+	};
+	const auto close = makeHeaderButton(true, closePlayer);
+	const auto makeCaption = [=](
+			QWidget *parent, const char *label, const style::FlatLabel &st)
+			-> object_ptr<Ui::RpWidget> {
+		const auto text = QString::fromUtf8(Mokagram::Lang::Tr(label));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			return object_ptr<CompactCaption>(parent, text, st);
+		}
+#endif
+		return object_ptr<Ui::FlatLabel>(parent, text, st);
+	};
+	const auto title = makeCaption(header, "Сейчас играет", st::boxTitle).release();
+	const auto searchButton = makeHeaderButton(
+		false,
+		[=] {
+			if (!sidebar) {
+				closePlayer();
+			}
+			ShowMusicBox(controller);
+		});
+	const auto fullscreenButton = Ui::CreateChild<Ui::AbstractButton>(header);
+	fullscreenButton->resize(searchButton->size());
+	fullscreenButton->setPointerCursor(true);
+	fullscreenButton->setFocusPolicy(Qt::TabFocus);
+	const auto fullscreenLabel = tr::lng_shortcuts_media_fullscreen(tr::now);
+	fullscreenButton->setToolTip(fullscreenLabel);
+	fullscreenButton->setAccessibleName(fullscreenLabel);
+	fullscreenButton->paintOn([=](QPainter &p) {
+		auto hq = PainterHighQualityEnabler(p);
+		const auto background = fullscreenButton->isOver() ? st::windowBgOver : st::windowBg;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			PaintViewSolid(p, fullscreenButton->rect(), background->c,
+				fullscreenButton->height() / 2., true);
+			PaintCompactStyleIcon(p, fullscreenButton->rect(),
+				st::mediaviewFullScreenButton.icon, st::windowFg->c);
+			return;
+		} else
+#endif
+		{
+			p.setPen(Qt::NoPen);
+			p.setBrush(background);
+			p.drawEllipse(fullscreenButton->rect());
+		}
+		st::mediaviewFullScreenButton.icon.paintInCenter(
+			p, fullscreenButton->rect(), st::windowFg->c);
+	});
+	fullscreenButton->setClickedCallback([=] {
+		if (!sidebar) {
+			closePlayer();
+		}
+		const auto hasTrack = !PlayingTrack().id.isEmpty();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto openHome = sidebar
+			? RustPlayerView::mokagram_compact_action(
+				RustPlayerView::CompactCommand::Fullscreen, { .hasTrack = hasTrack })
+					== RustPlayerView::CompactAction::FullscreenHome
+			: !hasTrack;
+#else
+		const auto openHome = !hasTrack;
+#endif
+		if (openHome) {
+			ShowFullscreenPlayerHome(controller);
+		} else {
+			ShowFullscreenPlayer(controller);
+		}
+	});
+	header->widthValue(
+	) | rpl::on_next([=](int width) {
+		const auto buttonTop = (header->height() - close->height()) / 2;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			auto layout = RustPlayerView::CompactHeader{};
+			RustPlayerView::mokagram_compact_header(
+				{ width, header->height() }, ViewSize(close->size()),
+				ViewSize(searchButton->size()), ViewSize(fullscreenButton->size()),
+				s(kSpace4), s(kSpace8), layout);
+			close->move(ViewPoint(layout.close));
+			searchButton->move(ViewPoint(layout.search));
+			fullscreenButton->move(ViewPoint(layout.fullscreen));
+			title->resizeToNaturalWidth(layout.titleWidth);
+			title->move(0, (header->height() - title->height()) / 2);
+			return;
+		}
+#endif
+		close->move(sidebar ? width - close->width() : 0, buttonTop);
+		searchButton->move(
+			width - searchButton->width() - (sidebar ? close->width() + s(kSpace4) : 0),
+			(header->height() - searchButton->height()) / 2);
+		fullscreenButton->move(
+			searchButton->x() - s(kSpace4) - fullscreenButton->width(),
+			(header->height() - fullscreenButton->height()) / 2);
+		if (sidebar) {
+			title->resizeToNaturalWidth(std::max(fullscreenButton->x() - s(kSpace8), 0));
+		}
+		title->move(sidebar ? 0 : (width - title->width()) / 2,
+			(header->height() - title->height()) / 2);
+	}, header->lifetime());
 
-		// Обложка, название, исполнитель.
-		const auto info = content->add(
-			object_ptr<Ui::RpWidget>(content),
-			QMargins(0, s(kSpace8), 0, 0));
-		const auto coverRect = [=] {
-			const auto side = std::clamp(info->width() - 2 * inset, 0, s(240));
-			return QRect((info->width() - side) / 2, s(kSpace8), side, side);
-		};
-		const auto titleTop = [=] {
-			const auto cover = coverRect();
-			return cover.y() + cover.height() + inset;
-		};
-		const auto actionTop = [=] {
-			const auto textHeight = kTrackTitle.lineHeight() + s(kSpace2) + kTrackArtist.lineHeight();
-			return titleTop() + (textHeight - actionSize) / 2;
-		};
-		const auto metadataWidth = [=](const AudioMsgId &id) {
-			const auto actions = OwnsTrack(id) ? 4 : 2;
-			return std::max(info->width() - 2 * inset - actions * actionSize - s(kSpace8), 0);
-		};
-		info->widthValue(
-		) | rpl::on_next([=](int width) {
-			const auto bottom = titleTop() + kTrackTitle.lineHeight()
-				+ s(kSpace2) + kTrackArtist.lineHeight() + pad;
-			info->resize(width, std::max(bottom, coverRect().height()
-				+ st::mokagramMusicPlayerInfoTextHeight + s(kSpace12)));
-		}, info->lifetime());
-		const auto paintInfo = [=](QPainter &p) {
-			auto hq = PainterHighQualityEnabler(p);
-			const auto art = coverRect();
-			const auto current = instance->current(AudioMsgId::Type::Song);
-			const auto cover = CoverForPlayback(current);
+	// Обложка, название, исполнитель.
+	const auto info = content->add(
+		object_ptr<Ui::RpWidget>(content),
+		QMargins(0, s(kSpace8), 0, 0));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	const auto compactTrackLayout = [=](bool own = false, int artistWidth = 0) {
+		auto layout = RustPlayerView::CompactTrack{};
+		RustPlayerView::mokagram_compact_track(info->width(), {
+			pad, s(kSpace2), s(kSpace8), s(kSpace12), s(88), s(32),
+			titleStyle.lineHeight(), artistStyle.lineHeight(),
+		}, own, artistWidth, layout);
+		return layout;
+	};
+#endif
+	const auto coverRect = [=] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			return ViewRect(compactTrackLayout().cover);
+		}
+#endif
+		const auto side = std::clamp(info->width() / (sidebar ? 4 : 3),
+			0, s(sidebar ? 88 : 112));
+		return QRect(pad, s(kSpace8), side, side);
+	};
+	const auto textLeft = [=] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			return compactTrackLayout().title.x;
+		}
+#endif
+		return coverRect().right() + 1 + s(sidebar ? kSpace12 : kSpace16);
+	};
+	const auto titleTop = [=] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			return compactTrackLayout().title.y;
+		}
+#endif
+		return coverRect().top() + s(kSpace8);
+	};
+	const auto actionTop = [=] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			return compactTrackLayout().actions[0].y;
+		}
+#endif
+		return titleTop() + titleStyle.lineHeight() + artistStyle.lineHeight()
+			+ s(kSpace8);
+	};
+	const auto metadataWidth = [=] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			return compactTrackLayout().title.width;
+		}
+#endif
+		return std::max(info->width() - textLeft() - pad, 0);
+	};
+	const auto actionSize = [=] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			return compactTrackLayout().actions[0].width;
+		}
+#endif
+		return sidebar ? std::min(s(32), metadataWidth() / 4) : s(36);
+	};
+	info->widthValue(
+	) | rpl::on_next([=](int width) {
+		fade->animation.stop();
+		fade->was = fade->last = QPixmap();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			info->resize(width, compactTrackLayout().height);
+			return;
+		}
+#endif
+		info->resize(width, std::max(
+			coverRect().bottom() + 1,
+			actionTop() + actionSize()) + s(kSpace8));
+	}, info->lifetime());
+	const auto paintTrackText = [=](
+			QPainter &p, QRect rect, const QString &text, const QFont &font, int line) {
+		p.setFont(font);
+		if (!PlayerMotionEnabled()) {
+			DrawMusicLabel(info, p, rect, Qt::AlignLeft | Qt::AlignVCenter,
+				QFontMetrics(font).elidedText(text, Qt::ElideRight, rect.width()));
+			return;
+		}
+		const auto elapsed = crl::now() - fade->titleStarted;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (PlayerText::DrawScrollingLabel(p, rect, text, elapsed)) {
+			return;
+		}
+#endif
+		PaintMovingTitle(p, rect, text, font, elapsed,
+			info->devicePixelRatioF(), fade->titlePaths[line]);
+	};
+	const auto paintInfo = [=](QPainter &p) {
+		auto hq = PainterHighQualityEnabler(p);
+		const auto art = coverRect();
+		const auto current = instance->current(AudioMsgId::Type::Song);
+		const auto cover = CoverForPlayback(current);
+		const auto radius = MusicControlRadius(s(kSpace8));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			if (fade->coverKey != cover.cacheKey()) {
+				fade->coverKey = cover.cacheKey();
+				auto crop = RustPlayerView::Rect{};
+				RustPlayerView::mokagram_compact_cover_crop(ViewSize(cover.size()), crop);
+				fade->squareCover = cover.isNull() || ViewRect(crop) == cover.rect()
+					? cover
+					: cover.copy(ViewRect(crop));
+			}
+			PaintMusicCover(info, p, art, fade->squareCover, radius, st::windowBgOver->c);
+			if (cover.isNull()) {
+				PaintCompactStyleIcon(p, art, st::menuIconSoundOn);
+			}
+		} else
+#endif
+		if (!cover.isNull()) {
 			auto path = QPainterPath();
-			const auto radius = MusicControlRadius(8);
 			path.addRoundedRect(art, radius, radius);
-			if (!cover.isNull()) {
-				p.save();
-				p.setClipPath(path);
-				const auto crop = std::min(cover.width(), cover.height());
-				p.drawImage(art, cover, QRect(
-					(cover.width() - crop) / 2,
-					(cover.height() - crop) / 2,
-					crop,
-					crop));
-				p.restore();
-			} else {
-				p.setPen(Qt::NoPen);
-				p.setBrush(st::windowBgOver);
-				p.drawPath(path);
-				st::menuIconSoundOn.paintInCenter(p, art);
-			}
-			const auto track = PlayingTrack();
-			const auto big = PlayerStyle::kTrackTitle.musicFont();
-			p.setFont(big);
-			p.setPen(st::windowFg);
-			const auto textWidth = metadataWidth(current);
-			p.drawText(
-				QRect(inset, titleTop(), textWidth, kTrackTitle.lineHeight()),
-				Qt::AlignLeft | Qt::AlignVCenter,
-				QFontMetrics(big).elidedText(track.title, Qt::ElideRight, textWidth));
-		};
-		info->paintOn([=](QPainter &p) {
-			if (fade->animation.animating() && !fade->was.isNull()) {
-				p.drawPixmap(0, 0, fade->was);
-				p.setOpacity(fade->animation.value(1.));
-			}
-			paintInfo(p);
-		});
-		const auto renderInfo = [=] {
-			const auto ratio = style::DevicePixelRatio();
-			auto result = QPixmap(info->size() * ratio);
-			result.setDevicePixelRatio(ratio);
-			result.fill(Qt::transparent);
-			auto p = QPainter(&result);
-			paintInfo(p);
-			p.end();
-			return result;
-		};
+			p.save();
+			p.setClipPath(path);
+			const auto crop = std::min(cover.width(), cover.height());
+			p.drawImage(art, cover, QRect(
+				(cover.width() - crop) / 2,
+				(cover.height() - crop) / 2,
+				crop,
+				crop));
+			p.restore();
+		} else {
+			p.setPen(Qt::NoPen);
+			p.setBrush(st::windowBgOver);
+			PaintMusicRoundedRect(info, p, art, radius);
+			st::menuIconSoundOn.paintInCenter(p, art);
+		}
+		const auto track = PlayingTrack();
+		p.setPen(st::windowFg);
+		paintTrackText(p,
+			QRect(textLeft(), titleTop(), metadataWidth(), titleStyle.lineHeight()),
+			track.title, titleStyle.musicFont(), 0);
+	};
+	info->paintOn([=](QPainter &p) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			const auto transitioning = fade->animation.animating() && !fade->was.isNull();
+			const auto paint = [&](PaintOp op, double opacity) {
+				if (op == PaintOp::CoverPrevious) {
+					p.drawPixmap(0, 0, fade->was);
+				} else {
+					if (transitioning) {
+						p.setOpacity(opacity);
+					}
+					paintInfo(p);
+				}
+			};
+			RustPlayerView::mokagram_compact_paint_info(transitioning,
+				fade->animation.value(1.), ViewPaintSink(paint));
+			return;
+		}
+#endif
+		if (fade->animation.animating() && !fade->was.isNull()) {
+			p.drawPixmap(0, 0, fade->was);
+			p.setOpacity(fade->animation.value(1.));
+		}
+		paintInfo(p);
+	});
+	const auto renderInfo = [=] {
+		const auto ratio = style::DevicePixelRatio();
+		auto result = QPixmap(info->size() * ratio);
+		result.setDevicePixelRatio(ratio);
+		result.fill(Qt::transparent);
+		auto p = QPainter(&result);
+		paintInfo(p);
+		p.end();
+		return result;
+	};
 
-		const auto artistButton = Ui::CreateChild<Ui::AbstractButton>(info);
-		const auto artistHint = QString::fromUtf8(
-			Mokagram::Lang::Tr("Найти исполнителя на SoundCloud"));
-		artistButton->setToolTip(artistHint);
-		artistButton->setAccessibleName(artistHint);
-		artistButton->paintOn([=](QPainter &p) {
-			const auto active = artistButton->isOver() || artistButton->isDown();
-			const auto font = PlayerStyle::kTrackArtist.musicFont(active);
-			p.setFont(font);
-			p.setPen(active
-				? st::windowFg
-				: st::windowSubTextFg);
-			p.drawText(
-				artistButton->rect(),
-				Qt::AlignLeft | Qt::AlignVCenter,
-				QFontMetrics(font).elidedText(PlayingTrack().artist, Qt::ElideRight, artistButton->width()));
-		});
-		const auto updateArtistButton = [=] {
-			const auto current = instance->current(AudioMsgId::Type::Song);
-			const auto textWidth = metadataWidth(current);
-			const auto font = QFontMetrics(kTrackArtist.musicFont());
-			const auto artistWidth = std::min(textWidth, font.horizontalAdvance(PlayingTrack().artist));
-			artistButton->setGeometry(
-				inset,
-				titleTop() + kTrackTitle.lineHeight() + s(kSpace2),
-				artistWidth,
-				kTrackArtist.lineHeight());
-			const auto hasArtist = !PlayingTrack().artist.trimmed().isEmpty();
-			artistButton->setDisabled(!hasArtist);
-			artistButton->setPointerCursor(hasArtist);
+	const auto artistButton = Ui::CreateChild<Ui::AbstractButton>(info);
+	const auto artistHint = QString::fromUtf8(
+		Mokagram::Lang::Tr("Найти исполнителя на SoundCloud"));
+	artistButton->setToolTip(artistHint);
+	artistButton->setAccessibleName(artistHint);
+	artistButton->paintOn([=](QPainter &p) {
+		const auto active = artistButton->isOver() || artistButton->isDown();
+		const auto font = artistStyle.musicFont(active);
+		p.setPen(active ? st::windowFg : st::windowSubTextFg);
+		paintTrackText(p, artistButton->rect(), PlayingTrack().artist, font, 1);
+	});
+	const auto titleTimer = new QTimer(info);
+	titleTimer->setTimerType(Qt::PreciseTimer);
+	titleTimer->setInterval(16);
+	QObject::connect(titleTimer, &QTimer::timeout, info, [=] {
+		info->update(QRect(textLeft(), titleTop(), metadataWidth(), titleStyle.lineHeight()));
+		artistButton->update();
+	});
+	const auto updateTitleAnimationFor = [=](const Track *current) {
+		const auto width = metadataWidth();
+		const auto canAnimate = info->isVisible() && width > 0 && PlayerMotionEnabled()
+			&& QGuiApplication::applicationState() == Qt::ApplicationActive;
+		const auto fetched = (canAnimate && !current) ? PlayingTrack() : Track();
+		const auto &track = current ? *current : fetched;
+		const auto titleWidth = canAnimate
+			? QFontMetricsF(titleStyle.musicFont()).horizontalAdvance(track.title)
+			: 0.;
+		const auto artistWidth = canAnimate && titleWidth <= width
+			? QFontMetricsF(artistStyle.musicFont()).horizontalAdvance(track.artist)
+			: 0.;
+		using TimerAction = RustPlayerView::CompactTimerAction;
+		const auto active = titleTimer->isActive();
+		const auto action = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (sidebar) {
+				return RustPlayerView::mokagram_compact_title_timer(
+					active, canAnimate, width, titleWidth, artistWidth);
+			}
+#endif
+			const auto moves = canAnimate && (titleWidth > width || artistWidth > width);
+			return moves && !active ? TimerAction::Start
+				: !moves && active ? TimerAction::Stop : TimerAction::Keep;
+		}();
+		if (action == TimerAction::Start) {
+			fade->titleStarted = crl::now();
+			titleTimer->start();
+		} else if (action == TimerAction::Stop) {
+			titleTimer->stop();
+			info->update();
 			artistButton->update();
-		};
-		info->widthValue(
-		) | rpl::on_next(updateArtistButton, artistButton->lifetime());
-		artistButton->setClickedCallback([=] {
-			const auto artist = PlayingTrack().artist.trimmed();
-			if (artist.isEmpty()) {
-				return;
+		}
+	};
+	const auto updateTitleAnimation = [=] { updateTitleAnimationFor(nullptr); };
+	info->events() | rpl::filter([](not_null<QEvent*> event) {
+		return event->type() == QEvent::Show || event->type() == QEvent::Hide;
+	}) | rpl::on_next(updateTitleAnimation, info->lifetime());
+	PowerSaving::Changes() | rpl::on_next(updateTitleAnimation, info->lifetime());
+	QObject::connect(qApp, &QGuiApplication::applicationStateChanged, info, updateTitleAnimation);
+	const auto updateArtistButtonFor = [=](const Track &track) {
+		const auto textWidth = metadataWidth();
+		const auto font = QFontMetrics(artistStyle.musicFont());
+		const auto artistWidth = font.horizontalAdvance(track.artist);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			artistButton->setGeometry(ViewRect(compactTrackLayout(false, artistWidth).artist));
+		} else
+#endif
+		{
+			artistButton->setGeometry(
+				textLeft(),
+				titleTop() + titleStyle.lineHeight() + s(kSpace2),
+				std::min(textWidth, artistWidth),
+				artistStyle.lineHeight());
+		}
+		const auto hasArtist = !track.artist.trimmed().isEmpty();
+		artistButton->setDisabled(!hasArtist);
+		artistButton->setPointerCursor(hasArtist);
+		artistButton->update();
+		updateTitleAnimationFor(&track);
+	};
+	info->widthValue(
+	) | rpl::on_next([=] { updateArtistButtonFor(PlayingTrack()); }, artistButton->lifetime());
+	artistButton->setClickedCallback([=] {
+		const auto artist = PlayingTrack().artist.trimmed();
+		const auto hasArtist = !artist.isEmpty();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto search = sidebar
+			? RustPlayerView::mokagram_compact_action(
+				RustPlayerView::CompactCommand::Artist, { .hasArtist = hasArtist })
+					== RustPlayerView::CompactAction::FindArtist
+			: hasArtist;
+#else
+		const auto search = hasArtist;
+#endif
+		if (!search) {
+			return;
+		}
+		QueueState().telegramSearch = false;
+		QueueState().tab = 0;
+		if (!sidebar) {
+			closePlayer();
+		}
+		ShowMusicBox(controller, artist);
+	});
+
+	const auto heart = Ui::CreateChild<RoundGlyph>(info, Glyph::Add, actionSize());
+	const auto more = Ui::CreateChild<RoundGlyph>(info, Glyph::More, actionSize());
+	const auto block = Ui::CreateChild<RoundGlyph>(info, Glyph::Block, actionSize());
+	more->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Больше такого")));
+	block->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Не нравится автор")));
+	more->setClickedCallback([=] { MoreLikeThis(); });
+	block->setClickedCallback([=] { DislikeArtist(); });
+
+	// Use the fullscreen player's playback controls and seek rendering.
+	const auto colors = content->lifetime().make_state<PlaybackBarColors>(
+		MakePlaybackBarColors({}, true));
+	const auto controls = content->add(
+		object_ptr<Ui::RpWidget>(content),
+		QMargins(pad, s(kSpace8), pad, 0));
+	controls->resize(controls->width(), s(52));
+	const auto shuffle = Ui::CreateChild<RoundGlyph>(controls, Glyph::Shuffle, s(44));
+	const auto previous = Ui::CreateChild<RoundGlyph>(controls, Glyph::Previous, s(52));
+	const auto play = Ui::CreateChild<RoundGlyph>(controls, Glyph::Play, s(52));
+	const auto next = Ui::CreateChild<RoundGlyph>(controls, Glyph::Next, s(52));
+	const auto repeat = Ui::CreateChild<RoundGlyph>(controls, Glyph::Repeat, s(44));
+	const auto buttons = std::array{ shuffle, previous, play, next, repeat };
+	for (const auto button : buttons) {
+		button->setPlaybackColors(*colors);
+	}
+	previous->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Предыдущий")));
+	play->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Пауза / играть")));
+	next->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Следующий")));
+	shuffle->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Перемешать")));
+	repeat->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Повтор")));
+	controls->widthValue(
+	) | rpl::on_next([=](int width) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			const RustPlayerView::Size sizes[] = {
+				ViewSize(shuffle->size()), ViewSize(previous->size()), ViewSize(play->size()),
+				ViewSize(next->size()), ViewSize(repeat->size()),
+			};
+			RustPlayerView::Point positions[5] = {};
+			RustPlayerView::mokagram_compact_transport({ width, controls->height() },
+				s(54), sizes, positions);
+			for (auto i = 0; i != int(buttons.size()); ++i) {
+				buttons[i]->move(ViewPoint(positions[i]));
 			}
-			QueueState().telegramSearch = false;
-			QueueState().tab = 0;
-			box->closeBox();
-			ShowMusicBox(controller, artist);
-		});
+			return;
+		}
+#endif
+		const auto spacing = std::min(s(54), width / 5);
+		for (auto i = 0; i != int(buttons.size()); ++i) {
+			const auto button = buttons[i];
+			button->move(
+				width / 2 + (i - 2) * spacing - button->width() / 2,
+				(controls->height() - button->height()) / 2);
+		}
+	}, controls->lifetime());
 
-		const auto heart = Ui::CreateChild<RoundGlyph>(info, Glyph::Add, actionSize);
-		info->widthValue(
-		) | rpl::on_next([=](int width) {
-			heart->move(width - inset - 2 * actionSize, actionTop());
-		}, heart->lifetime());
-		const auto more = Ui::CreateChild<RoundGlyph>(info, Glyph::More, actionSize);
-		const auto block = Ui::CreateChild<RoundGlyph>(info, Glyph::Block, actionSize);
-		more->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Больше такого")));
-		block->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Не нравится автор")));
-		info->widthValue(
-		) | rpl::on_next([=](int width) {
-			more->move(width - inset - 3 * actionSize, actionTop());
-			block->move(width - inset - 4 * actionSize, actionTop());
-		}, more->lifetime());
-		more->setClickedCallback([=] { MoreLikeThis(); });
-		block->setClickedCallback([=] { DislikeArtist(); });
+	const auto times = content->add(
+		object_ptr<Ui::RpWidget>(content),
+		QMargins(pad, 0, pad, s(kSpace8)));
+	times->resize(times->width(), s(28));
+	const auto seek = Ui::CreateChild<SeekBar>(times, colors);
+	seek->setThin(true);
+	seek->setExpressive(true, false);
+	const auto position = std::make_shared<std::pair<QString, QString>>();
+	times->paintOn([=](QPainter &p) {
+		p.setFont(PlayerStyle::kTimeLabel.musicFont());
+		p.setPen(colors->onSurface);
+		DrawMusicLabel(times, p, times->rect(), Qt::AlignLeft | Qt::AlignVCenter, position->first);
+		DrawMusicLabel(times, p, times->rect(), Qt::AlignRight | Qt::AlignVCenter, position->second);
+	});
+	const auto layoutSeek = [=] {
+		const auto metrics = QFontMetrics(PlayerStyle::kTimeLabel.musicFont());
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			auto layout = RustPlayerView::Rect{};
+			RustPlayerView::mokagram_compact_seek(ViewSize(times->size()),
+				metrics.horizontalAdvance(position->first),
+				metrics.horizontalAdvance(position->second), s(kSpace4), layout);
+			seek->setGeometry(ViewRect(layout));
+			return;
+		}
+#endif
+		const auto left = metrics.horizontalAdvance(position->first) + s(kSpace4);
+		const auto right = metrics.horizontalAdvance(position->second) + s(kSpace4);
+		seek->setGeometry(left, 0,
+			std::max(times->width() - left - right, 0), times->height());
+	};
+	times->widthValue() | rpl::on_next(layoutSeek, times->lifetime());
+	const auto timer = new QTimer(seek);
+	timer->setInterval(kSeekFrameInterval);
+	QObject::connect(timer, &QTimer::timeout, seek, [=] {
+		seek->advanceWave(kSeekFrameInterval / 1000.);
+	});
+	seek->waveAnimationChanges() | rpl::on_next([=](bool animated) {
+		if (animated) {
+			timer->start();
+		} else {
+			timer->stop();
+		}
+	}, seek->lifetime());
+	shuffle->setClickedCallback([=] {
+		auto &settings = Core::App().settings();
+		settings.setPlayerOrderMode(
+			settings.playerOrderMode() == Media::OrderMode::Shuffle
+				? Media::OrderMode::Default
+				: Media::OrderMode::Shuffle);
+		Core::App().saveSettingsDelayed();
+	});
+	repeat->setClickedCallback([=] {
+		CycleMusicRepeat(sidebar);
+	});
+	Core::App().settings().playerOrderModeValue(
+	) | rpl::on_next([=] { shuffle->update(); }, shuffle->lifetime());
+	Core::App().settings().playerRepeatModeValue(
+	) | rpl::on_next([=] { repeat->update(); }, repeat->lifetime());
 
-		// Перемотка и время.
-		const auto seek = content->add(
-			object_ptr<SeekBar>(content),
-			QMargins(pad, s(kSpace8), pad, 0));
-		const auto times = content->add(
-			object_ptr<Ui::RpWidget>(content),
-			QMargins(inset, 0, inset, 0));
-		times->resize(times->width(), PlayerStyle::kTimeLabel.lineHeight());
-		const auto position = std::make_shared<std::pair<QString, QString>>();
-		times->paintOn([=](QPainter &p) {
-			p.setFont(PlayerStyle::kTimeLabel.musicFont());
-			p.setPen(st::windowSubTextFg);
-			p.drawText(times->rect(), Qt::AlignLeft | Qt::AlignVCenter, position->first);
-			p.drawText(times->rect(), Qt::AlignRight | Qt::AlignVCenter, position->second);
-		});
-
-		// Кнопки.
-		const auto controls = content->add(
-			object_ptr<Ui::RpWidget>(content),
-			QMargins(pad, s(kSpace12), pad, s(kSpace12)));
-		controls->resize(controls->width(), 80);
-		const auto previous = Ui::CreateChild<RoundGlyph>(controls, Glyph::Previous, 44);
-		const auto play = Ui::CreateChild<RoundGlyph>(controls, Glyph::Play, 72);
-		const auto next = Ui::CreateChild<RoundGlyph>(controls, Glyph::Next, 44);
-		const auto shuffle = Ui::CreateChild<RoundGlyph>(controls, Glyph::Shuffle, 44);
-		const auto repeat = Ui::CreateChild<RoundGlyph>(controls, Glyph::Repeat, 44);
-		previous->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Предыдущий")));
-		play->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Пауза / играть")));
-		next->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Следующий")));
-		shuffle->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Перемешать")));
-		repeat->setToolTip(QString::fromUtf8(Mokagram::Lang::Tr("Повтор")));
-		controls->widthValue(
-		) | rpl::on_next([=](int width) {
-			const auto center = width / 2;
-			const auto step = (width - 44) / 4;
-			play->move(center - 36, 4);
-			previous->move(center - step - 22, 18);
-			next->move(center + step - 22, 18);
-			shuffle->move(0, 18);
-			repeat->move(width - 44, 18);
-		}, controls->lifetime());
-		shuffle->setClickedCallback([=] {
-			auto &settings = Core::App().settings();
-			settings.setPlayerOrderMode(
-				settings.playerOrderMode() == Media::OrderMode::Shuffle
-					? Media::OrderMode::Default
-					: Media::OrderMode::Shuffle);
-			Core::App().saveSettingsDelayed();
-		});
-		repeat->setClickedCallback([=] {
-			auto &settings = Core::App().settings();
-			const auto mode = settings.playerRepeatMode();
-			settings.setPlayerRepeatMode(mode == Media::RepeatMode::None
-				? Media::RepeatMode::All
-				: mode == Media::RepeatMode::All
-				? Media::RepeatMode::One
-				: Media::RepeatMode::None);
-			Core::App().saveSettingsDelayed();
-		});
-		Core::App().settings().playerOrderModeValue(
-		) | rpl::on_next([=] { shuffle->update(); }, shuffle->lifetime());
-		Core::App().settings().playerRepeatModeValue(
-		) | rpl::on_next([=] { repeat->update(); }, repeat->lifetime());
-
-		const auto share = Ui::CreateChild<Ui::AbstractButton>(info);
-		share->resize(actionSize, actionSize);
-		share->setPointerCursor(true);
-		const auto shareHint = QString::fromUtf8(Mokagram::Lang::Tr("Переслать"));
-		share->setToolTip(shareHint);
-		share->setAccessibleName(shareHint);
-		share->paintOn([=](QPainter &p) {
-			auto hq = PainterHighQualityEnabler(p);
-			if (share->isOver() || share->isDown()) {
+	const auto share = Ui::CreateChild<Ui::AbstractButton>(info);
+	share->resize(actionSize(), actionSize());
+	share->setPointerCursor(true);
+	const auto shareHint = QString::fromUtf8(Mokagram::Lang::Tr("Переслать"));
+	share->setToolTip(shareHint);
+	share->setAccessibleName(shareHint);
+	share->paintOn([=](QPainter &p) {
+		auto hq = PainterHighQualityEnabler(p);
+		if (share->isOver() || share->isDown()) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (sidebar) {
+				PaintViewSolid(p, share->rect(), st::windowBgOver->c, share->height() / 2., true);
+			} else
+#endif
+			{
 				p.setPen(Qt::NoPen);
 				p.setBrush(st::windowBgOver);
 				p.drawEllipse(share->rect());
 			}
-			st::menuIconForward.paintInCenter(p, share->rect());
-		});
-		info->widthValue(
-		) | rpl::on_next([=](int width) {
-			share->move(width - inset - share->width(), actionTop());
-		}, share->lifetime());
-		share->setClickedCallback([=] {
-			const auto track = PlayingTrack();
-			if (!track.id.isEmpty() && CanForwardTrack(track)) {
-				ForwardTrack(controller, track);
-			}
-		});
+		}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			PaintCompactStyleIcon(p, share->rect(), st::menuIconForward);
+			return;
+		}
+#endif
+		st::menuIconForward.paintInCenter(p, share->rect());
+	});
+	const auto layoutActions = [=] {
+		const auto own = OwnsTrack(instance->current(AudioMsgId::Type::Song));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (sidebar) {
+			const auto layout = compactTrackLayout(own);
+			block->setGeometry(ViewRect(layout.actions[0]));
+			more->setGeometry(ViewRect(layout.actions[1]));
+			heart->setGeometry(ViewRect(layout.actions[2]));
+			share->setGeometry(ViewRect(layout.actions[3]));
+			return;
+		}
+#endif
+		const auto left = textLeft();
+		const auto top = actionTop();
+		const auto side = actionSize();
+		block->setGeometry(left, top, side, side);
+		more->setGeometry(left + side, top, side, side);
+		heart->setGeometry(left + (own ? 2 : 0) * side, top, side, side);
+		share->setGeometry(left + (own ? 3 : 1) * side, top, side, side);
+	};
+	info->widthValue(
+	) | rpl::on_next(layoutActions, share->lifetime());
+	share->setClickedCallback([=] {
+		const auto track = PlayingTrack();
+		const auto hasTrack = !track.id.isEmpty();
+		const auto canForward = hasTrack && CanForwardTrack(track);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto forward = sidebar
+			? RustPlayerView::mokagram_compact_action(
+				RustPlayerView::CompactCommand::Share, {
+					.hasTrack = hasTrack, .canForward = canForward,
+				}) == RustPlayerView::CompactAction::Share
+			: canForward;
+#else
+		const auto forward = canForward;
+#endif
+		if (forward) {
+			ForwardTrack(controller, track);
+		}
+	});
 
-		const auto step = [=](int delta) {
-			if (OwnsTrack(instance->current(AudioMsgId::Type::Song))) {
-				Step(delta);
-			} else if (delta > 0) {
-				instance->next(AudioMsgId::Type::Song);
-			} else {
-				instance->previous(AudioMsgId::Type::Song);
+	const auto step = [=](int delta) {
+		StepMusicTransport(instance, delta, sidebar);
+	};
+	heart->setClickedCallback([=] {
+		const auto track = PlayingTrack();
+		const auto hasTrack = !track.id.isEmpty();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		const auto allowFavorite = sidebar
+			? RustPlayerView::mokagram_compact_action(
+				RustPlayerView::CompactCommand::Favorite, { .hasTrack = hasTrack })
+					== RustPlayerView::CompactAction::Favorite
+			: hasTrack;
+#else
+		const auto allowFavorite = hasTrack;
+#endif
+		if (allowFavorite) {
+			const auto liked = !IsLiked(track.id);
+			if (ToggleTrackLike(track, controller, heart)) {
+				heart->animateLike(liked);
 			}
-		};
-		heart->setClickedCallback([=] {
-			const auto track = PlayingTrack();
-			if (!track.id.isEmpty()) {
-				const auto liked = !IsLiked(track.id);
-				if (ToggleTrackLike(track, controller, heart)) {
-					heart->animateLike(liked);
-				}
-			}
-		});
-		previous->setClickedCallback([=] { step(-1); });
-		next->setClickedCallback([=] { step(1); });
-		play->setClickedCallback([=] {
-			instance->playPause(AudioMsgId::Type::Song);
-		});
-		seek->sought(
-		) | rpl::on_next([=](float64 progress) {
-			instance->startSeeking(AudioMsgId::Type::Song);
-			instance->finishSeeking(AudioMsgId::Type::Song, progress);
-		}, seek->lifetime());
+		}
+	});
+	previous->setClickedCallback([=] { step(-1); });
+	next->setClickedCallback([=] { step(1); });
+	play->setClickedCallback([=] {
+		instance->playPause(AudioMsgId::Type::Song);
+	});
+	seek->sought(
+	) | rpl::on_next([=](float64 progress) {
+		instance->startSeeking(AudioMsgId::Type::Song);
+		instance->finishSeeking(AudioMsgId::Type::Song, progress);
+	}, seek->lifetime());
 
-		struct State {
-			AudioMsgId current;
-			std::shared_ptr<Data::DocumentMedia> media;
-			rpl::lifetime downloadLifetime;
-			qint64 coverKey = 0;
-		};
-		const auto playback = box->lifetime().make_state<State>();
-		const auto refresh = [=] {
-			const auto current = instance->current(AudioMsgId::Type::Song);
-			const auto trackChanged = playback->current != current;
-			if (trackChanged) {
-				playback->current = current;
-				playback->downloadLifetime.destroy();
-				playback->media = nullptr;
-				const auto document = current.audio();
-				if (document && !OwnsTrack(current)) {
-					playback->media = document->createMediaView();
-					document->session().downloaderTaskFinished(
-					) | rpl::on_next([=] {
-						info->update();
-					}, playback->downloadLifetime);
-					playback->media->thumbnailWanted(current.contextId());
-				}
+	struct State {
+		AudioMsgId current;
+		std::shared_ptr<Data::DocumentMedia> media;
+		rpl::lifetime downloadLifetime;
+		qint64 coverKey = 0;
+		std::optional<std::pair<int64, int64>> seconds;
+	};
+	const auto playback = content->lifetime().make_state<State>();
+	const auto refreshCover = [=](const AudioMsgId &current, bool trackChanged) {
+		const auto coverKey = CoverForPlayback(current).cacheKey();
+		if (trackChanged || playback->coverKey != coverKey) {
+			playback->coverKey = coverKey;
+			if (!fade->last.isNull()
+				&& !PowerSaving::On(PowerSaving::kAnimations)) {
+				fade->was = fade->last;
+				fade->animation.start(
+					[=] { info->update(); },
+					0.,
+					1.,
+					kCoverFadeDuration,
+					anim::easeOutCubic);
 			}
-			const auto state = instance->getState(AudioMsgId::Type::Song);
-			const auto frequency = std::max<int64>(state.frequency, 1);
+			fade->last = renderInfo();
+			info->update();
+		}
+	};
+	const auto refreshMetadata = [=] {
+		const auto current = instance->current(AudioMsgId::Type::Song);
+		const auto trackChanged = playback->current != current;
+		if (trackChanged) {
+			fade->titleStarted = crl::now();
+			playback->current = current;
+			playback->downloadLifetime.destroy();
+			playback->media = nullptr;
+			const auto document = current.audio();
+			if (document && !OwnsTrack(current)) {
+				playback->media = document->createMediaView();
+				document->session().downloaderTaskFinished(
+				) | rpl::on_next([=] {
+					refreshCover(playback->current, false);
+				}, playback->downloadLifetime);
+				playback->media->thumbnailWanted(current.contextId());
+			}
+		}
+		refreshCover(current, trackChanged);
+		const auto own = OwnsTrack(current);
+		const auto track = PlayingTrack();
+		updateArtistButtonFor(track);
+		layoutActions();
+		if (sidebar && info->toolTip() != track.title) {
+			info->setToolTip(track.title);
+		}
+		share->setVisible(!track.id.isEmpty());
+		share->setDisabled(!CanForwardTrack(track));
+		heart->setVisible(!track.id.isEmpty());
+		more->setVisible(own);
+		block->setVisible(own);
+		heart->setLiked(IsLiked(track.id));
+	};
+	const auto refreshPlayback = [=](const Media::Player::TrackState &state) {
+		const auto frequency = std::max<int64>(state.frequency, 1);
+		const auto seconds = std::pair(state.position / frequency, state.length / frequency);
+		const auto labelsChanged = playback->seconds != seconds;
+		const auto timing = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (sidebar) {
+				auto view = RustPlayerView::CompactPlayback{};
+				RustPlayerView::mokagram_compact_playback(
+					state.position, state.length, state.frequency, view);
+				return std::tuple(view.progress, int64(view.durationMs),
+					labelsChanged
+						? std::pair(PlayerTimeLabel(view.position), PlayerTimeLabel(view.length))
+						: *position);
+			}
+#endif
 			const auto length = state.length;
-			seek->setProgress(length > 0 ? state.position / float64(length) : 0.);
 			const auto fmt = [](int64 seconds) {
 				return u"%1:%2"_q.arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0'));
 			};
-			const auto text = std::pair{
-				fmt(state.position / frequency),
-				fmt(length / frequency),
-			};
-			if (*position != text) {
-				*position = text;
-				times->update();
-			}
-			const auto coverKey = CoverForPlayback(current).cacheKey();
-			if (trackChanged || playback->coverKey != coverKey) {
-				playback->coverKey = coverKey;
-				if (!fade->last.isNull()
-					&& !PowerSaving::On(PowerSaving::kAnimations)) {
-					fade->was = fade->last;
-					fade->animation.start(
-						[=] { info->update(); },
-						0.,
-						1.,
-						kCoverFadeDuration,
-						anim::easeOutCubic);
-				}
-				fade->last = renderInfo();
-				info->update();
-			}
-			const auto own = OwnsTrack(current);
-			updateArtistButton();
-			const auto track = PlayingTrack();
-			share->setVisible(!track.id.isEmpty());
-			share->setDisabled(!CanForwardTrack(track));
-			heart->setVisible(!track.id.isEmpty());
-			more->setVisible(own);
-			block->setVisible(own);
-			heart->setLiked(IsLiked(track.id));
-			play->setPlaying(state.state == Media::Player::State::Playing
-				|| state.state == Media::Player::State::Starting
-				|| state.state == Media::Player::State::Resuming);
-		};
-		instance->updatedNotifier(
-		) | rpl::on_next(refresh, box->lifetime());
-		QueueState().changes.events(
-		) | rpl::on_next(refresh, box->lifetime());
-		CoversChanged() | rpl::on_next(refresh, box->lifetime());
-		LikesChanged() | rpl::on_next(refresh, box->lifetime());
-		refresh();
+			return std::tuple(
+				length > 0 ? state.position / float64(length) : 0.,
+				length * 1000 / frequency,
+				labelsChanged ? std::pair(fmt(seconds.first), fmt(seconds.second)) : *position);
+		}();
+		const auto &[progress, duration, text] = timing;
+		seek->setProgress(progress);
+		playback->seconds = seconds;
+		if (labelsChanged) {
+			*position = text;
+			layoutSeek();
+			times->update();
+		}
+		const auto playing = state.state == Media::Player::State::Playing
+			|| state.state == Media::Player::State::Starting
+			|| state.state == Media::Player::State::Resuming;
+		play->setPlaying(playing);
+		seek->setExpressive(true, playing);
+		seek->setDuration(duration);
+	};
+	instance->updatedNotifier(
+	) | rpl::filter([](const Media::Player::TrackState &state) {
+		return state.id.type() == AudioMsgId::Type::Song;
+	}) | rpl::on_next([=](const Media::Player::TrackState &state) {
+		const auto current = instance->current(AudioMsgId::Type::Song);
+		if (current != state.id) {
+			return;
+		}
+		if (playback->current != current) {
+			refreshMetadata();
+		}
+		refreshPlayback(state);
+	}, content->lifetime());
+	instance->tracksFinished(
+	) | rpl::filter([=](AudioMsgId::Type type) {
+		return type == AudioMsgId::Type::Song && !instance->current(type).audio();
+	}) | rpl::on_next([=] {
+		refreshMetadata();
+		refreshPlayback(instance->getState(AudioMsgId::Type::Song));
+	}, content->lifetime());
+	QueueState().changes.events(
+	) | rpl::on_next(refreshMetadata, content->lifetime());
+	CoversChanged() | rpl::on_next(refreshMetadata, content->lifetime());
+	LikesChanged() | rpl::on_next(refreshMetadata, content->lifetime());
+	refreshMetadata();
+	refreshPlayback(instance->getState(AudioMsgId::Type::Song));
 
-		// Очередь: живой список, меняется при добавлении, перемещении и смене трека.
-		content->add(
-			object_ptr<Ui::FlatLabel>(
-				content,
-				QString::fromUtf8(Mokagram::Lang::Tr("Очередь")),
-				st::defaultSubsectionTitle),
-			QMargins(inset, inset, inset, s(kSpace8)));
-		const auto queueList = content->add(object_ptr<Ui::VerticalLayout>(content));
-		const auto empty = content->add(
-			object_ptr<Ui::FlatLabel>(
-				content,
-				QString::fromUtf8(Mokagram::Lang::Tr("Очередь пуста. Найдите музыку и выберите «Играть следующим» или «В конец очереди» в меню трека.")),
-				st::boxLabel),
-			QMargins(inset, s(kSpace4), inset, s(kSpace8)));
-		const auto rebuild = [=] {
-			queueList->clear();
-			const auto &queue = QueueState();
-			empty->setVisible(queue.tracks.empty());
-			for (auto i = 0; i != int(queue.tracks.size()); ++i) {
-				queueList->add(object_ptr<Row>(
-					queueList,
-					controller,
-					queue.tracks[i],
-					i,
-					RowMode::Queue));
+	// Очередь: живой список, меняется при добавлении, перемещении и смене трека.
+	content->add(
+		makeCaption(content, "Очередь", st::defaultSubsectionTitle),
+		QMargins(inset, s(kSpace8), inset, s(kSpace8)));
+	const auto queueList = sidebar
+		? content->add(object_ptr<CompactQueueList>(content),
+			QMargins(s(kSpace8), 0, s(kSpace4), 0))
+		: content->add(object_ptr<Ui::VerticalLayout>(content));
+	const auto empty = content->add(
+		makeCaption(content,
+			"Очередь пуста. Найдите музыку и выберите «Играть следующим» или «В конец очереди» в меню трека.",
+			st::boxLabel),
+		QMargins(inset, s(kSpace4), inset, s(kSpace8)));
+	const auto syncQueue = [=] {
+		const auto &tracks = QueueState().tracks;
+		empty->setVisible(tracks.empty());
+		if (SyncQueueRows(controller, queueList, tracks, RowMode::Queue, 0, 1, {})) {
+			auto previous = static_cast<QWidget*>(queueList);
+			for (auto i = 0; i != queueList->count(); ++i) {
+				const auto row = static_cast<Row*>(queueList->widgetAt(i).get());
+				QWidget::setTabOrder(previous, row);
+				const auto last = row->lastQueueFocusWidget();
+				if (last != row) {
+					QWidget::setTabOrder(row, last);
+				}
+				previous = last;
 			}
-		};
-		rebuild();
-		QueueState().changes.events(
-		) | rpl::on_next(rebuild, box->lifetime());
-		Ui::AddSkip(content, 10);
+		}
+	};
+	syncQueue();
+	QueueState().changes.events(
+	) | rpl::on_next(syncQueue, content->lifetime());
+	Ui::AddSkip(content, 10);
+}
+
+class PlayerSection final : public Window::SectionWidget {
+public:
+	PlayerSection(
+		QWidget *parent,
+		not_null<Window::SessionController*> controller,
+		const BuildPlayerPage &build,
+			bool compact)
+	: Window::SectionWidget(parent, controller)
+	, _header(Ui::CreateChild<Ui::VerticalLayout>(this))
+	, _scroll(Ui::CreateChild<Ui::ScrollArea>(this, st::defaultScrollArea))
+	, _content(_scroll->setOwnedWidget(
+		object_ptr<Ui::VerticalLayout>(_scroll))) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		setProperty(kRustPlayerViewProperty, true);
+		if (compact) {
+			_scroll->setBehavior(&CompactScrollBehavior());
+		}
+#endif
+		build(_header, _content, [this] {
+			_closeRequests.fire({});
+		});
+	}
+
+	bool showInternal(
+			not_null<Window::SectionMemento*>,
+			const Window::SectionShow &) override {
+		return false;
+	}
+
+	rpl::producer<> removeRequests() const override {
+		return _closeRequests.events();
+	}
+
+	QRect floatPlayerAvailableRect() override {
+		return QRect(mapToGlobal(QPoint()), size());
+	}
+
+	bool floatPlayerHandleWheelEvent(QEvent *) override {
+		return false;
+	}
+
+protected:
+	void doSetInnerFocus() override {
+		_content->setFocus();
+	}
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	bool focusNextPrevChild(bool next) override {
+		if (!UsesRustCompactPlayerView(_content)) {
+			return Window::SectionWidget::focusNextPrevChild(next);
+		}
+		const auto focused = QApplication::focusWidget();
+		auto widgets = std::vector<QWidget*>();
+		auto eligible = std::vector<std::uint8_t>();
+		auto current = std::optional<std::size_t>();
+		// Follow the native chain across the panel boundary to preserve tab traversal
+		// between the player, chat, and other columns.
+		for (auto widget = nextInFocusChain(); widget != this; widget = widget->nextInFocusChain()) {
+			if (widget == focused) {
+				current = widgets.size();
+			}
+			widgets.push_back(widget);
+			eligible.push_back(widget->window() == window()
+				&& (widget->focusPolicy() & Qt::TabFocus) != 0
+				&& !widget->focusProxy() && widget->isVisible() && widget->isEnabled());
+		}
+		const auto target = RustPlayerView::mokagram_player_view_focus(
+			eligible.data(), eligible.size(), current.value_or(eligible.size()), next);
+		if (target >= widgets.size() || widgets[target] == focused) {
+			return Window::SectionWidget::focusNextPrevChild(next);
+		}
+		widgets[target]->setFocus(next ? Qt::TabFocusReason : Qt::BacktabFocusReason);
+		return true;
+	}
+#endif
+
+	void paintEvent(QPaintEvent *event) override {
+		QPainter(this).fillRect(event->rect(), st::boxBg);
+	}
+
+	void resizeEvent(QResizeEvent *) override {
+		_header->resizeToWidth(width());
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		auto scroll = RustPlayerView::Rect{};
+		RustPlayerView::mokagram_compact_scroll(ViewSize(size()), _header->height(), scroll);
+		_scroll->setGeometry(ViewRect(scroll));
+#else
+		const auto top = _header->height();
+		_scroll->setGeometry(0, top, width(), std::max(height() - top, 0));
+#endif
+		_content->resizeToWidth(_scroll->width());
+	}
+
+private:
+	const not_null<Ui::VerticalLayout*> _header;
+	const not_null<Ui::ScrollArea*> _scroll;
+	const not_null<Ui::VerticalLayout*> _content;
+	rpl::event_stream<> _closeRequests;
+};
+
+class PlayerSectionMemento final : public Window::SectionMemento {
+public:
+	explicit PlayerSectionMemento(BuildPlayerPage build, bool compact = false)
+	: _build(std::move(build))
+	, _compact(compact) {
+	}
+
+	object_ptr<Window::SectionWidget> createWidget(
+			QWidget *parent,
+			not_null<Window::SessionController*> controller,
+			Window::Column column,
+			const QRect &geometry) override {
+		if (column != Window::Column::Third) {
+			return nullptr;
+		}
+		auto result = object_ptr<PlayerSection>(parent, controller, _build, _compact);
+		result->setGeometry(geometry);
+		return result;
+	}
+private:
+	BuildPlayerPage _build;
+	bool _compact;
+};
+
+} // namespace
+
+void ShowPlayerBox(not_null<Window::SessionController*> controller) {
+	BindController(controller);
+	auto page = std::make_shared<PlayerSectionMemento>([=](
+			not_null<Ui::VerticalLayout*> header,
+			not_null<Ui::VerticalLayout*> content,
+			Fn<void()> close) {
+		BuildCompactPlayer(controller, header, content, std::move(close), true);
+	}, true);
+	if (controller->content()->showMusicSection(std::move(page))) {
+		return;
+	}
+	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
+		Mokagram::Plugins::RoundedWindow(box);
+		const auto content = box->verticalLayout();
+		BuildCompactPlayer(controller, content, content, [=] {
+			box->closeBox();
+		}, false);
 	}));
 }
 
@@ -15030,6 +23804,29 @@ void DebugSaveTrack(int index) {
 
 namespace {
 
+bool AddRecentlyPlayed(
+		not_null<Ui::VerticalLayout*> list,
+		not_null<Window::SessionController*> controller) {
+	const auto margin = style::ConvertScale(16);
+	auto count = 0;
+	for (const auto &item : RecentItems()) {
+		if (item.isAlbum || !CanPlayTrack(item.track)) {
+			continue;
+		}
+		if (!count) {
+			list->add(object_ptr<Ui::FlatLabel>(
+				list, PlaylistText("Недавно слушал"), st::boxTitle),
+				QMargins(margin, 0, margin, style::ConvertScale(4)));
+		}
+		list->add(object_ptr<Row>(
+			list, controller, item.track, count, RowMode::QueueHistory));
+		if (++count == 3) {
+			break;
+		}
+	}
+	return count != 0;
+}
+
 void ShowMusicBoxWith(
 		not_null<Window::SessionController*> controller,
 		const QString &initialQuery,
@@ -15041,19 +23838,24 @@ void ShowMusicBoxWith(
 		QueueState().telegramSearch = false;
 		QueueState().tab = 0;
 	}
-	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
-		Mokagram::Plugins::RoundedWindow(box);
-		const auto content = box->verticalLayout();
+	const auto build = [=](
+			not_null<Ui::VerticalLayout*> headerLayout,
+			not_null<Ui::VerticalLayout*> content,
+			Fn<void()> closePage,
+			Ui::GenericBox *box) {
+		const auto sidebar = !box;
+		const auto scale = [](int value) { return style::ConvertScale(value); };
+		const auto side = scale(16);
 
 		// Шапка: закрыть слева, название по центру.
-		const auto header = content->add(
-			object_ptr<Ui::RpWidget>(content),
+		const auto header = headerLayout->add(
+			object_ptr<Ui::RpWidget>(headerLayout),
 			QMargins(10, 10, 10, 0));
 		header->resize(header->width(), 40);
 		const auto close = Mokagram::Plugins::MakeHeaderButton(
 			header,
 			true,
-			[=] { box->closeBox(); });
+			closePage);
 		const auto title = Ui::CreateChild<Ui::FlatLabel>(
 			header,
 			QString::fromUtf8(Mokagram::Lang::Tr("Музыка")),
@@ -15063,7 +23865,9 @@ void ShowMusicBoxWith(
 			rpl::single(QString::fromUtf8(Mokagram::Lang::Tr("Очередь"))),
 			st::defaultLightButton);
 		queueButton->setClickedCallback([=] {
-			box->closeBox();
+			if (!sidebar) {
+				closePage();
+			}
 			ShowPlayerBox(controller);
 		});
 		header->widthValue(
@@ -15118,38 +23922,39 @@ void ShowMusicBoxWith(
 			input->setGeometry(18, 0, width - 36, 44);
 		}, searchWrap->lifetime());
 		const auto sources = content->add(
-			object_ptr<Ui::RpWidget>(content),
-			QMargins(16, 0, 16, 0));
-		sources->resize(sources->width(), 48);
-		const auto sourceSwitch = Ui::CreateChild<SourceSwitch>(
-			sources,
-			u"SoundCloud"_q,
-			QString::fromUtf8(Mokagram::Lang::Tr("Из чатов")));
-		sources->widthValue(
-		) | rpl::on_next([=](int width) {
-			sourceSwitch->setGeometry(0, 4, width, 40);
-		}, sources->lifetime());
-		const auto chooseChat = content->add(
-			object_ptr<Ui::RoundButton>(content,
-				rpl::single(QString::fromUtf8(Mokagram::Lang::Tr("Выбрать чат"))),
-				st::defaultLightButton),
-			QMargins(16, 0, 16, 4),
+			object_ptr<Ui::SlideWrap<SourceSwitch>>(
+				content,
+				object_ptr<SourceSwitch>(
+					content,
+					u"SoundCloud"_q,
+					PlaylistText("Из чатов")),
+				QMargins(side, scale(4), side, scale(4))));
+		const auto sourceSwitch = sources->entity();
+		sourceSwitch->resize(sourceSwitch->width(), scale(40));
+		const auto chooseChatWrap = content->add(
+			object_ptr<Ui::SlideWrap<Ui::RoundButton>>(
+				content,
+				object_ptr<Ui::RoundButton>(
+					content,
+					rpl::single(PlaylistText("Выбрать чат")),
+					st::defaultLightButton),
+				QMargins(side, 0, side, scale(4))),
 			style::al_justify);
-		chooseChat->resize(chooseChat->width(), 36);
+		const auto chooseChat = chooseChatWrap->entity();
+		chooseChat->resize(chooseChat->width(), scale(36));
+		chooseChatWrap->hide(anim::type::instant);
 
-		// Что искать на SoundCloud: треки или альбомы.
 		const auto kinds = content->add(
-			object_ptr<Ui::RpWidget>(content),
-			QMargins(16, 0, 16, 0));
-		kinds->resize(kinds->width(), 44);
-		const auto kindSwitch = Ui::CreateChild<SourceSwitch>(
-			kinds,
-			QString::fromUtf8(Mokagram::Lang::Tr("Треки")),
-			QString::fromUtf8(Mokagram::Lang::Tr("Альбомы")));
-		kinds->widthValue(
-		) | rpl::on_next([=](int width) {
-			kindSwitch->setGeometry(0, 4, width, 36);
-		}, kinds->lifetime());
+			object_ptr<Ui::SlideWrap<SourceSwitch>>(
+				content,
+				object_ptr<SourceSwitch>(
+					content,
+					PlaylistText("Треки"),
+					PlaylistText("Альбомы")),
+				QMargins(side, scale(4), side, scale(4))));
+		const auto kindSwitch = kinds->entity();
+		kindSwitch->resize(kindSwitch->width(), scale(36));
+		kinds->hide(anim::type::instant);
 		struct AlbumsState {
 			bool active = false;
 			std::vector<Album> found;
@@ -15159,33 +23964,35 @@ void ShowMusicBoxWith(
 			QString trackId;
 			int generation = 0;
 		};
-		const auto albums = box->lifetime().make_state<AlbumsState>();
+		const auto albums = content->lifetime().make_state<AlbumsState>();
 		albums->active = albumsMode;
 		albums->trackId = albumsTrackId;
 		kindSwitch->setChats(albumsMode);
 		kindSwitch->finishAnimating();
 
 		// Вкладки: поиск, лайкнутые, подборка.
-		const auto tabs = content->add(
-			object_ptr<Ui::RpWidget>(content),
-			QMargins(16, 4, 16, 6));
-		tabs->resize(tabs->width(), 40);
+		const auto tabsWrap = content->add(
+			object_ptr<Ui::SlideWrap<Ui::RpWidget>>(
+				content,
+				object_ptr<Ui::RpWidget>(content),
+				QMargins(side, scale(4), side, scale(6))));
+		const auto tabs = tabsWrap->entity();
+		tabs->resize(tabs->width(), scale(36));
 		// Дорожка и плашка как у переключателей выше: плашка едет к выбранной
 		// вкладке и слегка вытягивается на ходу.
 		struct TabsSlide {
 			Ui::Animations::Simple animation;
 			int index = 0;
 			int from = 0;
-			int count = 3;
 		};
-		const auto slide = box->lifetime().make_state<TabsSlide>();
+		const auto slide = content->lifetime().make_state<TabsSlide>();
 		tabs->paintRequest(
 		) | rpl::on_next([=](QRect) {
 			auto p = QPainter(tabs);
 			auto hq = PainterHighQualityEnabler(p);
 			PaintMusicTabTrack(p, tabs->rect(), st::windowBgOver->c, tabs->height() / 2.);
 			const auto margin = 4;
-			const auto part = (tabs->width() - 2 * margin) / double(slide->count);
+			const auto part = (tabs->width() - 2 * margin) / 3.;
 			const auto at = slide->animation.value(slide->index);
 			const auto distance = std::abs(slide->index - slide->from);
 			const auto progress = distance
@@ -15208,9 +24015,9 @@ void ShowMusicBoxWith(
 			const auto part = (width - 8) / 3.;
 			const auto at = [&](int i) { return 4 + int(base::SafeRound(part * i)); };
 			tabSearch->setGeometry(
-				QueueState().telegramSearch ? 0 : at(0),
+				at(0),
 				0,
-				QueueState().telegramSearch ? width : at(1) - at(0),
+				at(1) - at(0),
 				tabs->height());
 			tabLiked->setGeometry(at(1), 0, at(2) - at(1), tabs->height());
 			tabForYou->setGeometry(at(2), 0, at(3) - at(2), tabs->height());
@@ -15229,7 +24036,7 @@ void ShowMusicBoxWith(
 			int direction = 0;
 			bool changing = false;
 		};
-		const auto transition = box->lifetime().make_state<Transition>();
+		const auto transition = content->lifetime().make_state<Transition>();
 		const auto overlay = Ui::CreateChild<Ui::RpWidget>(content);
 		overlay->hide();
 		const auto transitionRect = [=] {
@@ -15240,6 +24047,11 @@ void ShowMusicBoxWith(
 				content->width(),
 				std::max(bottom - transition->top, 1));
 		};
+		const auto tabsRect = [=] {
+			return tabsWrap->isHidden()
+				? QRect()
+				: QRect(tabs->mapTo(content, QPoint()), tabs->size());
+		};
 		const auto grabNow = [=] {
 			overlay->hide();
 			const auto rect = transitionRect();
@@ -15247,7 +24059,7 @@ void ShowMusicBoxWith(
 			overlay->setGeometry(rect);
 			// Вкладки живут поверх перехода, чтобы плашка ехала по-настоящему.
 			overlay->setMask(QRegion(overlay->rect()).subtracted(
-				QRegion(tabs->geometry().translated(-rect.topLeft()))));
+				QRegion(tabsRect().translated(-rect.topLeft()))));
 			overlay->show();
 			overlay->raise();
 		};
@@ -15263,7 +24075,7 @@ void ShowMusicBoxWith(
 			p.drawPixmap(int(base::SafeRound(shift * (1. - progress))), 0, transition->now);
 		}, overlay->lifetime());
 		const auto animateChange = [=](int top, int direction, Fn<void()> change) {
-			if (transition->changing) {
+			if (sidebar || transition->changing) {
 				change();
 				return;
 			}
@@ -15274,7 +24086,7 @@ void ShowMusicBoxWith(
 			{
 				auto p = QPainter(&was);
 				p.fillRect(
-					tabs->geometry().translated(0, -top),
+					tabsRect().translated(0, -top),
 					st::boxBg);
 			}
 			transition->changing = true;
@@ -15304,17 +24116,22 @@ void ShowMusicBoxWith(
 		struct SearchState {
 			std::unique_ptr<ChatMusicSearch> chats;
 			std::unique_ptr<ChatMusicSearch> extraChat;
+			bool showQueries = false;
+			bool showKinds = false;
 			int generation = 0;
 		};
-		const auto searchState = box->lifetime().make_state<SearchState>();
-		const auto runSearch = std::make_shared<Fn<void()>>();
+		const auto searchState = content->lifetime().make_state<SearchState>();
+		const auto runSearch = content->lifetime().make_state<Fn<void()>>();
+		const auto typingTimer = content->lifetime().make_state<base::Timer>();
 
-		const auto hintStickerMenu = box->lifetime().make_state<HintStickerMenu>();
+		const auto hintStickerMenu = content->lifetime().make_state<HintStickerMenu>();
 		const auto showHintMenu = [=](QPoint global) {
-			const auto outer = box->getDelegate()->outerContainer();
+			const auto outer = box
+				? box->getDelegate()->outerContainer().data()
+				: static_cast<QWidget*>(controller->content().get());
 			if (outer) {
 				hintStickerMenu->show(
-					box, outer.data(), controller, global, kSearchHintStickerKey);
+					content, outer, controller, global, kSearchHintStickerKey);
 			}
 		};
 
@@ -15324,6 +24141,9 @@ void ShowMusicBoxWith(
 		const Fn<void()> fill = [=] {
 			list->clear();
 			const auto &queue = QueueState();
+			const auto showKinds = queue.tab == 0 && !queue.telegramSearch
+				&& (searchState->showKinds || albums->opened.has_value());
+			kinds->toggle(showKinds, anim::type::instant);
 			const auto albumsShown = albums->active
 				&& queue.tab == 0
 				&& !queue.telegramSearch;
@@ -15341,7 +24161,7 @@ void ShowMusicBoxWith(
 					object_ptr<AlbumBar>(
 						list,
 						album->title,
-						[=] { crl::on_main(box, [=] { (*closeAlbum)(); }); },
+						[=] { crl::on_main(content.get(), [=] { (*closeAlbum)(); }); },
 						[=] {
 							BindController(controller);
 							PlayAll(*albumTracks, true, album);
@@ -15373,10 +24193,26 @@ void ShowMusicBoxWith(
 					QMargins(16, 4, 16, 10));
 			}
 			if (*statusSticker) {
-				list->add(object_ptr<StickerHint>(
-					list,
-					&controller->session(),
-					showHintMenu));
+				if (searchState->showQueries && !queue.telegramSearch
+					&& input->getLastText().trimmed().isEmpty() && !queue.recentQueries.empty()) {
+					list->add(object_ptr<HomeShelfHeader>(
+						list, PlaylistText("Недавние запросы")));
+					auto suggestions = std::vector<SearchSuggestionRow::Item>();
+					for (const auto &query : queue.recentQueries) {
+						suggestions.push_back({ query, crl::guard(content.get(), [=] {
+							input->setText(query);
+							input->setFocusFast();
+							(*runSearch)();
+						}) });
+					}
+					list->add(object_ptr<SearchSuggestionRow>(
+						list, std::move(suggestions), false),
+						QMargins(side, 0, side, scale(12)));
+				} else if (queue.telegramSearch || !input->getLastText().trimmed().isEmpty()
+					|| !AddRecentlyPlayed(list, controller)) {
+					list->add(object_ptr<StickerHint>(
+						list, &controller->session(), showHintMenu));
+				}
 			} else if (!statusText->isEmpty() && *statusLoading) {
 				list->add(object_ptr<LoadingView>(list, *statusText));
 			} else if (!statusText->isEmpty()) {
@@ -15387,7 +24223,7 @@ void ShowMusicBoxWith(
 			if (albumsShown && !albums->opened) {
 				for (const auto &album : albums->found) {
 					list->add(object_ptr<AlbumRow>(list, controller, album, [=] {
-						crl::on_main(box, [=] { (*openAlbum)(album); });
+						crl::on_main(content.get(), [=] { (*openAlbum)(album); });
 					}));
 				}
 			}
@@ -15429,6 +24265,11 @@ void ShowMusicBoxWith(
 			*statusSticker = sticker;
 			fill();
 		};
+		RecentChanged() | rpl::on_next([=] {
+			if (*statusSticker && !QueueState().telegramSearch) {
+				crl::on_main(content.get(), fill);
+			}
+		}, content->lifetime());
 		const auto albumsTop = [=] {
 			return tabs->y() + tabs->height();
 		};
@@ -15441,7 +24282,7 @@ void ShowMusicBoxWith(
 				showStatus(QString::fromUtf8(Mokagram::Lang::Tr("Загружаю альбом…")), true);
 			});
 			const auto generation = albums->generation;
-			AlbumTracks(album.id, crl::guard(box, [=](std::vector<Track> tracks, QString error) {
+			AlbumTracks(album.id, crl::guard(content.get(), [=](std::vector<Track> tracks, QString error) {
 				if (generation != albums->generation) {
 					return;
 				}
@@ -15474,6 +24315,16 @@ void ShowMusicBoxWith(
 					: QString());
 			});
 		};
+		const auto rememberQuery = [](const QString &query) {
+			if (!query.isEmpty()) {
+				auto &queries = QueueState().recentQueries;
+				queries.removeAll(query);
+				queries.prepend(query);
+				while (queries.size() > 5) {
+					queries.removeLast();
+				}
+			}
+		};
 		const auto searchAlbums = [=](const QString &query) {
 			const auto generation = ++albums->generation;
 			albums->lastQuery = query;
@@ -15503,6 +24354,10 @@ void ShowMusicBoxWith(
 					|| QueueState().telegramSearch) {
 					return;
 				}
+				searchState->showKinds = true;
+				if (!albums->found.empty()) {
+					rememberQuery(query);
+				}
 				showStatus(!albums->found.empty()
 					? QString()
 					: !error.isEmpty()
@@ -15514,14 +24369,14 @@ void ShowMusicBoxWith(
 					finish(first, {}, QString());
 					return;
 				}
-				SearchAlbums(query, 20, crl::guard(box, [=](std::vector<Album> rest, QString error) {
+				SearchAlbums(query, 20, crl::guard(content.get(), [=](std::vector<Album> rest, QString error) {
 					finish(first, rest, error);
 				}));
 			};
 			// Альбомы с играющим треком первыми; только для запроса, с которым окно открыли.
 			const auto trackId = std::exchange(albums->trackId, QString());
 			if (!trackId.isEmpty()) {
-				TrackAlbums(trackId, crl::guard(box, byQuery));
+				TrackAlbums(trackId, crl::guard(content.get(), byQuery));
 			} else {
 				byQuery({});
 			}
@@ -15545,7 +24400,7 @@ void ShowMusicBoxWith(
 			});
 		const auto buildForYou = [=] {
 			showStatus(QString::fromUtf8(Mokagram::Lang::Tr("Подбираю музыку под ваш вкус…")), true);
-			BuildForYou(30, crl::guard(box, [=](std::vector<Track> tracks, QString note) {
+			BuildForYou(30, crl::guard(content.get(), [=](std::vector<Track> tracks, QString note) {
 				auto &queue = QueueState();
 				queue.forYou = std::move(tracks);
 				queue.forYouNote = note;
@@ -15563,16 +24418,9 @@ void ShowMusicBoxWith(
 				tab = 0;
 			}
 			queue.tab = tab;
-			sources->setVisible(tab == 0);
-			sources->resize(sources->width(), (tab == 0) ? 48 : 0);
-			const auto kindsShown = (tab == 0) && !queue.telegramSearch;
-			kinds->setVisible(kindsShown);
-			kinds->resize(kinds->width(), kindsShown ? 44 : 0);
-			chooseChat->setVisible(tab == 0 && queue.telegramSearch);
-			chooseChat->resize(chooseChat->width(), queue.telegramSearch ? 36 : 0);
-			tabs->resize(tabs->width(), queue.telegramSearch ? 0 : 40);
-			tabLiked->setVisible(!queue.telegramSearch);
-			tabForYou->setVisible(!queue.telegramSearch);
+			sources->toggle(tab == 0, anim::type::instant);
+			chooseChatWrap->toggle(queue.telegramSearch, anim::type::instant);
+			tabsWrap->toggle(!queue.telegramSearch, anim::type::instant);
 			if (slide->index != tab) {
 				slide->from = slide->index;
 				slide->animation.start(
@@ -15586,7 +24434,7 @@ void ShowMusicBoxWith(
 			tabSearch->setActive(tab == 0);
 			tabLiked->setActive(tab == 1);
 			tabForYou->setActive(tab == 2);
-			if (tab == 0 && kindsShown && albums->active) {
+			if (tab == 0 && !queue.telegramSearch && albums->active) {
 				queue.results = albums->opened
 					? albums->openedTracks
 					: std::vector<Track>();
@@ -15635,9 +24483,10 @@ void ShowMusicBoxWith(
 				? QString::fromUtf8(Mokagram::Lang::Tr("Пока пусто. Нажмите сердечко у трека, и он появится здесь."))
 				: QString());
 			fill();
-		}, box->lifetime());
+		}, content->lifetime());
 
 		const auto search = [=] {
+			typingTimer->cancel();
 			const auto query = input->getLastText().trimmed();
 			auto &queue = QueueState();
 			if (albums->active && !queue.telegramSearch) {
@@ -15687,13 +24536,17 @@ void ShowMusicBoxWith(
 				}
 				return;
 			}
-			Search(query, 0, crl::guard(box, [=](SearchResult result) {
+			Search(query, 0, crl::guard(content.get(), [=](SearchResult result) {
 				if (generation != searchState->generation) {
 					return;
 				}
 				auto &queue = QueueState();
 				queue.searchResults = std::move(result.tracks);
-				if (queue.tab == 0) {
+				searchState->showKinds = true;
+				if (!queue.searchResults.empty()) {
+					rememberQuery(query);
+				}
+				if (queue.tab == 0 && !albums->active && !queue.telegramSearch) {
 					queue.results = queue.searchResults;
 					showStatus(!result.error.isEmpty()
 						? result.error
@@ -15707,7 +24560,10 @@ void ShowMusicBoxWith(
 		chooseChat->setClickedCallback([=] {
 			ShowMusicSourceBox(
 				controller,
-				[=](not_null<Data::Thread*> thread) {
+				[=, guard = QPointer<Ui::VerticalLayout>(content.get())](not_null<Data::Thread*> thread) {
+					if (!guard) {
+						return true;
+					}
 					QueueState().selectedChat = thread->owningHistory()->peer->id;
 					const auto peer = controller->session().data().peer(QueueState().selectedChat);
 					chooseChat->setText(rpl::single(
@@ -15722,31 +24578,12 @@ void ShowMusicBoxWith(
 		const auto updateSource = [=] {
 			const auto chats = QueueState().telegramSearch;
 			sourceSwitch->setChats(chats);
-			chooseChat->setVisible(chats && QueueState().tab == 0);
-			chooseChat->resize(chooseChat->width(), chats ? 36 : 0);
-			tabs->resize(tabs->width(), chats ? 0 : 36);
-			const auto kindsShown = !chats && QueueState().tab == 0;
-			kinds->setVisible(kindsShown);
-			kinds->resize(kinds->width(), kindsShown ? 44 : 0);
 			if (QueueState().selectedChat) {
 				if (const auto peer = controller->session().data().peer(QueueState().selectedChat)) {
 					chooseChat->setText(rpl::single(
 						QString::fromUtf8(Mokagram::Lang::Tr("Чат: %1"))
 						.arg(peer->name())));
 				}
-			}
-			tabLiked->setVisible(!chats);
-			tabForYou->setVisible(!chats);
-			tabs->update();
-			slide->count = chats ? 1 : 3;
-			if (chats) {
-				tabSearch->setGeometry(0, 0, tabs->width(), 40);
-			} else {
-				const auto part = (tabs->width() - 8) / 3.;
-				const auto at = [&](int i) { return 4 + int(base::SafeRound(part * i)); };
-				tabSearch->setGeometry(at(0), 0, at(1) - at(0), 40);
-				tabLiked->setGeometry(at(1), 0, at(2) - at(1), 40);
-				tabForYou->setGeometry(at(2), 0, at(3) - at(2), 40);
 			}
 			input->setPlaceholder(rpl::single(input->getLastText().isEmpty()
 				? QString::fromUtf8(Mokagram::Lang::Tr(chats
@@ -15765,6 +24602,8 @@ void ShowMusicBoxWith(
 			if (searchState->extraChat) {
 				searchState->extraChat->cancel();
 			}
+			++albums->generation;
+			searchState->showKinds = false;
 			QueueState().telegramSearch = chats;
 			QueueState().searchResults.clear();
 			QueueState().results.clear();
@@ -15799,18 +24638,43 @@ void ShowMusicBoxWith(
 				});
 		});
 		// Поиск по мере набора: запускаем после короткой паузы между буквами.
-		const auto typingTimer = box->lifetime().make_state<base::Timer>();
 		typingTimer->setCallback([=] {
-			const auto query = input->getLastText().trimmed();
-			const auto last = (albums->active && !QueueState().telegramSearch)
-				? albums->lastQuery
-				: QueueState().lastQuery;
-			if (query.size() >= 2 && query != last) {
+			if (input->getLastText().trimmed().size() >= 2) {
 				search();
 			}
 		});
+		base::install_event_filter(input->rawTextEdit()->viewport(), [=](not_null<QEvent*> e) {
+			if (e->type() == QEvent::MouseButtonPress && !QueueState().telegramSearch
+				&& input->getLastText().trimmed().isEmpty() && !QueueState().recentQueries.empty()) {
+				searchState->showQueries = true;
+				setTab(0);
+			}
+			return base::EventFilterResult::Continue;
+		});
 		input->changes() | rpl::on_next([=] {
 			updateSource();
+			auto &queue = QueueState();
+			if (!queue.telegramSearch) {
+				++searchState->generation;
+				++albums->generation;
+				searchState->showKinds = false;
+				searchState->showQueries = input->getLastText().trimmed().isEmpty();
+				if (searchState->showQueries) {
+					albums->active = false;
+					kindSwitch->setChats(false);
+					updateSource();
+				}
+				queue.searchResults.clear();
+				queue.lastQuery.clear();
+				albums->lastQuery.clear();
+				albums->found.clear();
+				albums->opened.reset();
+				albums->openedTracks.clear();
+				if (queue.tab == 0) {
+					queue.results.clear();
+					showStatus(QString(), false, searchState->showQueries);
+				}
+			}
 			typingTimer->callOnce(kTypingDelay);
 		}, input->lifetime());
 		input->submits() | rpl::on_next([=] {
@@ -15823,8 +24687,10 @@ void ShowMusicBoxWith(
 			setTab(0);
 			search();
 		} else {
-			if (!QueueState().lastQuery.isEmpty()) {
-				// Возвращаем последний запрос и его результаты без нового запроса.
+			if (!QueueState().telegramSearch) {
+				QueueState().lastQuery.clear();
+				QueueState().searchResults.clear();
+			} else if (!QueueState().lastQuery.isEmpty()) {
 				input->setText(QueueState().lastQuery);
 			}
 			setTab(QueueState().tab);
@@ -15834,6 +24700,24 @@ void ShowMusicBoxWith(
 		}
 		updateSource();
 		sourceSwitch->finishAnimating();
+	};
+	auto page = std::make_shared<PlayerSectionMemento>([=](
+			not_null<Ui::VerticalLayout*> header,
+			not_null<Ui::VerticalLayout*> content,
+			Fn<void()> close) {
+		build(header, content, std::move(close), nullptr);
+	});
+	if (controller->content()->showMusicSection(std::move(page))) {
+		return;
+	}
+	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
+		Mokagram::Plugins::RoundedWindow(box);
+		const auto available = controller->content()->width() - style::ConvertScale(32);
+		box->setWidth(std::clamp(available, 1, style::ConvertScale(392)));
+		const auto header = box->setPinnedToTopContent(
+			object_ptr<Ui::VerticalLayout>(box));
+		const auto content = box->verticalLayout();
+		build(header, content, [=] { box->closeBox(); }, box);
 	}));
 }
 
@@ -16176,14 +25060,14 @@ void BridgeCommand(const QString &line) {
 		Bridge().sleepAt = (minutes > 0) ? (crl::now() + minutes * 60 * 1000) : 0;
 	} else if (cmd == u"playliked"_q) {
 		auto &queue = QueueState();
-		queue.custom = false;
+		queue.setCustom(false);
 		queue.results = LikedTracks();
 		PlayFromResults(arg.toInt());
 	} else if (cmd == u"playlist"_q && parts.size() > 2) {
 		for (const auto &playlist : Playlists()) {
 			if (playlist.id == arg) {
 				auto &queue = QueueState();
-				queue.custom = false;
+				queue.setCustom(false);
 				queue.results = playlist.tracks;
 				PlayFromResults(parts[2].toInt());
 				break;

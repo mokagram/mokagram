@@ -241,8 +241,8 @@ void LoadCloudFile(
 		Fn<void(CloudFile&)> done,
 		Fn<void(bool)> fail,
 		Fn<void()> progress,
-		int downloadFrontPartSize = 0,
-		bool decodeImage = false) {
+		bool decodeImage,
+		int downloadFrontPartSize = 0) {
 	const auto loadSize = (downloadFrontPartSize > 0)
 		? std::min(downloadFrontPartSize, file.byteSize)
 		: file.byteSize;
@@ -279,6 +279,9 @@ void LoadCloudFile(
 		fromCloud,
 		autoLoading,
 		cacheTag);
+	if (decodeImage) {
+		file.loader->decodeImageInBackground();
+	}
 
 	const auto finish = [done](CloudFile &file) {
 		if (!file.loader || file.loader->cancelled()) {
@@ -311,9 +314,6 @@ void LoadCloudFile(
 		finish(file);
 	}, file.loader->lifetime());
 
-	if (decodeImage) {
-		file.loader->decodeImageInBackground();
-	}
 	file.loader->start();
 }
 
@@ -350,8 +350,8 @@ void LoadCloudFile(
 		callback,
 		std::move(fail),
 		std::move(progress),
-		downloadFrontPartSize,
-		true);
+		true,
+		downloadFrontPartSize);
 }
 
 void LoadCloudFile(
@@ -385,7 +385,8 @@ void LoadCloudFile(
 		finalCheck,
 		callback,
 		std::move(fail),
-		std::move(progress));
+		std::move(progress),
+		false);
 }
 
 } // namespace Data

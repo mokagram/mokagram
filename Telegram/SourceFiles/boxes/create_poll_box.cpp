@@ -20,7 +20,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "chat_helpers/tabbed_panel.h"
 #include "chat_helpers/tabbed_selector.h"
 #include "core/application.h"
-#include "core/core_settings.h"
 #include "core/file_utilities.h"
 #include "core/mime_type.h"
 #include "core/shortcuts.h"
@@ -42,7 +41,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/history_view_schedule_box.h"
 #include "info/channel_statistics/boosts/giveaway/select_countries_box.h"
 #include "lang/lang_keys.h"
-#include "layout/layout_document_generic_preview.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "mainwidget.h"
@@ -64,8 +62,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/controls/emoji_button.h"
 #include "ui/controls/emoji_button_factory.h"
 #include "ui/controls/location_picker.h"
-#include "ui/effects/radial_animation.h"
-#include "ui/effects/ripple_animation.h"
 #include "ui/effects/ttl_icon.h"
 #include "ui/layers/generic_box.h"
 #include "ui/text/format_values.h"
@@ -75,7 +71,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/menu/menu_action.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
-#include "ui/widgets/dropdown_menu.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/widgets/scroll_area.h"
@@ -87,8 +82,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/dynamic_image.h"
 #include "ui/dynamic_thumbnails.h"
 #include "ui/painter.h"
-#include "ui/power_saving.h"
-#include "ui/rect.h"
 #include "ui/ui_utility.h"
 #include "ui/vertical_list.h"
 #include "ui/style/style_core_palette.h"
@@ -373,17 +366,28 @@ void FocusAtEnd(not_null<Ui::InputField*> field) {
 }
 
 [[nodiscard]] style::InputField ClassicField(style::InputField result) {
-	result.textBg = result.textBgActive = st::windowBgOver;
+	result.textBg = st::windowBg;
+	result.textBgActive = st::windowBg;
 	result.placeholderFg = st::placeholderFg;
 	result.placeholderFgActive = st::placeholderFgActive;
+	result.borderFg = st::defaultInputField.borderFg;
 	result.border = 0;
+	result.borderActive = 0;
+	result.borderRadius = 0;
+	result.heightMin = style::ConvertScale(36);
+	result.heightMax = style::ConvertScale(86);
+	const auto vertical = style::ConvertScale(4);
+	result.textMargins = QMargins(0, vertical, 0, vertical);
 	return result;
 }
 
 [[nodiscard]] const style::InputField &ClassicPollOptionField() {
 	static const auto result = [] {
 		auto value = ClassicField(st::createPollOptionFieldPremium);
-		value.textMargins.setRight(style::ConvertScale(72));
+		const auto vertical = style::ConvertScale(11);
+		value.textMargins = QMargins(
+			style::ConvertScale(22), vertical, style::ConvertScale(72), vertical);
+		value.heightMax = style::ConvertScale(68);
 		return value;
 	}();
 	return result;
@@ -395,13 +399,34 @@ void FocusAtEnd(not_null<Ui::InputField*> field) {
 }
 
 [[nodiscard]] const style::InputField &ClassicPollDescriptionField() {
-	static const auto result = ClassicField(st::pollDescriptionField);
+	static const auto result = [] {
+		auto value = ClassicField(st::pollDescriptionField);
+		value.textMargins.setRight(
+			2 * st::pollAttachTextSkip + style::ConvertScale(1));
+		return value;
+	}();
 	return result;
 }
 
 [[nodiscard]] const style::InputField &ClassicPollMediaField() {
-	static const auto result = ClassicField(st::pollMediaField);
+	static const auto result = [] {
+		auto value = ClassicField(st::pollMediaField);
+		value.textMargins.setRight(st::pollAttachTextSkip);
+		return value;
+	}();
 	return result;
+}
+
+[[nodiscard]] QMargins PollFieldPadding(bool description = false) {
+	if (Mokagram::Appearance::UseMaterial3()) {
+		return description ? st::pollDescriptionFieldPadding : st::createPollFieldPadding;
+	}
+	const auto vertical = style::ConvertScale(5);
+	return QMargins(
+		st::createPollFieldPadding.left(),
+		vertical,
+		description ? style::ConvertScale(11) : st::createPollFieldPadding.right(),
+		vertical);
 }
 
 [[nodiscard]] const style::icon &ClassicPollIcon(const style::icon &icon) {
@@ -1386,7 +1411,8 @@ public:
 	DurationIconAction(
 		not_null<Ui::Menu::Menu*> parent,
 		const style::Menu &st,
-		not_null<QAction*> action,
+		const QString &text,
+		Fn<void()> callback,
 		const QString &tinyText);
 
 protected:
@@ -1400,9 +1426,10 @@ private:
 DurationIconAction::DurationIconAction(
 	not_null<Ui::Menu::Menu*> parent,
 	const style::Menu &st,
-	not_null<QAction*> action,
+	const QString &text,
+	Fn<void()> callback,
 	const QString &tinyText)
-: Ui::Menu::Action(parent, st, action, nullptr, nullptr)
+: Ui::Menu::Action(parent, st, text, std::move(callback), nullptr, nullptr)
 , _tinyText(tinyText) {
 }
 
@@ -1420,8 +1447,8 @@ void DurationIconAction::paintEvent(QPaintEvent *e) {
 		size);
 	const auto innerRect = rect - st::createPollDurationIconMargins;
 
-	Painter p(this);
-	PainterHighQualityEnabler hq(p);
+	auto p = QPainter(this);
+	auto hq = PainterHighQualityEnabler(p);
 
 	Ui::PaintTimerIcon(p, innerRect, _tinyText, st::menuIconColor->c);
 }
@@ -1491,12 +1518,7 @@ not_null<Ui::InputField*> CreatePollBox::setupQuestion(
 				: ClassicPollQuestionField(),
 			Ui::InputField::Mode::MultiLine,
 			tr::lng_polls_create_question_placeholder()),
-		st::createPollFieldPadding);
-	InitField(
-		getDelegate()->outerContainer(),
-		question,
-		session,
-		_controller->uiShow());
+		PollFieldPadding());
 	question->setMaxLength(kQuestionLimit + kErrorLimit);
 	question->setSubmitSettings(Ui::InputField::SubmitSettings::Both);
 
@@ -1559,7 +1581,7 @@ not_null<Ui::InputField*> CreatePollBox::setupQuestion(
 				- label.width()
 				- st::createPollWarningPosition.x()),
 			(geometry.y()
-				- st::createPollFieldPadding.top()
+				- PollFieldPadding().top()
 				- st::defaultSubsectionTitlePadding.bottom()
 				- st::defaultSubsectionTitle.style.font->height
 				+ st::defaultSubsectionTitle.style.font->ascent
@@ -1582,12 +1604,7 @@ not_null<Ui::InputField*> CreatePollBox::setupDescription(
 				: ClassicPollDescriptionField(),
 			Ui::InputField::Mode::MultiLine,
 			tr::lng_polls_create_description_placeholder()),
-		st::pollDescriptionFieldPadding);
-	InitField(
-		getDelegate()->outerContainer(),
-		description,
-		session,
-		_controller->uiShow());
+		PollFieldPadding(true));
 	description->setSubmitSettings(Ui::InputField::SubmitSettings::Both);
 
 	if (const auto emojiPanel = _emojiPanel.get()) {
@@ -1620,6 +1637,12 @@ not_null<Ui::InputField*> CreatePollBox::setupDescription(
 				}, emojiToggle->lifetime());
 			}
 		}, emojiToggle->lifetime());
+	} else {
+		InitField(
+			getDelegate()->outerContainer(),
+			description,
+			session,
+			_controller->uiShow());
 	}
 
 	return description;
@@ -1648,7 +1671,7 @@ not_null<Ui::InputField*> CreatePollBox::setupSolution(
 				: ClassicPollMediaField(),
 			Ui::InputField::Mode::MultiLine,
 			tr::lng_polls_solution_placeholder()),
-		st::createPollFieldPadding);
+		PollFieldPadding());
 	InitField(
 		getDelegate()->outerContainer(),
 		solution,
@@ -1678,7 +1701,7 @@ not_null<Ui::InputField*> CreatePollBox::setupSolution(
 				- label.width()
 				- st::createPollWarningPosition.x()),
 			(geometry.y()
-				- st::createPollFieldPadding.top()
+				- PollFieldPadding().top()
 				- st::defaultSubsectionTitlePadding.bottom()
 				- st::defaultSubsectionTitle.style.font->height
 				+ st::defaultSubsectionTitle.style.font->ascent
@@ -2850,8 +2873,8 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 		field->sizeValue(
 		) | rpl::on_next([=](QSize size) {
 			button->moveToRight(
-				st::createPollAttachPosition.x(),
-				st::createPollAttachPosition.y(),
+				Mokagram::Appearance::UseMaterial3() ? st::createPollAttachPosition.x() : 0,
+				Mokagram::Appearance::UseMaterial3() ? st::createPollAttachPosition.y() : 0,
 				size.width());
 		}, button->lifetime());
 		button->clicks(
@@ -3105,13 +3128,11 @@ object_ptr<Ui::RpWidget> CreatePollBox::setupContent() {
 			auto item = base::make_unique_q<DurationIconAction>(
 				state->durationMenu->menu(),
 				menuSt,
-				Ui::Menu::CreateAction(
-					state->durationMenu->menu().get(),
-					text,
-					[=] {
-						state->closePeriod = seconds;
-						state->closeDate = TimeId(0);
-					}),
+				text,
+				[=] {
+					state->closePeriod = seconds;
+					state->closeDate = TimeId(0);
+				},
 				Ui::FormatTTLTiny(seconds));
 			state->durationMenu->addAction(std::move(item));
 		}
@@ -3538,7 +3559,9 @@ void CreatePollBox::prepare() {
 
 	const auto inner = setInnerWidget(setupContent());
 
-	setDimensionsToContent(st::createPollWidth, inner);
+	setDimensionsToContent(Mokagram::Appearance::UseMaterial3()
+		? st::createPollWidth
+		: st::boxWideWidth, inner);
 
 	Ui::SetStickyBottomScroll(this, inner);
 }

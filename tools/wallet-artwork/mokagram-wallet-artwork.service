@@ -1,0 +1,22 @@
+[Unit]
+Description=mokaGram public wallet artwork
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=mokagram-wallet-artwork
+RuntimeDirectory=mokagram-wallet-artwork
+Environment=WALLET_SOCKET=/run/mokagram-wallet-artwork/http.sock
+EnvironmentFile=/etc/mokagram-wallet-artwork.env
+ExecStart=/usr/bin/python3 /opt/mokagram-wallet-artwork/server.py
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+TasksMax=32
+MemoryMax=192M
+
+[Install]
+WantedBy=multi-user.target

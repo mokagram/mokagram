@@ -7,16 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/media/info_media_buttons.h"
 #include "mokagram/appearance/mokagram_appearance.h"
+#include "info/profile/info_profile_style.h"
 
 #include "base/platform/base_platform_info.h"
 #include "base/qt/qt_key_modifiers.h"
 #include "base/call_delayed.h"
 #include "base/weak_ptr.h"
 #include "core/application.h"
-#include "core/ui_integration.h"
-#include "data/components/recent_shared_media_gifts.h"
 #include "data/stickers/data_custom_emoji.h"
-#include "data/data_channel.h"
 #include "data/data_document.h"
 #include "data/data_saved_messages.h"
 #include "data/data_saved_sublist.h"
@@ -33,7 +31,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/info_controller.h"
 #include "info/info_memento.h"
 #include "main/main_session.h"
-#include "ui/text/text_utilities.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/wrap/slide_wrap.h"
@@ -205,11 +202,11 @@ not_null<Ui::SlideWrap<Ui::SettingsButton>*> AddCountedButton(
 		? object_ptr<Ui::SettingsButton>(object_ptr<Profile::CardButton>(
 			parent,
 			std::move(text),
-			st::infoSharedMediaButton))
+			Info::Profile::ProfileRowStyle()))
 		: object_ptr<Ui::SettingsButton>(
 			parent,
 			std::move(text),
-			st::infoSharedMediaButton);
+			Info::Profile::ProfileRowStyle());
 	auto button = parent->add(object_ptr<Ui::SlideWrap<Ui::SettingsButton>>(
 		parent,
 		std::move(row))

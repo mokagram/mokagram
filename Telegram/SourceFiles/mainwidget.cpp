@@ -9,11 +9,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mokagram/tiktok/mokagram_tiktok.h"
 #include "mokagram/music/mokagram_music_ui.h"
 
+#include "api/api_news_feed.h"
 #include "api/api_updates.h"
 #include "api/api_views.h"
 #include "apiwrap.h"
+#include "base/invoke_queued.h"
 #include "base/options.h"
-#include "base/qthelp_regex.h"
 #include "boxes/peer_list_controllers.h"
 #include "calls/group/calls_group_call.h"
 #include "calls/calls_call.h"
@@ -39,7 +40,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_file_origin.h"
 #include "data/data_folder.h"
 #include "data/data_forum_topic.h"
-#include "data/data_game.h"
 #include "data/data_histories.h"
 #include "data/data_peer_values.h"
 #include "data/data_saved_sublist.h"
@@ -50,7 +50,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "export/view/export_view_panel_controller.h"
 #include "export/view/export_view_top_bar.h"
 #include "export/export_manager.h"
-#include "export/export_settings.h"
 #include "history/admin_log/history_admin_log_section.h"
 #include "history/view/media/history_view_media.h"
 #include "history/view/history_view_chat_section.h"
@@ -60,9 +59,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history_drag_area.h"
 #include "history/history_item_helpers.h" // GetErrorForSending.
 #include "history/history_widget.h"
+#include "info/profile/info_profile_bot_widget_page.h"
 #include "info/info_memento.h"
 #include "inline_bots/inline_bot_layout_item.h"
-#include "lang/lang_cloud_manager.h"
 #include "lang/lang_keys.h"
 #include "main/main_app_config.h"
 #include "main/main_domain.h"
@@ -91,24 +90,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "export/view/export_view_top_bar.h"
 #include "export/view/export_view_panel_controller.h"
 #include "main/main_session.h"
-#include "main/main_session_settings.h"
 #include "media/audio/media_audio.h"
-#include "media/player/media_player_dropdown.h"
 #include "media/player/media_player_instance.h"
 #include "media/player/media_player_panel.h"
 #include "media/player/media_player_widget.h"
-#include "mtproto/mtproto_dc_options.h"
 #include "settings/sections/settings_premium.h"
 #include "storage/storage_account.h"
-#include "storage/storage_user_photos.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/chat/chat_theme.h"
-#include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/dropdown_menu.h"
 #include "ui/widgets/shadow.h"
 #include "ui/focus_persister.h"
+#include "ui/layers/layer_widget.h"
 #include "ui/resize_area.h"
 #include "ui/ui_utility.h"
 #include "window/themes/window_theme.h"
@@ -131,8 +124,54 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QMimeData>
+#include <QtGui/QPainterPath>
 
 namespace {
+
+constexpr auto kMusicColumnMinWidth = 360;
+constexpr auto kMusicColumnMaxWidth = 392;
+constexpr auto kMusicDividerName = "moka-music-divider";
+
+[[nodiscard]] int MusicDockSpace(int width, int dialogsWidth, int thirdWidth) {
+	return width - thirdWidth - st::columnMinimalWidthMain
+		- std::min(dialogsWidth, st::columnMinimalWidthLeft);
+}
+
+class MusicPanelLayer final : public Ui::LayerWidget {
+public:
+	explicit MusicPanelLayer(not_null<Window::SectionWidget*> panel)
+	: _panel(panel) {
+		_panel->setParent(this);
+		_panel->removeRequests() | rpl::on_next([=] {
+			closeLayer();
+		}, lifetime());
+	}
+
+	void parentResized() override {
+		const auto parentSize = parentWidget()->size();
+		const auto margin = style::ConvertScale(16);
+		const auto width = std::clamp(parentSize.width() - 2 * margin, 0,
+			style::ConvertScale(kMusicColumnMaxWidth));
+		const auto height = std::clamp(parentSize.height() - 2 * margin, 0,
+			style::ConvertScale(720));
+		setGeometry((parentSize.width() - width) / 2,
+			(parentSize.height() - height) / 2, width, height);
+		_panel->setGeometry(rect());
+		auto shape = QPainterPath();
+		const auto radius = style::ConvertScale(28);
+		shape.addRoundedRect(QRectF(rect()), radius, radius);
+		setMask(QRegion(shape.toFillPolygon().toPolygon()));
+		_panel->show();
+	}
+
+protected:
+	void doSetInnerFocus() override {
+		_panel->setInnerFocus();
+	}
+
+private:
+	const not_null<Window::SectionWidget*> _panel;
+};
 
 // Mokagram: горизонтальная панель меню (сверху или снизу области чата).
 // Её занимаемая высота анимируется свойством "moka-progress".
@@ -188,6 +227,30 @@ void ClearBotStartToken(PeerData *peer) {
 	if (peer && peer->isUser() && peer->asUser()->isBot()) {
 		peer->asUser()->botInfo->startToken = QString();
 	}
+}
+
+[[nodiscard]] bool EntersOnItsOwn(
+		PeerId peerId,
+		const Window::SectionShow &params) {
+	using Way = Window::SectionShow::Way;
+	using OriginMessage = Window::SectionShow::OriginMessage;
+	if (params.fromNews || params.way == Way::Backward) {
+		return false;
+	} else if (const auto origin = std::get_if<OriginMessage>(&params.origin)) {
+		return (origin->id.peer != peerId);
+	}
+	return true;
+}
+
+[[nodiscard]] Window::SessionController *LocalDraftWindow(
+		not_null<Data::Thread*> thread) {
+	const auto session = &thread->session();
+	for (const auto &window : session->windows()) {
+		if (window->activeChatCurrent().thread() == thread) {
+			return window;
+		}
+	}
+	return session->tryResolveWindow();
 }
 
 base::options::toggle ForceComposeSearchOneColumn({
@@ -472,12 +535,21 @@ MainWidget::MainWidget(
 	session().changes().entryUpdates(
 		Data::EntryUpdate::Flag::LocalDraftSet
 	) | rpl::on_next([=](const Data::EntryUpdate &update) {
+		const auto thread = update.entry->asThread();
+		const auto sublist = thread->asSublist();
+		if (thread->asTopic() || (sublist && sublist->parentChat())) {
+			if (LocalDraftWindow(thread) != controller.get()) {
+				return;
+			}
+			session().local().unregisterDraftSource(
+				thread->owningHistory(),
+				Data::DraftKey::Local(
+					thread->topicRootId(),
+					thread->monoforumPeerId()));
+		}
 		auto params = Window::SectionShow();
 		params.reapplyLocalDraft = true;
-		controller->showThread(
-			update.entry->asThread(),
-			ShowAtUnreadMsgId,
-			params);
+		controller->showThread(thread, ShowAtUnreadMsgId, params);
 		controller->hideLayer();
 	}, lifetime());
 
@@ -554,6 +626,9 @@ MainWidget::MainWidget(
 }
 
 MainWidget::~MainWidget() {
+	// ~HistoryWidget may stop a voice, don't handle that in a dying window.
+	lifetime().destroy();
+	_player.destroy();
 	if (_controller->activeChatCurrent()) {
 		session().api().saveCurrentDraftToCloud();
 	}
@@ -600,7 +675,7 @@ auto MainWidget::floatPlayerGetSection(Window::Column column)
 -> not_null<Media::Player::FloatSectionDelegate*> {
 	if (isThreeColumn()) {
 		if (_dialogs && column == Window::Column::First) {
-			return _dialogs;
+			return firstColumn();
 		} else if (column == Window::Column::Second
 			|| !_dialogs
 			|| !_thirdSection) {
@@ -612,7 +687,7 @@ auto MainWidget::floatPlayerGetSection(Window::Column column)
 		return _thirdSection;
 	} else if (isNormalColumn()) {
 		if (_dialogs && column == Window::Column::First) {
-			return _dialogs;
+			return firstColumn();
 		} else if (_mainSection) {
 			return _mainSection;
 		}
@@ -623,7 +698,7 @@ auto MainWidget::floatPlayerGetSection(Window::Column column)
 		return _history;
 	}
 	Assert(_dialogs != nullptr);
-	return _dialogs;
+	return firstColumn();
 }
 
 void MainWidget::floatPlayerEnumerateSections(Fn<void(
@@ -631,7 +706,7 @@ void MainWidget::floatPlayerEnumerateSections(Fn<void(
 		Window::Column widgetColumn)> callback) {
 	if (isThreeColumn()) {
 		if (_dialogs) {
-			callback(_dialogs, Window::Column::First);
+			callback(firstColumn(), Window::Column::First);
 		}
 		if (_mainSection) {
 			callback(_mainSection, Window::Column::Second);
@@ -643,7 +718,7 @@ void MainWidget::floatPlayerEnumerateSections(Fn<void(
 		}
 	} else if (isNormalColumn()) {
 		if (_dialogs) {
-			callback(_dialogs, Window::Column::First);
+			callback(firstColumn(), Window::Column::First);
 		}
 		if (_mainSection) {
 			callback(_mainSection, Window::Column::Second);
@@ -657,7 +732,7 @@ void MainWidget::floatPlayerEnumerateSections(Fn<void(
 			callback(_history, Window::Column::Second);
 		} else {
 			Assert(_dialogs != nullptr);
-			callback(_dialogs, Window::Column::First);
+			callback(firstColumn(), Window::Column::First);
 		}
 	}
 }
@@ -797,7 +872,7 @@ bool MainWidget::filesOrForwardDrop(
 	}
 	if (data->hasFormat(u"application/x-td-forward"_q)) {
 		auto draft = Data::ForwardDraft{
-			.ids = session().data().takeMimeForwardIds(),
+			.ids = session().data().takeMimeForwardIds(data),
 		};
 		if (setForwardDraft(thread, std::move(draft))) {
 			return true;
@@ -844,9 +919,9 @@ void MainWidget::textDrop(
 		thread,
 		text,
 		[=](const QString &text) {
-			(_mainSection
+			return _mainSection
 				? _mainSection->insertTextAtCursor(text)
-				: _history->insertTextAtCursor(text));
+				: _history->insertTextAtCursor(text);
 		});
 }
 
@@ -946,9 +1021,10 @@ void MainWidget::searchMessages(
 		return;
 	}
 	auto tags = Data::SearchTagsFromQuery(query);
-	const auto archiveWindow = (_controller->windowId().type
-		== Window::SeparateType::Archive);
+	const auto type = _controller->windowId().type;
+	const auto archiveWindow = (type == Window::SeparateType::Archive);
 	if (_dialogs
+		&& (type != Window::SeparateType::News)
 		&& (!archiveWindow || inChat.folder())
 		&& (!ForceComposeSearchOneColumn.value()
 			|| !isOneColumn()
@@ -964,6 +1040,7 @@ void MainWidget::searchMessages(
 			.query = tags.empty() ? query : QString(),
 		};
 		state.tab = state.defaultTabForMe();
+		closeFirstSection(anim::type::instant);
 		_dialogs->searchMessages(std::move(state));
 		if (isOneColumn()) {
 			_controller->clearSectionStack();
@@ -1126,6 +1203,7 @@ void MainWidget::playerHeightUpdated() {
 	if (!_playerHeight && _player->isHidden()) {
 		const auto state = Media::Player::instance()->getState(Media::Player::instance()->getActiveType());
 		if (!state.id || Media::Player::IsStoppedOrStopping(state.state)) {
+			_player->lifetime().destroy();
 			_player.destroyDelayed();
 		}
 	}
@@ -1440,13 +1518,19 @@ void MainWidget::setInnerFocus() {
 			widget->setInnerFocus();
 		}
 	};
-	if (_dialogs && _dialogs->searchHasFocus()) {
+	if (_firstSection && Ui::InFocusChain(_firstSection.data())) {
+		setTo(_firstSection);
+	} else if (_dialogs
+		&& !_dialogs->isHidden()
+		&& _dialogs->searchHasFocus()) {
 		setTo(_dialogs);
 	} else if (_hider || !_history->peer()) {
 		if (!_hider && _mainSection) {
 			setTo(_mainSection);
 		} else if (!_hider && _thirdSection) {
 			setTo(_thirdSection);
+		} else if (_firstSection) {
+			setTo(_firstSection);
 		} else if (_dialogs) {
 			setTo(_dialogs);
 		} else {
@@ -1567,7 +1651,8 @@ void MainWidget::showHistory(
 		}
 		const auto unavailable = peer->computeUnavailableReason();
 		if (!unavailable.isEmpty()) {
-			if (!isPrimary()) {
+			if (!isPrimary()
+				&& (windowId().type != Window::SeparateType::News)) {
 				_controller->window().close();
 			} else if (params.activation != anim::activation::background) {
 				_controller->show(Ui::MakeInformBox(unavailable));
@@ -1576,7 +1661,12 @@ void MainWidget::showHistory(
 			return;
 		}
 	}
+	if (peerId && EntersOnItsOwn(peerId, params)) {
+		session().api().newsVisit().channelEntered(
+			session().data().peer(peerId));
+	}
 	if ((IsServerMsgId(showAtMsgId) || Data::IsScheduledMsgId(showAtMsgId))
+		&& !params.fromNews
 		&& _mainSection
 		&& _mainSection->showMessage(peerId, params, showAtMsgId)) {
 		session().data().hideShownSpoilers();
@@ -1594,7 +1684,7 @@ void MainWidget::showHistory(
 		_controller->window().activate();
 	}
 
-	if (peerId && OptionUseNewChatView.value()) {
+	if (peerId && (OptionUseNewChatView.value() || params.fromNews)) {
 		const auto history = session().data().history(peerId);
 		if (showAtMsgId == ShowAndStartBotMsgId) {
 			if (const auto user = history->peer->asUser()) {
@@ -1665,6 +1755,8 @@ void MainWidget::showHistory(
 			showAtMsgId,
 			params.highlight);
 		memento->setSilentMissingMessage(params.silentMissingMessage);
+		memento->setFromNews(params.fromNews);
+		memento->setVideoTimestamp(params.videoTimestamp);
 		using OriginMessage = SectionShow::OriginMessage;
 		if (const auto origin = std::get_if<OriginMessage>(&params.origin)) {
 			if (origin->id && origin->id.peer == peerId) {
@@ -1760,7 +1852,7 @@ void MainWidget::showHistory(
 		}
 		if (!peerId) {
 			if (isOneColumn()) {
-				return _dialogs && _dialogs->isHidden();
+				return _dialogs && firstColumn()->isHidden();
 			} else {
 				return false;
 			}
@@ -1770,7 +1862,7 @@ void MainWidget::showHistory(
 				return false;
 			}
 			return (_mainSection != nullptr)
-				|| (isOneColumn() && _dialogs && !_dialogs->isHidden());
+				|| (isOneColumn() && _dialogs && !firstColumn()->isHidden());
 		}
 		if (back || way == Way::Forward) {
 			return true;
@@ -1813,20 +1905,18 @@ void MainWidget::showHistory(
 		Assert(_dialogs != nullptr);
 		_history->hide();
 		if (!_showAnimation) {
-			if (animationParams) {
-				auto direction = back ? Window::SlideDirection::FromLeft : Window::SlideDirection::FromRight;
-				_dialogs->showAnimated(direction, animationParams);
-			} else {
-				_dialogs->showFast();
-			}
+			const auto direction = back
+				? Window::SlideDirection::FromLeft
+				: Window::SlideDirection::FromRight;
+			showFirstColumn(direction, animationParams);
 		}
 	} else {
 		const auto nowActivePeer = _controller->activeChatCurrent().peer();
 		if (nowActivePeer && nowActivePeer != wasActivePeer) {
 			session().api().views().removeIncremented(nowActivePeer);
 		}
-		if (isOneColumn() && _dialogs && !_dialogs->isHidden()) {
-			_dialogs->hide();
+		if (isOneColumn() && _dialogs && !firstColumn()->isHidden()) {
+			firstColumn()->hide();
 		}
 		if (!_showAnimation) {
 			if (!animationParams.oldContentCache.isNull()) {
@@ -1881,6 +1971,10 @@ void MainWidget::showMessage(
 	if (!v::is_null(params.origin)) {
 		if (_mainSection) {
 			if (_mainSection->showMessage(peerId, params, itemId)) {
+				if (EntersOnItsOwn(peerId, params)) {
+					session().api().newsVisit().channelEntered(
+						item->history()->peer);
+				}
 				if (params.activation != anim::activation::background) {
 					_controller->window().activate();
 					_controller->window().hideSettingsAndLayer();
@@ -1925,6 +2019,97 @@ void MainWidget::showForum(
 	if (params.activation != anim::activation::background) {
 		_controller->window().hideSettingsAndLayer();
 	}
+}
+
+void MainWidget::showFirstSection(
+		std::shared_ptr<Window::SectionMemento> memento,
+		anim::type animated) {
+	if (!_dialogs || _controller->window().locked()) {
+		return;
+	}
+	const auto animate = (animated == anim::type::normal)
+		&& !_showAnimation;
+	auto params = Window::SectionSlideParams();
+	if (isOneColumn() && isMainSectionShown()) {
+		if (animate) {
+			params = prepareShowAnimation(false, false);
+		}
+		_controller->clearSectionStack(SectionShow(
+			SectionShow::Way::ClearStack,
+			anim::type::instant));
+		if (isMainSectionShown()) {
+			params = Window::SectionSlideParams();
+		}
+	}
+	if (_firstSection
+		&& _firstSection->showInternal(memento.get(), SectionShow(animated))) {
+		if (params && !_firstSection->isHidden()) {
+			_firstSection->showAnimated(
+				Window::SlideDirection::FromRight,
+				params);
+		}
+	} else {
+		closeFirstSection(anim::type::instant);
+
+		const auto shown = !_dialogs->isHidden();
+		const auto focused = Ui::InFocusChain(_dialogs.get());
+		_a_dialogsWidth.stop();
+		_firstSection = memento->createWidget(
+			this,
+			_controller,
+			Window::Column::First,
+			_dialogs->geometry());
+		updateControlsGeometry();
+
+		if (shown && animate && !params) {
+			params.oldContentCache = Ui::GrabWidget(_dialogs.get());
+		}
+		if (focused) {
+			setFocus();
+		}
+		_dialogs->hide();
+		if (shown) {
+			showFirstColumn(Window::SlideDirection::FromRight, params);
+		}
+		floatPlayerCheckVisibility();
+		orderWidgets();
+	}
+	if (!_firstSection->isHidden()) {
+		_firstSection->setInnerFocus();
+		_controller->widget()->setInnerFocus();
+	}
+}
+
+void MainWidget::closeFirstSection(anim::type animated) {
+	if (!_firstSection
+		|| (windowId().type == Window::SeparateType::News)) {
+		return;
+	}
+	const auto shown = !_firstSection->isHidden();
+	const auto focused = Ui::InFocusChain(_firstSection.data());
+	auto params = Window::SectionSlideParams();
+	if (shown
+		&& (animated == anim::type::normal)
+		&& !_showAnimation
+		&& !_controller->window().locked()) {
+		params.oldContentCache = _firstSection->grabForShowAnimation(params);
+	}
+	if (focused) {
+		setFocus();
+	}
+	_firstSection.destroy();
+	if (shown) {
+		showFirstColumn(Window::SlideDirection::FromLeft, params);
+	}
+	updateDialogsWidthAnimated();
+	floatPlayerCheckVisibility();
+	if (focused && !params) {
+		_controller->widget()->setInnerFocus();
+	}
+}
+
+Window::SectionWidget *MainWidget::firstSection() const {
+	return _firstSection.data();
 }
 
 PeerData *MainWidget::peer() const {
@@ -1984,7 +2169,8 @@ bool MainWidget::saveSectionInStack(
 
 void MainWidget::showSection(
 		std::shared_ptr<Window::SectionMemento> memento,
-		const SectionShow &params) {
+		const SectionShow &requested) {
+	auto params = requested;
 	if (_mainSection && _mainSection->showInternal(
 			memento.get(),
 			params)) {
@@ -2027,6 +2213,69 @@ void MainWidget::showSection(
 	updateColumnLayout();
 
 	showNewSection(std::move(memento), params);
+}
+
+Window::SectionWidget *MainWidget::musicSection() const {
+	return static_cast<Window::SectionWidget*>(
+		property("mokaMusicSection").value<QObject*>());
+}
+
+bool MainWidget::showMusicSection(
+		std::shared_ptr<Window::SectionMemento> memento) {
+	const auto minimum = style::ConvertScale(kMusicColumnMinWidth);
+	const auto thirdWidth = _thirdSection ? _thirdColumnWidth : 0;
+	if (isOneColumn() || MusicDockSpace(
+			width(), _dialogs ? _dialogsWidth : 0, thirdWidth) < minimum) {
+		return false;
+	}
+	auto section = memento->createWidget(
+		this,
+		_controller,
+		Window::Column::Third,
+		QRect(0, 0, minimum, height()));
+	if (!section) {
+		return false;
+	}
+	const auto previous = musicSection();
+	const auto next = section.release();
+	setProperty("mokaMusicSection", QVariant::fromValue<QObject*>(next));
+	if (previous) {
+		previous->hide();
+		previous->deleteLater();
+	}
+	// Mokagram: the player has its own divider, even in overlay mode.
+	const auto resize = Ui::CreateChild<Ui::ResizeArea>(next);
+	resize->setObjectName(kMusicDividerName);
+	resize->addMoveLeftCallback([=, this](int globalLeft) {
+		if (musicSection() != next) {
+			return;
+		}
+		const auto right = next->mapToGlobal(QPoint(next->width(), 0)).x();
+		const auto preferred = std::clamp(
+			right - globalLeft,
+			minimum,
+			style::ConvertScale(kMusicColumnMaxWidth));
+		if (preferred != next->width()
+			&& preferred != property("mokaMusicColumnWidth").toInt()) {
+			setProperty("mokaMusicColumnWidth", preferred);
+			updateControlsGeometry();
+		}
+	});
+	next->sizeValue() | rpl::on_next([=](QSize size) {
+		resize->setGeometry(0, 0, st::historyResizeWidth, size.height());
+	}, resize->lifetime());
+	resize->show();
+	next->removeRequests() | rpl::on_next([=, this] {
+		if (musicSection() == next) {
+			setProperty("mokaMusicSection", QVariant());
+			next->hide();
+			next->deleteLater();
+			updateControlsGeometry();
+		}
+	}, next->lifetime());
+	updateControlsGeometry();
+	next->showFast();
+	return true;
 }
 
 // Mokagram: TikTok uses the third column without saving an open site
@@ -2164,14 +2413,32 @@ void MainWidget::showNewSection(
 		thirdSectionTop,
 		_thirdColumnWidth,
 		height() - thirdSectionTop);
-	auto newThirdSection = (isThreeColumn() && params.thirdColumn)
+	const auto mainSectionTop = getMainSectionTop();
+	const auto newMainGeometry = QRect(
+		_history->x(),
+		mainSectionTop,
+		_history->width(),
+		height() - mainSectionTop);
+	const auto third = isThreeColumn() && params.thirdColumn;
+	const auto layerRect = parentWidget()->rect();
+	if (Info::Profile::ShowBotWidgetPageWhenReady(
+			_controller,
+			this,
+			memento.get(),
+			params,
+			layerRect,
+			third ? newThirdGeometry : newMainGeometry,
+			third,
+			animatesNewSection(params, third))) {
+		return;
+	}
+	auto newThirdSection = third
 		? memento->createWidget(
 			this,
 			_controller,
 			Column::Third,
 			newThirdGeometry)
 		: nullptr;
-	const auto layerRect = parentWidget()->rect();
 	if (newThirdSection) {
 		saveInStack = false;
 	} else if (auto layer = memento->createLayer(_controller, layerRect)) {
@@ -2188,12 +2455,6 @@ void MainWidget::showNewSection(
 
 	_a_dialogsWidth.stop();
 
-	auto mainSectionTop = getMainSectionTop();
-	auto newMainGeometry = QRect(
-		_history->x(),
-		mainSectionTop,
-		_history->width(),
-		height() - mainSectionTop);
 	auto newMainSection = newThirdSection
 		? nullptr
 		: memento->createWidget(
@@ -2207,25 +2468,9 @@ void MainWidget::showNewSection(
 		&& !newThirdSection
 		&& (_mainSection != nullptr);
 
-	auto animatedShow = [&] {
-		if (_showAnimation
-			|| Core::App().passcodeLocked()
-			|| (params.animated == anim::type::instant)
-			|| memento->instant()) {
-			return false;
-		}
-		if (fromBottom) {
-			return true;
-		}
-		if (!isOneColumn() && params.way == SectionShow::Way::ClearStack) {
-			return false;
-		} else if (isOneColumn()
-			|| (newThirdSection && _thirdSection)
-			|| (newMainSection && isMainSectionShown())) {
-			return true;
-		}
-		return false;
-	}();
+	auto animatedShow = animatesNewSection(
+		params,
+		(newThirdSection != nullptr));
 	auto animationParams = animatedShow
 		? (newThirdSection
 			? prepareThirdSectionAnimation(newThirdSection)
@@ -2284,7 +2529,7 @@ void MainWidget::showNewSection(
 
 		_history->hide();
 		if (isOneColumn() && _dialogs) {
-			_dialogs->hide();
+			firstColumn()->hide();
 		}
 	}
 
@@ -2305,6 +2550,24 @@ void MainWidget::showNewSection(
 
 	floatPlayerCheckVisibility();
 	orderWidgets();
+}
+
+bool MainWidget::animatesNewSection(
+		const SectionShow &params,
+		bool third) const {
+	if (_showAnimation
+		|| Core::App().passcodeLocked()
+		|| (params.animated == anim::type::instant)) {
+		return false;
+	} else if (params.slideFromBottom && !third && _mainSection) {
+		return true;
+	} else if (!isOneColumn()
+		&& (params.way == SectionShow::Way::ClearStack)) {
+		return false;
+	}
+	return isOneColumn()
+		|| (third && _thirdSection)
+		|| (!third && isMainSectionShown());
 }
 
 void MainWidget::checkMainSectionToLayer() {
@@ -2466,7 +2729,7 @@ void MainWidget::showNonPremiumLimitToast(bool download) {
 	const auto parent = _mainSection
 		? ((QWidget*)_mainSection.data())
 		: (_dialogs && _history->isHidden())
-		? ((QWidget*)_dialogs.get())
+		? ((QWidget*)firstColumn())
 		: ((QWidget*)_history.get());
 	const auto link = download
 		? tr::lng_limit_download_subscribe_link(tr::now)
@@ -2674,9 +2937,15 @@ void MainWidget::dialogsToUp() {
 }
 
 void MainWidget::checkActivation() {
+	if (_dialogs) {
+		_dialogs->checkActivation();
+	}
 	_history->checkActivation();
 	if (_mainSection) {
 		_mainSection->checkActivation();
+	}
+	if (_firstSection) {
+		_firstSection->checkActivation();
 	}
 }
 
@@ -2731,7 +3000,7 @@ int MainWidget::getThirdSectionTop() const {
 
 void MainWidget::hideAll() {
 	if (_dialogs) {
-		_dialogs->hide();
+		firstColumn()->hide();
 	}
 	_history->hide();
 	if (_mainSection) {
@@ -2776,11 +3045,11 @@ void MainWidget::showAll() {
 			_history->updateControlsGeometry();
 		} else {
 			Assert(_dialogs != nullptr);
-			_dialogs->showFast();
+			showFirstColumn(Window::SlideDirection::FromLeft, {});
 			_history->hide();
 		}
 		if (_dialogs && isMainSectionShown()) {
-			_dialogs->hide();
+			firstColumn()->hide();
 		}
 	} else {
 		if (_sideShadow) {
@@ -2790,7 +3059,7 @@ void MainWidget::showAll() {
 			_hider->show();
 		}
 		if (_dialogs) {
-			_dialogs->showFast();
+			showFirstColumn(Window::SlideDirection::FromLeft, {});
 		}
 		if (_mainSection) {
 			_mainSection->show();
@@ -2898,7 +3167,25 @@ void MainWidget::updateControlsGeometry() {
 		: isOneColumn()
 		? width()
 		: 0;
-	if (isOneColumn()) {
+	const auto oneColumn = isOneColumn();
+	const auto thirdSectionWidth = (!oneColumn && _thirdSection)
+		? _thirdColumnWidth
+		: 0;
+	const auto music = musicSection();
+	const auto minimum = style::ConvertScale(kMusicColumnMinWidth);
+	const auto maximum = style::ConvertScale(kMusicColumnMaxWidth);
+	// Mokagram: keep the chosen player width independent of other columns.
+	const auto preferred = music ? property("mokaMusicColumnWidth").toInt() : 0;
+	const auto wanted = preferred ? std::clamp(preferred, minimum, maximum) : 0;
+	auto musicWidth = 0;
+	if (music && !oneColumn) {
+		const auto space = width() - thirdSectionWidth - st::columnMinimalWidthMain;
+		if (MusicDockSpace(width(), dialogsWidth, thirdSectionWidth) >= minimum) {
+			dialogsWidth = std::min(dialogsWidth, space - minimum);
+			musicWidth = std::min(space - dialogsWidth, wanted ? wanted : maximum);
+		}
+	}
+	if (oneColumn) {
 		PlaceDockBars(dock, 0, dialogsWidth, height());
 		if (_callTopBar) {
 			_callTopBar->resizeToWidth(dialogsWidth);
@@ -2924,12 +3211,16 @@ void MainWidget::updateControlsGeometry() {
 				mainSectionGeometry,
 				_contentScrollAddToY);
 		}
+		if (_firstSection) {
+			_firstSection->setGeometryWithTopMoved(
+				mainSectionGeometry,
+				_contentScrollAddToY);
+		}
 		_history->setGeometryWithTopMoved(
 			mainSectionGeometry,
 			_contentScrollAddToY);
 		if (_hider) _hider->setGeometry(0, 0, dialogsWidth, height());
 	} else {
-		auto thirdSectionWidth = _thirdSection ? _thirdColumnWidth : 0;
 		if (_thirdSection) {
 			auto thirdSectionTop = getThirdSectionTop();
 			_thirdSection->setGeometry(
@@ -2945,6 +3236,9 @@ void MainWidget::updateControlsGeometry() {
 				dialogsWidth,
 				width() - st::columnMinimalWidthMain);
 			_dialogs->setGeometryToLeft(0, 0, dialogsWidth, height());
+		}
+		if (_firstSection) {
+			_firstSection->setGeometryToLeft(0, 0, dialogsWidth, height());
 		}
 		if (_sideShadow) {
 			_sideShadow->setGeometryToLeft(
@@ -2962,7 +3256,8 @@ void MainWidget::updateControlsGeometry() {
 		}
 		const auto mainSectionWidth = width()
 			- dialogsWidth
-			- thirdSectionWidth;
+			- thirdSectionWidth
+			- musicWidth;
 		PlaceDockBars(dock, dialogsWidth, mainSectionWidth, height());
 		if (_callTopBar) {
 			_callTopBar->resizeToWidth(mainSectionWidth);
@@ -3013,6 +3308,29 @@ void MainWidget::updateControlsGeometry() {
 
 	// Mokagram: островок музыки держится по центру чата.
 	Mokagram::Music::UpdateIsland(this, _controller, _history.get(), false);
+	if (music) {
+		if (musicWidth > 0) {
+			const auto right = width() - thirdSectionWidth;
+			const auto top = getThirdSectionTop();
+			music->setGeometry(right - musicWidth, top, musicWidth, height() - top);
+			music->raise();
+			music->show();
+		} else if (!music->isHidden()) {
+			// Mokagram: move the existing widget so an active search survives.
+			music->hide();
+			InvokeQueued(this, [=, this] {
+				if (musicSection() != music || !music->isHidden()) {
+					return;
+				}
+				setProperty("mokaMusicSection", QVariant());
+				if (const auto divider = music->findChild<QWidget*>(kMusicDividerName, Qt::FindDirectChildrenOnly)) {
+					divider->hide();
+				}
+				_controller->showLayer(std::make_unique<MusicPanelLayer>(music),
+					Ui::LayerOption::KeepOther);
+			});
+		}
+	}
 	floatPlayerUpdatePositions();
 }
 
@@ -3102,8 +3420,20 @@ void MainWidget::ensureThirdColumnResizeAreaCreated() {
 	auto moveLeftCallback = [=](int globalLeft) {
 		const auto newWidth = mapToGlobal(QPoint(width(), 0)).x() - globalLeft;
 		if (tiktokColumnShown()) {
-			Mokagram::TikTok::SetColumnWidth(*this, newWidth);
-			updateControlsGeometry();
+			// Mokagram: layout changes can remove the resize area. Finish
+			// dispatching its mouse event before resizing the native view.
+			const auto area = QPointer<Ui::ResizeArea>(
+				_thirdColumnResizeArea.data());
+			InvokeQueued(this, [=, this] {
+				if (!area || !tiktokColumnShown()) {
+					return;
+				}
+				const auto previous = Mokagram::TikTok::ColumnWidth(*this);
+				Mokagram::TikTok::SetColumnWidth(*this, newWidth);
+				if (Mokagram::TikTok::ColumnWidth(*this) != previous) {
+					updateControlsGeometry();
+				}
+			});
 		} else {
 			_controller->columns().setThirdColumnWidth(newWidth);
 		}
@@ -3142,6 +3472,30 @@ void MainWidget::updateDialogsWidthAnimated() {
 			st::dialogsWidthDuration,
 			anim::easeOutCirc);
 		updateControlsGeometry();
+	}
+}
+
+Window::AbstractSectionWidget *MainWidget::firstColumn() const {
+	if (_firstSection) {
+		return _firstSection.data();
+	}
+	return _dialogs.get();
+}
+
+void MainWidget::showFirstColumn(
+		Window::SlideDirection direction,
+		const Window::SectionSlideParams &params) {
+	const auto reveal = [&](auto &&widget) {
+		if (params) {
+			widget->showAnimated(direction, params);
+		} else {
+			widget->showFast();
+		}
+	};
+	if (_firstSection) {
+		reveal(_firstSection);
+	} else {
+		reveal(_dialogs);
 	}
 }
 
@@ -3291,10 +3645,23 @@ bool MainWidget::eventFilter(QObject *o, QEvent *e) {
 		if (widget && (widget->window() == window())) {
 			const auto event = static_cast<QMouseEvent*>(e);
 			if (event->button() == Qt::BackButton) {
+				const auto fromFirstSection = _firstSection
+					&& (widget == _firstSection.data()
+						|| _firstSection->isAncestorOf(widget)
+						|| (!_firstSection->isHidden()
+							&& (windowId().type
+								== Window::SeparateType::News)));
 				if (!Core::App().hideMediaView()
-					&& !_controller->window().closeLayerByBackButton()
-					&& (!_dialogs || !_dialogs->cancelSearchByMouseBack())) {
-					handleHistoryBack();
+					&& !_controller->window().closeLayerByBackButton()) {
+					if (fromFirstSection) {
+						if (!_firstSection->showBackInternal()) {
+							closeFirstSection(anim::type::normal);
+						}
+					} else if (!_dialogs
+						|| _dialogs->isHidden()
+						|| !_dialogs->cancelSearchByMouseBack()) {
+						handleHistoryBack();
+					}
 				}
 				return true;
 			}
@@ -3321,6 +3688,12 @@ void MainWidget::handleAdaptiveLayoutUpdate() {
 
 void MainWidget::handleHistoryBack() {
 	if (_mainSection && _mainSection->showBackInternal()) {
+		return;
+	} else if (_firstSection) {
+		_controller->showBackFromStack();
+		if (_firstSection && !_firstSection->isHidden()) {
+			_firstSection->setInnerFocus();
+		}
 		return;
 	}
 	const auto openedFolder = _controller->openedFolder().current();
@@ -3403,7 +3776,8 @@ void MainWidget::updateWindowAdaptiveLayout() {
 
 	auto useSmallColumnWidth = !isOneColumn()
 		&& !dialogsWidthRatio
-		&& !_controller->chatsForceDisplayWide();
+		&& !_controller->chatsForceDisplayWide()
+		&& !_firstSection;
 	_dialogsWidth = !_dialogs
 		? 0
 		: useSmallColumnWidth
@@ -3431,7 +3805,9 @@ void MainWidget::activate() {
 	if (_showAnimation) {
 		return;
 	}
-	if (_mainSection) {
+	if (_firstSection && Ui::InFocusChain(_firstSection.data())) {
+		_firstSection->setInnerFocus();
+	} else if (_mainSection) {
 		_mainSection->setInnerFocus();
 	} else if (_hider) {
 		Assert(_dialogs != nullptr);
@@ -3440,6 +3816,8 @@ void MainWidget::activate() {
 		// A window without a chats list can be empty while its topic loads.
 		if (_history->peer()) {
 			_history->activate();
+		} else if (_firstSection) {
+			_firstSection->setInnerFocus();
 		} else if (_dialogs) {
 			_dialogs->setInnerFocus();
 		}

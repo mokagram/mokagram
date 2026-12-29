@@ -14,6 +14,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/audio/media_audio.h"
 #include "media/media_common.h"
 
+#include <optional>
+#include <utility>
+
 #ifdef Q_OS_MACOS
 #include "media/streaming/media_streaming_native_frame_mac.h"
 
@@ -40,7 +43,8 @@ using ::Media::ValidFrameSize;
 
 [[nodiscard]] QImage ConvertToARGB32(
 		FrameFormat format,
-		const FrameYUV &data) {
+		const FrameYUV &data,
+		FFmpeg::SwscalePointer &swscale) {
 	Expects(data.y.data != nullptr);
 	Expects(data.u.data != nullptr);
 	Expects((format == FrameFormat::NV12) || (data.v.data != nullptr));
@@ -54,13 +58,16 @@ using ::Media::ValidFrameSize;
 	if (result.isNull()) {
 		return QImage();
 	}
-	const auto swscale = FFmpeg::MakeSwscalePointer(
+	// Mokagram: the existing helper replaces the context only when
+	// source size or pixel format changes.
+	swscale = FFmpeg::MakeSwscalePointer(
 		data.size,
 		(format == FrameFormat::YUV420
 			? AV_PIX_FMT_YUV420P
 			: AV_PIX_FMT_NV12),
 		data.size,
-		AV_PIX_FMT_BGRA);
+		AV_PIX_FMT_BGRA,
+		&swscale);
 	if (!swscale) {
 		return QImage();
 	}
@@ -185,6 +192,9 @@ private:
 	rpl::event_stream<> _checkNextFrame;
 	rpl::event_stream<> _waitingForData;
 	base::flat_map<const Instance*, FrameRequest> _requests;
+	// Mokagram: derived request state owned by the rasterizer queue.
+	mutable std::optional<std::pair<QSize, QSize>> _lastOriginalResize;
+	int _nativeFrameRequests = 0;
 
 	bool _queued = false;
 	base::ConcurrentTimer _readFramesTimer;
@@ -375,7 +385,13 @@ crl::time VideoTrackObject::computeDuration() const {
 }
 
 auto VideoTrackObject::readFrame(not_null<Frame*> frame) -> FrameResult {
-	if (const auto error = ReadNextFrame(_stream)) {
+	auto error = FFmpeg::AvErrorWrap();
+	if (_options.frameSeek == FrameSeek::Backward && _initialSkippingFrame) {
+		_stream.decodedFrame = base::take(_initialSkippingFrame);
+	} else {
+		error = ReadNextFrame(_stream);
+	}
+	if (error) {
 		if (error.code() == AVERROR_EOF) {
 			if (!_options.loop) {
 				frame->position = kFinishedPosition;
@@ -409,6 +425,7 @@ auto VideoTrackObject::readFrame(not_null<Frame*> frame) -> FrameResult {
 		fail(Error::InvalidData);
 		return FrameResult::Error;
 	}
+	frame->pts = FramePts(_stream);
 	std::swap(frame->decoded, _stream.decodedFrame);
 	std::swap(frame->transferred, _stream.transferredFrame);
 	frame->index = _frameIndex++;
@@ -425,6 +442,11 @@ void VideoTrackObject::fillRequests(not_null<Frame*> frame) const {
 		}
 		if (i == frame->prepared.end() || i->first > instance) {
 			i = frame->prepared.emplace(instance, request).first;
+		} else if (i->second.request != request
+			|| i->second.request.strict != request.strict) {
+			// Mokagram: use the latest request when this frame slot is recycled.
+			i->second.request = request;
+			i->second.image = QImage();
 		}
 		++i;
 	}
@@ -434,35 +456,38 @@ void VideoTrackObject::fillRequests(not_null<Frame*> frame) const {
 }
 
 QSize VideoTrackObject::chooseOriginalResize(QSize encoded) const {
-	auto chosen = QSize();
-	if (FFmpeg::RotationSwapWidthHeight(_stream.rotation)) {
-		encoded.transpose();
+	if (_lastOriginalResize && _lastOriginalResize->first == encoded) {
+		return _lastOriginalResize->second;
 	}
-	for (const auto &[_, request] : _requests) {
-		const auto resize = request.blurredBackground
-			? CalculateResizeFromOuter(request.outer, encoded)
-			: request.resize;
-		if (resize.isEmpty()) {
-			return QSize();
+	auto compute = [this, encoded]() mutable {
+		auto chosen = QSize();
+		if (FFmpeg::RotationSwapWidthHeight(_stream.rotation)) {
+			encoded.transpose();
 		}
-		const auto byWidth = (resize.width() >= chosen.width());
-		const auto byHeight = (resize.height() >= chosen.height());
-		if (byWidth && byHeight) {
-			chosen = resize;
-		} else if (byWidth || byHeight) {
-			return QSize();
+		for (const auto &[_, request] : _requests) {
+			const auto resize = request.blurredBackground
+				? CalculateResizeFromOuter(request.outer, encoded)
+				: request.resize;
+			if (resize.isEmpty()) {
+				return QSize();
+			}
+			const auto byWidth = (resize.width() >= chosen.width());
+			const auto byHeight = (resize.height() >= chosen.height());
+			if (byWidth && byHeight) {
+				chosen = resize;
+			} else if (byWidth || byHeight) {
+				return QSize();
+			}
 		}
-	}
+		return chosen;
+	};
+	const auto chosen = compute();
+	_lastOriginalResize.emplace(encoded, chosen);
 	return chosen;
 }
 
 bool VideoTrackObject::requireARGB32() const {
-	for (const auto &[_, request] : _requests) {
-		if (!request.requireARGB32) {
-			return false;
-		}
-	}
-	return true;
+	return _nativeFrameRequests == 0;
 }
 
 void VideoTrackObject::rasterizeFrame(not_null<Frame*> frame) {
@@ -672,17 +697,41 @@ void VideoTrackObject::addTimelineDelay(crl::time delayed) {
 void VideoTrackObject::updateFrameRequest(
 		const Instance *instance,
 		const FrameRequest &request) {
-	_requests[instance] = request;
+	const auto [i, added] = _requests.try_emplace(instance, request);
+	if (added) {
+		_lastOriginalResize.reset();
+		if (!request.requireARGB32) {
+			++_nativeFrameRequests;
+		}
+		return;
+	}
+	const auto &old = i->second;
+	if (old.resize != request.resize
+		|| old.outer != request.outer
+		|| old.blurredBackground != request.blurredBackground) {
+		_lastOriginalResize.reset();
+	}
+	if (old.requireARGB32 != request.requireARGB32) {
+		_nativeFrameRequests += request.requireARGB32 ? -1 : 1;
+	}
+	i->second = request;
 }
 
 void VideoTrackObject::removeFrameRequest(const Instance *instance) {
-	_requests.remove(instance);
+	if (const auto i = _requests.find(instance); i != _requests.end()) {
+		if (!i->second.requireARGB32) {
+			--_nativeFrameRequests;
+		}
+		_requests.erase(i);
+		_lastOriginalResize.reset();
+	}
 }
 
 bool VideoTrackObject::tryReadFirstFrame(FFmpeg::Packet &&packet) {
 	if (ProcessPacket(_stream, std::move(packet)).failed()) {
 		return false;
 	}
+	const auto backward = (_options.frameSeek == FrameSeek::Backward);
 	while (true) {
 		if (const auto error = ReadNextFrame(_stream)) {
 			if (error.code() == AVERROR_EOF) {
@@ -691,7 +740,7 @@ bool VideoTrackObject::tryReadFirstFrame(FFmpeg::Packet &&packet) {
 				}
 				// Return the last valid frame if we seek too far.
 				_stream.decodedFrame = std::move(_initialSkippingFrame);
-				return processFirstFrame();
+				return fillStateFromFrame() && processFirstFrame();
 			} else if (error.code() != AVERROR(EAGAIN) || _readTillEnd) {
 				return false;
 			} else {
@@ -700,10 +749,27 @@ bool VideoTrackObject::tryReadFirstFrame(FFmpeg::Packet &&packet) {
 			}
 		} else if (!fillStateFromFrame()) {
 			return false;
-		} else if (_syncTimePoint.trackTime >= _options.position) {
-			return processFirstFrame();
 		}
 
+		const auto reached = [&] {
+			if (const auto anchor = _options.videoSeekPts) {
+				const auto pts = FramePts(_stream);
+				return (_options.frameSeek == FrameSeek::Forward)
+					? (pts > *anchor)
+					: (pts >= *anchor);
+			}
+			return _syncTimePoint.trackTime >= _options.position;
+		}();
+		if (reached) {
+			if (backward && _initialSkippingFrame) {
+				// Keep the later frame for the next read.
+				std::swap(_initialSkippingFrame, _stream.decodedFrame);
+				if (!fillStateFromFrame()) {
+					return false;
+				}
+			}
+			return processFirstFrame();
+		}
 		// Seek was with AVSEEK_FLAG_BACKWARD so first we get old frames.
 		// Try skipping frames until one is after the requested position.
 		std::swap(_initialSkippingFrame, _stream.decodedFrame);
@@ -754,7 +820,11 @@ bool VideoTrackObject::processFirstFrame() {
 	if (frame.isNull()) {
 		return false;
 	}
-	_shared->init(std::move(frame), alpha, _syncTimePoint.trackTime);
+	_shared->init(
+		std::move(frame),
+		alpha,
+		_syncTimePoint.trackTime,
+		FramePts(_stream));
 	callReady();
 	queueReadFrames();
 	return true;
@@ -808,7 +878,6 @@ void VideoTrackObject::callReady() {
 			_stream.rotation),
 		.cover = frame->original,
 		.rotation = _stream.rotation,
-		.fps = _stream.fps,
 		.alpha = frame->alpha,
 	} });
 }
@@ -851,11 +920,13 @@ void VideoTrackObject::fail(Error error) {
 void VideoTrack::Shared::init(
 		QImage &&cover,
 		bool hasAlpha,
-		crl::time position) {
+		crl::time position,
+		int64 pts) {
 	Expects(!initialized());
 
 	_frames[0].original = std::move(cover);
 	_frames[0].position = position;
+	_frames[0].pts = pts;
 	_frames[0].format = FrameFormat::ARGB32;
 	_frames[0].alpha = hasAlpha;
 
@@ -1215,6 +1286,10 @@ crl::time VideoTrack::nextFrameDisplayTime() const {
 	return _shared->nextFrameDisplayTime();
 }
 
+int64 VideoTrack::framePts() const {
+	return _shared->frameForPaint()->pts;
+}
+
 crl::time VideoTrack::markFrameDisplayed(crl::time now) {
 	const auto result = _shared->markFrameDisplayed(now);
 
@@ -1264,10 +1339,18 @@ FrameWithInfo VideoTrack::frameWithInfo(const Instance *instance) {
 	const auto i = data.frame->prepared.find(instance);
 	const auto none = (i == data.frame->prepared.end());
 	if (none || i->second.request.requireARGB32) {
+		// Mokagram: record the request on the current frame as well, so
+		// repeated paints while paused don't enqueue the same update.
+		auto request = FrameRequest();
+		request.requireARGB32 = false;
+		if (none) {
+			data.frame->prepared.emplace(instance, request);
+		} else {
+			i->second.request = request;
+			i->second.image = QImage();
+		}
 		_wrapped.with([=](Implementation &unwrapped) {
-			unwrapped.updateFrameRequest(
-				instance,
-				{ .requireARGB32 = false });
+			unwrapped.updateFrameRequest(instance, request);
 		});
 	}
 	return {
@@ -1286,11 +1369,13 @@ QImage VideoTrack::frameImage(
 		const Instance *instance) {
 	const auto i = frame->prepared.find(instance);
 	const auto none = (i == frame->prepared.end());
-	const auto preparedFor = frame->prepared.empty()
-		? FrameRequest::NonStrict()
+	// Mokagram: unchanged paints only need to examine the stored request.
+	static const auto emptyRequest = FrameRequest::NonStrict();
+	const auto &preparedFor = frame->prepared.empty()
+		? emptyRequest
 		: (none ? frame->prepared.begin() : i)->second.request;
 	const auto changed = !preparedFor.goodFor(request);
-	const auto useRequest = changed ? request : preparedFor;
+	const auto &useRequest = changed ? request : preparedFor;
 	if (changed) {
 		_wrapped.with([=](Implementation &unwrapped) {
 			unwrapped.updateFrameRequest(instance, useRequest);
@@ -1299,7 +1384,10 @@ QImage VideoTrack::frameImage(
 	if (frame->original.isNull()) {
 		if (frame->format == FrameFormat::YUV420
 			|| frame->format == FrameFormat::NV12) {
-			frame->original = ConvertToARGB32(frame->format, frame->yuv);
+			frame->original = ConvertToARGB32(
+				frame->format,
+				frame->yuv,
+				_fallbackSwscale);
 #ifdef Q_OS_MACOS
 		} else if (frame->format == FrameFormat::NativeTexture) {
 			frame->original = ConvertNativeFrameToARGB32(frame->nativeFrame);
@@ -1313,18 +1401,23 @@ QImage VideoTrack::frameImage(
 			useRequest)) {
 		return frame->original;
 	} else if (changed || none || i->second.image.isNull()) {
+		// Inserting into the flat map can invalidate the referenced request.
+		const auto prepareRequest = useRequest;
 		const auto j = none
-			? frame->prepared.emplace(instance, useRequest).first
+			? frame->prepared.emplace(instance, prepareRequest).first
 			: i;
 		if (changed && !none) {
-			i->second.request = useRequest;
+			i->second.request = prepareRequest;
 		}
 		if (frame->prepared.size() > 1) {
 			for (auto &[alreadyInstance, prepared] : frame->prepared) {
 				if (alreadyInstance != instance
-					&& prepared.request == useRequest
+					&& prepared.request == prepareRequest
 					&& !prepared.image.isNull()) {
-					return prepared.image;
+					// Mokagram: keep the implicitly shared image on this
+					// instance so its next paint doesn't repeat the lookup.
+					j->second.image = prepared.image;
+					return j->second.image;
 				}
 			}
 		}
@@ -1333,7 +1426,7 @@ QImage VideoTrack::frameImage(
 			frame->alpha,
 			_streamAspect,
 			_streamRotation,
-			useRequest,
+			prepareRequest,
 			std::move(j->second.image));
 		return j->second.image;
 	}
@@ -1345,7 +1438,10 @@ QImage VideoTrack::currentFrameImage() {
 	if (frame->original.isNull()) {
 		if (frame->format == FrameFormat::YUV420
 			|| frame->format == FrameFormat::NV12) {
-			frame->original = ConvertToARGB32(frame->format, frame->yuv);
+			frame->original = ConvertToARGB32(
+				frame->format,
+				frame->yuv,
+				_fallbackSwscale);
 #ifdef Q_OS_MACOS
 		} else if (frame->format == FrameFormat::NativeTexture) {
 			frame->original = ConvertNativeFrameToARGB32(frame->nativeFrame);

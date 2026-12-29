@@ -9,6 +9,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "media/media_video_canvas.h"
 
+class QPainter;
+
 namespace Media::Encode {
 
 struct AnimatedEntity {
@@ -156,6 +158,15 @@ struct TranscodeResult {
 };
 
 [[nodiscard]] Result Run(Job &&job, Fn<bool(float64)> progress = nullptr);
+
+// Mokagram: draw generated frames before the sticker layers, with required audio.
+[[nodiscard]] Result RunAnimated(
+	StillSource &&source,
+	std::vector<Layer> &&overlay,
+	Fn<void(QPainter&, crl::time)> draw,
+	Fn<bool(float64)> progress = nullptr,
+	// Mokagram: positive values play one overlay per consecutive scene.
+	crl::time sceneDuration = 0);
 
 // Retries with harder quality ceilings until the result fits maxBytes.
 [[nodiscard]] Result RunWebmSticker(

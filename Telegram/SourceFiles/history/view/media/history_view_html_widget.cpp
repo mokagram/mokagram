@@ -6,26 +6,28 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/media/history_view_html_widget.h"
+#include "lang/lang_keys.h"
 
-#include "data/data_message_reaction_id.h"
 #include "data/data_session.h"
 #include "history/view/history_view_cursor_state.h"
 #include "history/view/history_view_element.h"
 #include "history/history.h"
 #include "history/history_item.h"
-#include "lang/lang_keys.h"
 #include "tgw/tgw_renderer.h"
 #include "tgw/tgw_runtime.h"
 #include "tgw/tgw_scroll.h"
+#include "tgw/tgw_stopped_badge.h"
 #include "ui/chat/chat_style.h"
 #include "ui/style/style_core_direction.h"
 #include "ui/style/style_core_scale.h"
 #include "ui/cached_round_corners.h"
 #include "ui/painter.h"
+#include "ui/round_rect.h"
 
 #include "styles/style_chat.h"
 #include "styles/style_tgw.h"
 
+#include <QtGui/QPainter>
 #include <QtGui/QGuiApplication>
 
 namespace HistoryView {
@@ -52,6 +54,24 @@ constexpr auto kMaxSafeAreaCorner = 200;
 		: nullptr;
 }
 
+void PaintKeptFrame(
+		QPainter &p,
+		QRect card,
+		Ui::BubbleRounding rounding,
+		const QImage &frame) {
+	p.save();
+	auto hq = PainterHighQualityEnabler(p);
+	const auto clip = Ui::ComplexRoundedRectPath(
+		card,
+		Ui::BubbleCornerRadius(rounding.topLeft),
+		Ui::BubbleCornerRadius(rounding.topRight),
+		Ui::BubbleCornerRadius(rounding.bottomLeft),
+		Ui::BubbleCornerRadius(rounding.bottomRight));
+	p.setClipPath(clip, Qt::IntersectClip);
+	p.drawImage(card.topLeft(), frame);
+	p.restore();
+}
+
 [[nodiscard]] int CurrentModifiers() {
 	return Tgw::DomModifiers(QGuiApplication::keyboardModifiers());
 }
@@ -73,6 +93,10 @@ HtmlWidget::HtmlWidget(
 : Media(parent)
 , _anchors(anchors)
 , _cardLink(std::make_shared<LambdaClickHandler>([] {})) {
+	if (const auto exporter = dynamic_cast<WidgetSnapshotDelegate*>(parent->delegate().get())) {
+		_snapshot = exporter->widgetSnapshot(realParent);
+		return;
+	}
 	auto descriptor = Tgw::RuntimeDescriptor{
 		.view = parent,
 		.item = realParent,
@@ -274,6 +298,12 @@ QRect HtmlWidget::cardRect() const {
 }
 
 int HtmlWidget::optimalCardWidth() const {
+	if (_snapshot && !_snapshot->isNull()) {
+		return std::clamp(
+			qRound(_snapshot->deviceIndependentSize().width()),
+			1,
+			st::msgMaxWidth);
+	}
 	return (_anchors.width > 0)
 		? std::min(
 			Tgw::LogicalWidth(std::clamp(
@@ -285,6 +315,11 @@ int HtmlWidget::optimalCardWidth() const {
 }
 
 int HtmlWidget::cardHeight() const {
+	if (_snapshot && !_snapshot->isNull()) {
+		const auto w = _cardWidth ? _cardWidth : optimalCardWidth();
+		return std::max(1, qRound(
+			w * (double(_snapshot->height()) / _snapshot->width())));
+	}
 	if (_anchors.height > 0) {
 		return Tgw::LogicalHeight(maxCssHeight());
 	}
@@ -395,47 +430,76 @@ QPointF HtmlWidget::gesturePoint(QPoint point) const {
 	return QPointF(width - css.x(), css.y());
 }
 
-void HtmlWidget::draw(Painter &p, const PaintContext &context) const {
+void HtmlWidget::draw(QPainter &p, const PaintContext &context) const {
 	const auto card = cardRect();
-	if (card.isEmpty() || !_runtime) {
+	if (card.isEmpty() || (!_snapshot && !_runtime)) {
 		return;
 	}
-	rememberPlacement();
-	const auto themeKey = Tgw::BubbleThemeKey(context);
-	if (_themeKey != themeKey) {
-		_themeKey = themeKey;
-		_runtime->setTheme(Tgw::BubbleTheme(context));
-	}
-	if (const auto widget = PaintWidget(p)) {
-		_runtime->setWindow(widget->window());
-	}
-	if (!_heavy) {
-		_heavy = true;
-		history()->owner().registerHeavyViewPart(_parent);
-	}
-
-	if (card.intersects(context.clip)) {
-		const auto square = infoHeight()
-			? RectParts(RectPart::FullBottom)
-			: RectParts();
-		_runtime->setCut(
-			MediaRoundingMask(adjustedBubbleRounding(square)),
-			(_anchors.height <= 0));
-		if (const auto core = _runtime->core()) {
-			const auto frame = core->frame(card.size());
-			if (!frame.isNull()) {
+	if (_snapshot) {
+		if (card.intersects(context.clip)) {
+			if (_snapshot->isNull()) {
+				drawStatus(p, context, card, tr::lng_in_dlg_widget(tr::now));
+			} else {
+				const auto square = infoHeight()
+					? RectParts(RectPart::FullBottom)
+					: RectParts();
+				const auto masks = MediaRoundingMask(adjustedBubbleRounding(square));
+				const auto corner = [&](int index) {
+					const auto mask = masks.p[index];
+					return mask ? std::min(qRound(mask->deviceIndependentSize().width()),
+						std::min(card.width(), card.height()) / 2) : 0;
+				};
 				p.save();
-				p.setClipRect(card, Qt::IntersectClip);
-				p.drawImage(card.topLeft(), frame);
+				const auto quality = PainterHighQualityEnabler(p);
+				p.setClipPath(Ui::ComplexRoundedRectPath(card,
+					corner(Images::kTopLeft), corner(Images::kTopRight),
+					corner(Images::kBottomLeft), corner(Images::kBottomRight)), Qt::IntersectClip);
+				p.drawImage(card, *_snapshot);
 				p.restore();
 			}
 		}
-		_runtime->painted();
-	}
-	const auto state = _runtime->state();
-	if (state == Tgw::Runtime::State::Stopped
-		|| state == Tgw::Runtime::State::Failed) {
-		drawStopped(p, context, card);
+	} else {
+		rememberPlacement();
+		const auto themeKey = Tgw::BubbleThemeKey(context);
+		if (_themeKey != themeKey) {
+			_themeKey = themeKey;
+			_runtime->setTheme(Tgw::BubbleTheme(context));
+		}
+		if (const auto widget = PaintWidget(p)) {
+			_runtime->setWindow(widget->window());
+		}
+		if (!_heavy) {
+			_heavy = true;
+			history()->owner().registerHeavyViewPart(_parent);
+		}
+
+		if (card.intersects(context.clip)) {
+			const auto square = infoHeight()
+				? RectParts(RectPart::FullBottom)
+				: RectParts();
+			const auto rounding = adjustedBubbleRounding(square);
+			_runtime->setCut(
+				MediaRoundingMask(rounding),
+				(_anchors.height <= 0));
+			if (const auto core = _runtime->core()) {
+				auto current = false;
+				const auto frame = core->frame(card.size(), &current);
+				if (current) {
+					p.save();
+					p.setClipRect(card, Qt::IntersectClip);
+					p.drawImage(card.topLeft(), frame);
+					p.restore();
+				} else if (!frame.isNull()) {
+					PaintKeptFrame(p, card, rounding, frame);
+				}
+			}
+			_runtime->painted();
+		}
+		const auto state = _runtime->state();
+		if (state == Tgw::Runtime::State::Stopped
+			|| state == Tgw::Runtime::State::Failed) {
+			drawStopped(p, context, card);
+		}
 	}
 	if (timeOverCorner()) {
 		_parent->drawInfo(
@@ -448,10 +512,11 @@ void HtmlWidget::draw(Painter &p, const PaintContext &context) const {
 	}
 }
 
-void HtmlWidget::drawStopped(
-		Painter &p,
+void HtmlWidget::drawStatus(
+		QPainter &p,
 		const PaintContext &context,
-		QRect card) const {
+		QRect card,
+		const QString &text) const {
 	const auto &font = st::msgDateFont;
 	const auto padding = st::msgDateImgPadding;
 	const auto skip = st::msgDateImgDelta;
@@ -463,7 +528,7 @@ void HtmlWidget::drawStopped(
 	if (available <= 0) {
 		return;
 	}
-	const auto label = font->elided(tr::lng_tgw_stopped(tr::now), available);
+	const auto label = font->elided(text, available);
 	if (label.isEmpty()) {
 		return;
 	}
@@ -485,6 +550,20 @@ void HtmlWidget::drawStopped(
 		pill.y() + padding.y() + font->ascent,
 		label);
 	p.restore();
+}
+
+void HtmlWidget::drawStopped(
+		QPainter &p,
+		const PaintContext &context,
+		QRect card) const {
+	const auto sti = context.imageStyle();
+	Tgw::PaintStoppedBadge(
+		p,
+		card,
+		st::tgwStoppedBadge,
+		sti->msgDateImgBg,
+		sti->msgDateImgBgCorners,
+		context.st->msgDateImgFg());
 }
 
 TextState HtmlWidget::textState(

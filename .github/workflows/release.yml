@@ -198,7 +198,7 @@ jobs:
           StartupWMClass=TelegramDesktop
           Type=Application
           Categories=Chat;Network;InstantMessaging;Qt;
-          MimeType=x-scheme-handler/tg;x-scheme-handler/tonsite;x-scheme-handler/ton;
+          MimeType=x-scheme-handler/tg;x-scheme-handler/tonsite;x-scheme-handler/ton;x-scheme-handler/moka;
           Keywords=tg;chat;im;messaging;messenger;mokagram;
           EOF
           sed -i 's/^          //' pkg/mokagram.desktop
@@ -287,7 +287,7 @@ jobs:
 
     steps:
       - name: Python 3.12 (тот же для cmake и для упаковки, иначе exe требует чужой pythonNNN.dll).
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12.10'
 

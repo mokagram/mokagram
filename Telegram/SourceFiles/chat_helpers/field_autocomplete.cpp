@@ -24,6 +24,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/components/recent_inline_bots.h"
 #include "data/components/top_peers.h"
 #include "data/stickers/data_stickers.h"
+#include "data/stickers/data_stickers_settings.h"
 #include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
@@ -75,6 +76,28 @@ namespace {
 	return bg.darker(135);
 }
 
+
+// Mokagram: command names and descriptions share a compact two-line row.
+[[nodiscard]] int CommandPhotoSize() {
+	return style::ConvertScale(28);
+}
+
+[[nodiscard]] int CommandTextLeft() {
+	return 2 * st::mentionPadding.left() + CommandPhotoSize();
+}
+
+[[nodiscard]] int CommandTextWidth(int width, int suffixWidth) {
+	return std::max(
+		width - CommandTextLeft() - st::mentionPadding.right() - suffixWidth,
+		0);
+}
+
+[[nodiscard]] int CommandTextTop(int rowTop, bool hasDescription) {
+	const auto lineHeight = st::semiboldFont->height;
+	const auto textHeight = lineHeight
+		+ (hasDescription ? st::mentionFont->height : 0);
+	return rowTop + (st::mentionHeight - textHeight) / 2;
+}
 
 constexpr auto kEphemeralHintHoverDelay = crl::time(500);
 
@@ -149,8 +172,8 @@ public:
 
 private:
 	void paintEvent(QPaintEvent *e) override;
-	void paintStickers(Painter &p, QRect clip);
-	void paintRows(Painter &p, QRect clip);
+	void paintStickers(QPainter &p, QRect clip);
+	void paintRows(QPainter &p, QRect clip);
 	void paintShadow(QPainter &p, int top);
 	void resizeEvent(QResizeEvent *e) override;
 
@@ -379,7 +402,7 @@ auto FieldAutocomplete::choosingProcesses() const
 FieldAutocomplete::~FieldAutocomplete() = default;
 
 void FieldAutocomplete::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 
 	const auto opacity = _opacityAnimation.value(_hiding ? 0. : 1.);
 	if (opacity < 1.) {
@@ -392,6 +415,15 @@ void FieldAutocomplete::paintEvent(QPaintEvent *e) {
 
 	if (!RoundedMenu(_type)) {
 		p.fillRect(rect(), _st.bg);
+		return;
+	}
+
+	if (_type == Type::BotCommands) {
+		auto hq = PainterHighQualityEnabler(p);
+		p.setPen(Qt::NoPen);
+		p.setBrush(st::windowBg);
+		const auto radius = style::ConvertScale(22);
+		p.drawRoundedRect(rect(), radius, radius);
 		return;
 	}
 
@@ -943,11 +975,22 @@ void FieldAutocomplete::setBoundings(QRect boundings) {
 
 void FieldAutocomplete::recount(bool resetScroll) {
 	const auto oldScrollTop = _scroll->scrollTop();
-	const auto maxHeight = int(4.5 * st::mentionHeight);
-	const auto commands = RoundedMenu(_type);
-	const auto insetX = commands ? st::commandMenuPadding.left() : 0;
-	const auto insetY = commands ? st::commandMenuPadding.top() : 0;
+	const auto commands = (_type == Type::BotCommands);
+	const auto rounded = RoundedMenu(_type);
+	const auto margin = commands ? style::ConvertScale(14) : 0;
+	const auto bottomGap = commands ? style::ConvertScale(6) : 0;
+	const auto maxHeight = commands
+		? 5 * st::mentionHeight
+		: int(4.5 * st::mentionHeight);
+	const auto insetX = rounded ? st::commandMenuPadding.left() : 0;
+	const auto insetY = commands
+		? style::ConvertScale(6)
+		: rounded
+		? st::commandMenuPadding.top()
+		: 0;
 	const auto panelWidth = commands
+		? std::clamp(_boundings.width() - 2 * margin, 0, style::ConvertScale(420))
+		: rounded
 		? std::min(_boundings.width(), st::commandMenuWidthMax)
 		: _boundings.width();
 	const auto innerWidth = std::max(panelWidth - 2 * insetX, 0);
@@ -972,16 +1015,21 @@ void FieldAutocomplete::recount(bool resetScroll) {
 		|| _inner->height() != height) {
 		_inner->resize(innerWidth, height);
 	}
+	const auto availableHeight = std::max(_boundings.height() - bottomGap, 0);
 	height = std::min({
 		height + 2 * insetY,
-		_boundings.height(),
+		availableHeight,
 		maxHeight + 2 * insetY,
 	});
-	const auto top = _boundings.y() + _boundings.height() - height;
-	if (width() != panelWidth || RpWidget::height() != height) {
-		setGeometry(_boundings.x(), top, panelWidth, height);
-	} else if (x() != _boundings.x() || y() != top) {
-		move(_boundings.x(), top);
+	if (commands && height >= st::mentionHeight + 2 * insetY) {
+		height -= (height - 2 * insetY) % st::mentionHeight;
+	}
+	const auto top = _boundings.y() + availableHeight - height;
+	const auto left = _boundings.x() + (commands && rtl()
+		? _boundings.width() - margin - panelWidth
+		: margin);
+	if (geometry() != QRect(left, top, panelWidth, height)) {
+		setGeometry(left, top, panelWidth, height);
 	}
 	_scroll->setGeometry(
 		insetX,
@@ -1023,7 +1071,9 @@ void FieldAutocomplete::recount(bool resetScroll) {
 			innerWidth,
 			fadeHeight);
 		const auto refreshFades = [=] {
-			const auto on = RoundedMenu(_type) && _srows.empty();
+			const auto on = RoundedMenu(_type)
+				&& _type != Type::BotCommands
+				&& _srows.empty();
 			topEdge->setVisible(on && _scroll->scrollTop() > 0);
 			bottomEdge->setVisible(on
 				&& (_scroll->scrollTop() + _scroll->height() < _inner->height()));
@@ -1038,7 +1088,7 @@ void FieldAutocomplete::recount(bool resetScroll) {
 	}
 	setAttribute(
 		Qt::WA_OpaquePaintEvent,
-		!commands && !_opacityAnimation.animating());
+		!rounded && !_opacityAnimation.animating());
 	update();
 	const auto scrollTop = resetScroll ? 0 : oldScrollTop;
 	if (scrollTop != oldScrollTop) {
@@ -1228,7 +1278,7 @@ FieldAutocomplete::Inner::Inner(
 }
 
 void FieldAutocomplete::Inner::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 
 	const auto clip = e->rect();
 	if (clip != rect()) {
@@ -1253,7 +1303,7 @@ void FieldAutocomplete::Inner::paintShadow(QPainter &p, int top) {
 	p.fillRect(left, top, width() - left, st::lineWidth, st::shadowFg);
 }
 
-void FieldAutocomplete::Inner::paintStickers(Painter &p, QRect clip) {
+void FieldAutocomplete::Inner::paintStickers(QPainter &p, QRect clip) {
 	_pathGradient->startFrame(
 		0,
 		width(),
@@ -1334,7 +1384,7 @@ void FieldAutocomplete::Inner::paintStickers(Painter &p, QRect clip) {
 						},
 						paused ? 0 : now));
 			} else if (const auto image = media->getStickerSmall()) {
-				p.drawPixmapLeft(innerPos, width(), image->pix(size));
+				Ui::DrawPixmapLeft(p, innerPos, width(), image->pix(size));
 			} else {
 				PaintStickerThumbnailPath(
 					p,
@@ -1356,7 +1406,7 @@ void FieldAutocomplete::Inner::paintStickers(Painter &p, QRect clip) {
 	}
 }
 
-void FieldAutocomplete::Inner::paintRows(Painter &p, QRect clip) {
+void FieldAutocomplete::Inner::paintRows(QPainter &p, QRect clip) {
 	const auto mentionLeft = 2 * st::mentionPadding.left()
 		+ st::mentionPhotoSize;
 	const auto mentionWidth = width()
@@ -1391,9 +1441,12 @@ void FieldAutocomplete::Inner::paintRows(Painter &p, QRect clip) {
 				auto highlight = st::windowActiveTextFg->c;
 				highlight.setAlphaF(0.14);
 				p.setPen(Qt::NoPen);
-				p.setBrush(highlight);
+				const auto commands = (_parent->_type == Type::BotCommands);
+				p.setBrush(commands ? st::windowBgOver->c : highlight);
 				const auto skip = st::commandMenuRowSkip;
-				const auto radius = (st::mentionHeight - 2 * skip) / 2;
+				const auto radius = commands
+					? style::ConvertScale(12)
+					: (st::mentionHeight - 2 * skip) / 2;
 				p.drawRoundedRect(
 					QRect(0, top + skip, width(), st::mentionHeight - 2 * skip),
 					radius,
@@ -1524,58 +1577,56 @@ void FieldAutocomplete::Inner::paintRows(Painter &p, QRect clip) {
 				continue;
 			}
 
-			auto toHighlight = row.command;
-			if (withUsername) {
-				toHighlight += '@' + PrimaryUsername(user);
-			}
+			const auto command = '/' + row.command + (withUsername
+				? '@' + PrimaryUsername(user)
+				: QString());
+			const auto photoSize = CommandPhotoSize();
 			user->loadUserpic();
 			user->paintUserpicLeft(
 				p,
 				row.userpic,
 				st::mentionPadding.left(),
-				top + st::mentionPadding.top(),
+				top + (st::mentionHeight - photoSize) / 2,
 				width(),
-				st::mentionPhotoSize);
+				photoSize);
 
-			const auto commandText = '/' + toHighlight;
-
-			p.setPen(selected ? st::mentionNameFgOver : st::mentionNameFg);
+			const auto lineTop = CommandTextTop(top, !row.description.isEmpty());
+			const auto &icon = selected
+				? st::mentionEphemeralIconOver
+				: st::mentionEphemeralIcon;
+			const auto suffixWidth = row.ephemeral
+				? icon.width() + st::mentionEphemeralIconSkip
+				: 0;
+			const auto commandWidth = CommandTextWidth(width(), suffixWidth);
+			p.setPen(st::windowFg);
 			p.setFont(st::semiboldFont);
-			p.drawText(
-				mentionLeft,
-				textTop + st::semiboldFont->ascent,
-				commandText);
-
-			auto addLeft = st::semiboldFont->width(commandText)
-				+ st::mentionPadding.left();
-			auto widthLeft = mentionWidth - addLeft;
+			Ui::DrawTextLeft(p,
+				CommandTextLeft(),
+				lineTop,
+				width(),
+				st::semiboldFont->elided(command, commandWidth));
 
 			if (row.ephemeral) {
-				const auto &icon = selected
-					? st::mentionEphemeralIconOver
-					: st::mentionEphemeralIcon;
-				icon.paint(
-					p,
-					mentionLeft + addLeft,
-					top + (st::mentionHeight - icon.height()) / 2,
-					width());
-				addLeft += icon.width() + st::mentionEphemeralIconSkip;
-				widthLeft -= icon.width() + st::mentionEphemeralIconSkip;
+				const auto iconRect = ephemeralIconRect(i);
+				const auto left = rtl()
+					? width() - iconRect.right() - 1
+					: iconRect.left();
+				icon.paint(p, left, iconRect.top(), width());
 			}
-			if (!row.description.isEmpty()
-				&& row.descriptionText.isEmpty()) {
+			if (!row.description.isEmpty() && row.descriptionText.isEmpty()) {
 				row.descriptionText.setText(
 					st::defaultTextStyle,
 					row.description,
 					Ui::NameTextOptions());
 			}
-			if (widthLeft > font->elidew && !row.descriptionText.isEmpty()) {
-				p.setPen(selected ? st::mentionFgOver : st::mentionFg);
+			const auto descriptionWidth = CommandTextWidth(width(), 0);
+			if (descriptionWidth > font->elidew && !row.descriptionText.isEmpty()) {
+				p.setPen(st::windowSubTextFg);
 				row.descriptionText.drawElided(
 					p,
-					mentionLeft + addLeft,
-					textTop,
-					widthLeft);
+					CommandTextLeft(),
+					lineTop + st::semiboldFont->height,
+					descriptionWidth);
 			}
 		}
 	}
@@ -1629,18 +1680,16 @@ QRect FieldAutocomplete::Inner::ephemeralIconRect(int index) const {
 	if (commandsWithUsername()) {
 		toHighlight += '@' + PrimaryUsername(row.user);
 	}
-	const auto mentionLeft = 2 * st::mentionPadding.left()
-		+ st::mentionPhotoSize;
-	const auto left = mentionLeft
-		+ st::semiboldFont->width('/' + toHighlight)
-		+ st::mentionPadding.left();
-	const auto top = index * st::mentionHeight
-		+ (st::mentionHeight - st::mentionEphemeralIcon.height()) / 2;
-	return QRect(
-		left,
-		top,
-		st::mentionEphemeralIcon.width(),
-		st::mentionEphemeralIcon.height());
+	const auto &icon = st::mentionEphemeralIcon;
+	const auto skip = st::mentionEphemeralIconSkip;
+	const auto commandWidth = CommandTextWidth(width(), icon.width() + skip);
+	const auto command = st::semiboldFont->elided('/' + toHighlight, commandWidth);
+	const auto left = CommandTextLeft() + st::semiboldFont->width(command) + skip;
+	const auto lineTop = CommandTextTop(
+		index * st::mentionHeight,
+		!row.description.isEmpty());
+	const auto top = lineTop + (st::semiboldFont->height - icon.height()) / 2;
+	return myrtlrect(left, top, icon.width(), icon.height());
 }
 
 void FieldAutocomplete::Inner::clearSel(bool hidden) {
@@ -2191,6 +2240,18 @@ void InitFieldAutocomplete(
 		using Method = FieldAutocompleteChooseMethod;
 		const auto byTab = (data.method == Method::ByTab);
 		const auto shortcut = data.user->isSelf();
+		if (raw->property("moka-command-menu").toBool()) {
+			raw->setProperty("moka-command-menu", false);
+			raw->hideAnimated();
+			if (byTab) {
+				field->insertTag(data.command);
+			} else if (!shortcut) {
+				sendCommand(data.command);
+			} else if (processShortcut) {
+				processShortcut(data.command.mid(1));
+			}
+			return;
+		}
 
 		// Send bot command at once, if it was not inserted by pressing Tab.
 		if (byTab && data.command.size() > 1) {
@@ -2229,6 +2290,7 @@ void InitFieldAutocomplete(
 	}, raw->lifetime());
 
 	const auto check = [=] {
+		raw->setProperty("moka-command-menu", false);
 		auto parsed = ParseMentionHashtagBotCommandQuery(field, features());
 		if (parsed.query.isEmpty()) {
 		} else if (parsed.query[0] == '#'
@@ -2284,8 +2346,9 @@ void InitFieldAutocomplete(
 		}
 	}, raw->lifetime());
 
-	peer->owner().stickers().updated(
-		Data::StickersType::Stickers
+	rpl::merge(
+		peer->owner().stickers().updated(Data::StickersType::Stickers),
+		Data::StickerSuggestionsValue() | rpl::skip(1) | rpl::to_empty
 	) | rpl::on_next(updateStickersByEmoji, raw->lifetime());
 
 	QObject::connect(

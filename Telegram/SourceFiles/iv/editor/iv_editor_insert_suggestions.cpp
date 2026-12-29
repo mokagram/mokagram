@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "styles/palette.h"
 #include "ui/effects/premium_graphics.h"
+#include "ui/mokagram_style.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/scroll_area.h"
 #include "ui/painter.h"
@@ -28,6 +29,13 @@ namespace Iv::Editor {
 namespace {
 
 using Command = InsertSuggestionCommand;
+
+[[nodiscard]] int SuggestionsRadius() {
+	return Ui::MokagramStyle::UseMaterial3()
+		? st::ivEditorSuggestionsRadius
+		: style::ConvertScale(8);
+}
+
 
 struct Entry {
 	Command command = Command::Heading1;
@@ -455,7 +463,7 @@ int InsertSuggestions::Inner::indexAt(QPoint position) const {
 }
 
 void InsertSuggestions::Inner::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 
 	const auto clip = e->rect();
 	const auto from = std::max(clip.top() / _rowHeight, 0);
@@ -487,13 +495,15 @@ void InsertSuggestions::Inner::paintEvent(QPaintEvent *e) {
 			0);
 		p.setFont(font);
 		p.setPen(selected ? _st.itemFgOver : _st.itemFg);
-		p.drawTextLeft(
+		Ui::DrawTextLeft(
+			p,
 			_st.itemPadding.left(),
 			top + _st.itemPadding.top(),
 			width(),
 			font->elided(entry->title(tr::now), available));
 		p.setPen(selected ? _st.itemFgShortcutOver : _st.itemFgShortcut);
-		p.drawTextRight(
+		Ui::DrawTextRight(
+			p,
 			right,
 			top + _st.itemPadding.top(),
 			width(),
@@ -543,7 +553,7 @@ InsertSuggestions::InsertSuggestions(
 : RpWidget(parent)
 , _st(st::popupMenuWithIcons.menu)
 , _shadow(st::popupMenuWithIcons.shadow)
-, _roundRect(st::ivEditorSuggestionsRadius, _st.itemBg)
+, _roundRect(SuggestionsRadius(), _st.itemBg)
 , _shadowMargins(_shadow.extend())
 , _scroll(this, st::ivEditorSuggestionsScroll)
 , _inner(_scroll->setOwnedWidget(object_ptr<Inner>(
@@ -640,7 +650,7 @@ void InsertSuggestions::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
 
 	const auto inner = rect().marginsRemoved(_shadowMargins);
-	_shadow.paint(p, inner, st::ivEditorSuggestionsRadius);
+	_shadow.paint(p, inner, SuggestionsRadius());
 	_roundRect.paint(p, inner);
 }
 

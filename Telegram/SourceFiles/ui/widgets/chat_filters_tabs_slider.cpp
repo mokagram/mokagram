@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/widgets/chat_filters_tabs_slider.h"
 
+#include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/lang/mokagram_lang.h"
 #include "mokagram/settings/mokagram_settings.h"
 #include "ui/effects/ripple_animation.h"
@@ -260,14 +261,28 @@ QImage ChatsFiltersTabs::cacheUnreadCount(int count, bool muted) const {
 	return image;
 }
 
-QImage ChatsFiltersTabs::prepareRippleMask(int, const Section &section) {
+anim::transition ChatsFiltersTabs::independentSelectionTransition() const {
+	return Mokagram::Appearance::UseMaterial3() ? anim::easeOutCubic : nullptr;
+}
+
+QImage ChatsFiltersTabs::prepareRippleMask(
+		int sectionIndex,
+		const Section &section) {
+	if (!Mokagram::Appearance::UseMaterial3()) {
+		return SettingsSlider::prepareRippleMask(sectionIndex, section);
+	}
 	const auto size = QSize(section.width, height() - _st.rippleBottomSkip);
 	const auto inset = style::ConvertScale(2);
-	const auto rect = QRectF(QPointF(), QSizeF(size)).adjusted(
+	const auto padding = style::ConvertScale(7);
+	const auto chipWidth = std::clamp(
+		section.contentWidth + 2 * padding,
+		0,
+		std::max(size.width() - 2 * inset, 0));
+	const auto rect = QRectF(
+		(size.width() - chipWidth) / 2.,
 		inset,
-		inset,
-		-inset,
-		-inset);
+		chipWidth,
+		std::max(height() - 2 * inset, 0));
 	return RippleAnimation::MaskByDrawer(size, false, [&](QPainter &p) {
 		const auto radius = rect.height() / 2.;
 		p.drawRoundedRect(rect, radius, radius);
@@ -278,7 +293,11 @@ void ChatsFiltersTabs::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
 
 	const auto clip = e->rect();
-	const auto range = getCurrentActiveRange();
+	const auto target = getFinalActiveRange();
+	const auto range = anim::Disabled() ? target : getCurrentActiveRange();
+	const auto moving = Mokagram::Appearance::UseMaterial3()
+		&& !_reordering
+		&& (range.left != target.left || range.width != target.width);
 	const auto activeIndex = activeSection();
 	const auto now = crl::now();
 
@@ -333,7 +352,18 @@ void ChatsFiltersTabs::paintEvent(QPaintEvent *e) {
 		if (_sections[index].raise) {
 			raisedIndex = index;
 		}
-		const auto active = (index == activeIndex) ? 1. : 0.;
+		const auto labelLeft = shiftedLeft
+			+ (section.width - section.contentWidth) / 2;
+		// Mokagram: let the moving highlight carry the label tint with it.
+		const auto active = [&] {
+			if (!moving || !section.contentWidth) {
+				return (index == activeIndex) ? 1. : 0.;
+			}
+			const auto overlap = std::min(
+				labelLeft + section.contentWidth,
+				range.left + range.width) - std::max(labelLeft, range.left);
+			return std::max(overlap, 0) / float64(section.contentWidth);
+		}();
 		if (section.ripple) {
 			const auto color = anim::color(
 				_st.rippleBg,
@@ -344,8 +374,6 @@ void ChatsFiltersTabs::paintEvent(QPaintEvent *e) {
 				section.ripple.reset();
 			}
 		}
-		const auto labelLeft = shiftedLeft
-			+ (section.width - section.contentWidth) / 2;
 		const auto fontHeight = _st.labelStyle.font->height;
 		const auto rect = myrtlrect(
 			labelLeft,

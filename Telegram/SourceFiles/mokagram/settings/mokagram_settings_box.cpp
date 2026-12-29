@@ -10,6 +10,7 @@
 #include "mokagram/plugins/mokagram_plugin_store.h"
 #include "mokagram/plugins/mokagram_plugin_install.h"
 #include "mokagram/settings/mokagram_settings_box.h"
+#include "settings/sections/settings_main.h"
 #include "mokagram/ui/mokagram_box_parts.h"
 #include "mokagram/ui/mokagram_icon_theme.h"
 #include "mokagram/misc/mokagram_misc.h"
@@ -142,10 +143,11 @@ public:
 	ChoicePreviewMenuItem(
 		not_null<Ui::Menu::Menu*> menu,
 		const style::Menu &st,
-		not_null<QAction*> action,
+		const QString &label,
+		Fn<void()> callback,
 		QImage image,
 		bool round = true)
-	: Action(menu, st, action, nullptr, nullptr)
+	: Action(menu, st, label, std::move(callback), nullptr, nullptr)
 	, _image(std::move(image))
 	, _round(round) {
 	}
@@ -178,7 +180,7 @@ private:
 		p.drawText(
 			QRect(left, 0, width() - left - menu.itemPadding.right(), height()),
 			Qt::AlignVCenter | Qt::AlignLeft,
-			action()->text());
+			this->text());
 	}
 
 	QImage _image;
@@ -282,7 +284,10 @@ struct Category {
 	if (name == u"username"_q) return st::menuIconUsername;
 	if (name == u"link"_q) return st::menuIconLinks;
 	if (name == u"id"_q) return st::menuIconInfo;
+	if (name == u"profile"_q) return st::menuIconProfile;
 	if (name == u"person"_q) return st::menuIconPersonal;
+	if (name == u"channel"_q) return st::menuIconChannel;
+	if (name == u"groups"_q) return st::menuIconGroups;
 	if (name == u"notify"_q) return st::menuIconNotifications;
 	if (name == u"copy"_q) return st::menuIconCopy;
 	if (name == u"read"_q) return st::menuIconMarkRead;
@@ -836,7 +841,10 @@ private:
 			{ u"username"_q, QString::fromUtf8("👤") },
 			{ u"link"_q, QString::fromUtf8("🔗") },
 			{ u"id"_q, QString::fromUtf8("#️⃣") },
+			{ u"profile"_q, QString::fromUtf8("👤") },
 			{ u"person"_q, QString::fromUtf8("👥") },
+			{ u"channel"_q, QString::fromUtf8("📢") },
+			{ u"groups"_q, QString::fromUtf8("👥") },
 			{ u"notify"_q, QString::fromUtf8("🔔") },
 			{ u"copy"_q, QString::fromUtf8("📋") },
 			{ u"read"_q, QString::fromUtf8("✅") },
@@ -1224,7 +1232,8 @@ void ShowColorBox(const QString &title, const QString &key) {
 					(*menu)->addAction(base::make_unique_q<ChoicePreviewMenuItem>(
 						raw,
 						raw->st(),
-						Ui::Menu::CreateAction(raw, entry.choices[i], Fn<void()>(choose)),
+						entry.choices[i],
+						choose,
 						appIcons ? Mokagram::Misc::AppIconImage(i) : IconPackPreview(i),
 						appIcons));
 					continue;
@@ -1516,7 +1525,7 @@ void ShowColorBox(const QString &title, const QString &key) {
 }
 
 // Строка действия внизу: экспорт, импорт, сброс всего.
-void AddActionRow(
+Ui::RippleButton *AddActionRow(
 		not_null<Ui::VerticalLayout*> card,
 		const QString &titleText,
 		const QString &noteText,
@@ -1589,6 +1598,7 @@ void AddActionRow(
 			*pack,
 			row);
 	}, row->lifetime());
+	return row;
 }
 
 void PaintGroupBg(not_null<Ui::RpWidget*> card) {
@@ -1690,11 +1700,14 @@ void CustomizeBox(
 		not_null<Ui::GenericBox*> box,
 		Window::SessionController *controller,
 		QString page) {
+	const auto target = page.section('?', 1, 1);
+	page = page.section('?', 0, 0);
 	RoundedNoButtons(box);
 	if (controller) {
 		PackIcons::Instance().ensure(&controller->session());
 	}
 	const auto content = box->verticalLayout();
+	Ui::RpWidget *scrollTarget = nullptr;
 	const auto weak = base::make_weak(controller);
 	const auto toast = [=](const QString &text) {
 		if (const auto strong = weak.get()) {
@@ -1715,6 +1728,9 @@ void CustomizeBox(
 				HeadLabelStyle()),
 			QMargins(kPad, 20, kPad, 6));
 		MakeTransparent(head);
+		if (target == u"soundcloud"_q) {
+			scrollTarget = inner;
+		}
 		const auto &entries = Entries();
 		const auto login = ranges::find(
 			entries, u"music.soundcloud_login"_q, &Entry::key);
@@ -1893,6 +1909,10 @@ void CustomizeBox(
 				object_ptr<Ui::VerticalLayout>(content),
 				QMargins(kOuterSide, 0, kOuterSide, 0)));
 		wrap->toggle(true, anim::type::instant);
+		if (target == (u"group."_q + group.entries.front().key)) {
+			scrollTarget = wrap;
+			state->category = category;
+		}
 		const auto inner = wrap->entity();
 
 		// Серая заглавная надпись и «Сбросить» справа.
@@ -1954,6 +1974,10 @@ void CustomizeBox(
 						AskForRestart();
 					}
 				}));
+			if (entry.key == target) {
+				scrollTarget = state->rows.back().wrap.get();
+				state->category = category;
+			}
 			state->sections[s].items.push_back(int(state->rows.size()) - 1);
 		}
 		if (false && !group.note.isEmpty()) {
@@ -1981,6 +2005,9 @@ void CustomizeBox(
 		const auto inner = content->add(
 			object_ptr<Ui::VerticalLayout>(content),
 			QMargins(kOuterSide, 0, kOuterSide, 0));
+		if (target == u"actions"_q) {
+			scrollTarget = inner;
+		}
 		const auto head = inner->add(
 			object_ptr<Ui::FlatLabel>(
 				inner,
@@ -1992,7 +2019,7 @@ void CustomizeBox(
 			object_ptr<Ui::VerticalLayout>(inner));
 		PaintGroupBg(actions);
 		const auto grey = Categories().back().color;
-		AddActionRow(
+		const auto exportRow = AddActionRow(
 			actions,
 			U(Mokagram::Lang::Tr("Сохранить настройки в файл")),
 			U(Mokagram::Lang::Tr("Все ваши переключатели одним файлом, чтобы перенести на другой компьютер.")),
@@ -2017,7 +2044,10 @@ void CustomizeBox(
 					});
 			},
 			QString::fromUtf8("📤"));
-		AddActionRow(
+		if (target == u"export"_q) {
+			scrollTarget = exportRow;
+		}
+		const auto importRow = AddActionRow(
 			actions,
 			U(Mokagram::Lang::Tr("Загрузить настройки из файла")),
 			U(Mokagram::Lang::Tr("Перед применением покажем, сколько значений изменится.")),
@@ -2081,7 +2111,10 @@ void CustomizeBox(
 					});
 			},
 			QString::fromUtf8("🔽"));
-		AddActionRow(
+		if (target == u"import"_q) {
+			scrollTarget = importRow;
+		}
+		const auto resetRow = AddActionRow(
 			actions,
 			U(Mokagram::Lang::Tr("Вернуть всё как было")),
 			U(Mokagram::Lang::Tr("Все настройки станут такими, какими были после установки.")),
@@ -2105,6 +2138,9 @@ void CustomizeBox(
 				}));
 			},
 			QString::fromUtf8("↩️"));
+		if (target == u"reset"_q) {
+			scrollTarget = resetRow;
+		}
 	}
 	Ui::AddSkip(content, 22);
 
@@ -2120,6 +2156,7 @@ void CustomizeBox(
 			const auto match = query.isEmpty()
 				|| row.haystack.contains(query);
 			const auto depends = !query.isEmpty()
+				|| row.key == target
 				|| row.dependsOn.isEmpty()
 				|| Bool(row.dependsOn);
 			const auto visible = match && depends;
@@ -2139,9 +2176,7 @@ void CustomizeBox(
 		}
 		for (auto s = 0; s != int(state->sections.size()); ++s) {
 			auto &section = state->sections[s];
-			const auto show = query.isEmpty()
-				? (!showChips || section.category == state->category)
-				: shown[s];
+			const auto show = query.isEmpty() || shown[s];
 			any = any || show;
 			section.wrap->toggle(show, kindOfAnim);
 			auto changed = false;
@@ -2174,6 +2209,12 @@ void CustomizeBox(
 	const auto chipIconGap = style::ConvertScale(4);
 	const auto chipInset = style::ConvertScale(8);
 	const auto chipGap = style::ConvertScale(4);
+	const auto selectCategory = [=](const QString &category, anim::type animated) {
+		state->category = category;
+		for (const auto &chip : state->chips) {
+			chip.button->setSelected(chip.category == category, animated);
+		}
+	};
 	auto seen = std::vector<QString>();
 	for (auto s = 0; showChips && s != int(state->sections.size()); ++s) {
 		const auto &category = state->sections[s].category;
@@ -2214,15 +2255,13 @@ void CustomizeBox(
 				0, width, button->height()), Qt::AlignCenter, label);
 		}, button->lifetime());
 		button->setClickedCallback([=] {
-			if (state->category == category) {
-				return;
+			for (const auto &section : state->sections) {
+				if (section.category == category && !section.wrap->isHidden()) {
+					box->scrollToY(section.wrap->mapTo(content, QPoint()).y());
+					selectCategory(category, anim::type::normal);
+					break;
+				}
 			}
-			state->category = category;
-			for (const auto &item : state->chips) {
-				item.button->setSelected(item.category == category, anim::type::normal);
-			}
-			state->apply(anim::type::instant);
-			box->scrollToY(0);
 		});
 		state->chips.push_back({
 			.button = button,
@@ -2235,10 +2274,36 @@ void CustomizeBox(
 		const auto &initial = (chosen != end(state->chips))
 			? *chosen
 			: state->chips.front();
-		state->category = initial.category;
-		initial.button->setSelected(true, anim::type::instant);
+		selectCategory(initial.category, anim::type::instant);
+		box->setInitScrollCallback([=] {
+			box->scrolls() | rpl::on_next([=] {
+				const auto scrollTop = box->scrollTop();
+				const auto top = scrollTop + style::ConvertScale(8);
+				const auto atEnd = scrollTop > 0
+					&& scrollTop + box->scrollHeight() >= content->height();
+				auto visible = QString();
+				for (const auto &section : state->sections) {
+					if (section.wrap->isHidden()) {
+						continue;
+					}
+					if (!atEnd && !visible.isEmpty()
+						&& section.wrap->mapTo(content, QPoint()).y() > top) {
+						break;
+					}
+					visible = section.category;
+				}
+				if (!visible.isEmpty() && visible != state->category) {
+					selectCategory(visible, anim::type::normal);
+				}
+			}, box->lifetime());
+		});
 	}
 	state->apply(anim::type::instant);
+	if (scrollTarget) {
+		crl::on_main(box, [=] {
+			box->scrollToY(std::max(scrollTarget->mapTo(content, QPoint()).y(), 0));
+		});
+	}
 	chips->widthValue() | rpl::on_next([=](int width) {
 		if (state->chips.empty()) {
 			return;
@@ -2498,6 +2563,174 @@ void ShowSettingsPage(
 
 namespace {
 
+void CommandsPage(
+	not_null<Ui::GenericBox*> box,
+	Window::SessionController *controller,
+	const QString &target);
+
+} // namespace
+
+namespace {
+
+[[nodiscard]] bool ShowCboImage(not_null<Window::SessionController*> controller) {
+	const auto image = QImage(u":/gui/art/moka_cbo.png"_q);
+	if (image.isNull()) {
+		return false;
+	}
+	const auto s = [](int value) { return style::ConvertScale(value); };
+	const auto window = controller->widget()->size();
+	const auto size = image.size().scaled(
+		std::clamp(window.width() - s(64), s(1), s(440)),
+		std::max(window.height() - s(128), s(1)),
+		Qt::KeepAspectRatio).expandedTo(QSize(s(1), s(1)));
+	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
+		Plugins::RoundedWindow(box);
+		const auto padding = s(14);
+		box->setWidth(size.width() + 2 * padding);
+		const auto content = box->verticalLayout();
+		const auto header = content->add(
+			object_ptr<Ui::RpWidget>(content),
+			QMargins(s(10), s(10), s(10), s(8)));
+		header->resize(header->width(), s(40));
+		const auto close = Plugins::MakeHeaderButton(
+			header, true, [=] { box->closeBox(); });
+		close->moveToLeft(0, 0);
+		const auto picture = content->add(
+			object_ptr<Ui::RpWidget>(content),
+			QMargins(padding, 0, padding, padding));
+		picture->resize(picture->width(), size.height());
+		picture->paintOn([=](QPainter &p) {
+			p.setRenderHint(QPainter::SmoothPixmapTransform);
+			p.drawImage(picture->rect(), image);
+		});
+	}));
+	return true;
+}
+
+[[nodiscard]] QString SettingsLinkLabel(const QString &label) {
+	static const auto separator = QRegularExpression(u"[^a-z0-9]+"_q);
+	auto slug = Mokagram::Lang::EnglishLabel(label).toLower();
+	slug.replace(separator, u"-"_q);
+	if (slug.startsWith('-')) {
+		slug.removeFirst();
+	}
+	if (slug.endsWith('-')) {
+		slug.chop(1);
+	}
+	return slug;
+}
+
+} // namespace
+
+bool OpenSettingsLink(
+		Window::SessionController *controller,
+		const QString &requestedPage,
+		const QString &target) {
+	if (!controller) {
+		return false;
+	}
+	if (requestedPage == u"cbo"_q && target.isEmpty()) {
+		return ShowCboImage(controller);
+	}
+	static const auto aliases = base::flat_map<QString, QString>{
+		{ u"customization"_q, u"look"_q },
+		{ u"customize"_q, u"look"_q },
+		{ u"deleted"_q, u"history"_q },
+		{ u"quick-commands"_q, u"commands"_q },
+	};
+	const auto alias = aliases.find(requestedPage);
+	const auto &page = (alias != aliases.end()) ? alias->second : requestedPage;
+	if (target.isEmpty()) {
+		if (page == u"settings"_q) {
+			controller->showSettings(::Settings::MokagramSettingsId());
+		} else if (page == u"important"_q) {
+			controller->showSettings(::Settings::MokagramImportantId());
+		} else if (page == u"plugins"_q) {
+			controller->show(Box(Mokagram::Plugins::PluginsBox, controller));
+		} else if (page == u"commands"_q) {
+			ShowCommandsPage(controller);
+		} else if (page == u"look"_q) {
+			ShowCustomizeBox(controller);
+		} else if (page == u"support"_q) {
+			ShowSupportBox(controller);
+		} else if (ranges::contains(std::array{
+				u"privacy"_q, u"security"_q, u"history"_q, u"music"_q,
+				u"system"_q, u"performance"_q, u"chats"_q, u"tools"_q,
+			}, page)) {
+			ShowSettingsPage(controller, page);
+		} else {
+			return false;
+		}
+	} else if ((page == u"commands"_q || page == u"settings"_q)
+		&& (target == u"commands.enabled"_q || target == u"commands.aliases"_q)) {
+		controller->show(Box(CommandsPage, controller, target));
+	} else if ((page == u"music"_q && target == u"soundcloud"_q)
+		|| ((page == u"music"_q || page == u"settings"_q)
+			&& (target == u"music.soundcloud_login"_q
+				|| target == u"music.soundcloud_logout"_q))) {
+		ShowSettingsPage(controller, u"music?soundcloud"_q);
+	} else if (page == u"system"_q && ranges::contains(std::array{
+			u"actions"_q, u"export"_q, u"import"_q, u"reset"_q,
+		}, target)) {
+		ShowSettingsPage(controller, page + '?' + target);
+	} else {
+		const auto explicitGroup = target.startsWith(u"group."_q);
+		const auto groupAlias = (target == u"passcode"_q)
+			? u"passguard"_q
+			: target;
+		const auto key = explicitGroup ? target.mid(6) : target;
+		const auto groups = BuildGroups();
+		auto shortGroup = QString();
+		auto shortEntry = QString();
+		auto groupsFound = 0;
+		auto entriesFound = 0;
+		for (const auto &group : groups) {
+			const auto resolvedPage = PageOfGroup(group);
+			if (page != u"settings"_q && page != resolvedPage) {
+				continue;
+			}
+			const auto groupAnchor = resolvedPage
+				+ u"?group."_q + group.entries.front().key;
+			auto matchesGroup = !explicitGroup
+				&& SettingsLinkLabel(group.name) == target;
+			for (const auto &entry : group.entries) {
+				const auto id = entry.key.toLower();
+				if (id == key) {
+					ShowSettingsPage(controller, explicitGroup
+						? groupAnchor
+						: (resolvedPage + '?' + entry.key));
+					return true;
+				}
+				if (explicitGroup) {
+					continue;
+				}
+				if (id.section('.', 0, 0) == groupAlias) {
+					matchesGroup = true;
+				}
+				if (id.section('.', -1) == target
+					|| SettingsLinkLabel(entry.title) == target) {
+					shortEntry = resolvedPage + '?' + entry.key;
+					++entriesFound;
+				}
+			}
+			if (matchesGroup) {
+				shortGroup = groupAnchor;
+				++groupsFound;
+			}
+		}
+		if (groupsFound == 1) {
+			ShowSettingsPage(controller, shortGroup);
+		} else if (groupsFound == 0 && entriesFound == 1) {
+			ShowSettingsPage(controller, shortEntry);
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
+namespace {
+
 struct CommandInfo {
 	const char *name;
 	const char *note;
@@ -2508,7 +2741,8 @@ struct CommandInfo {
 
 void CommandsPage(
 		not_null<Ui::GenericBox*> box,
-		Window::SessionController *controller) {
+		Window::SessionController *controller,
+		const QString &target) {
 	RoundedNoButtons(box);
 	const auto content = box->verticalLayout();
 	const auto toast = [weak = base::make_weak(controller)](const QString &text) {
@@ -2548,6 +2782,7 @@ void CommandsPage(
 			HeadLabelStyle());
 		MakeTransparent(label);
 		label->move(kPad, 6);
+		return head;
 	};
 	const auto addCard = [=] {
 		const auto wrap = body->add(
@@ -2637,7 +2872,7 @@ void CommandsPage(
 		}
 		note(U(Mokagram::Lang::Tr("Нажми на команду, чтобы скопировать её.")));
 
-		addHead(U(Mokagram::Lang::Tr("Алиасы")));
+		const auto aliasesHead = addHead(U(Mokagram::Lang::Tr("Алиасы")));
 		{
 			const auto card = addCard();
 			const auto aliases = Mokagram::Commands::Aliases();
@@ -2725,6 +2960,11 @@ void CommandsPage(
 				QString::fromUtf8("➕"));
 		}
 		Ui::AddSkip(body, 16);
+		if (target == u"commands.aliases"_q) {
+			crl::on_main(aliasesHead, [=] {
+				box->scrollToY(std::max(aliasesHead->mapTo(content, QPoint()).y(), 0));
+			});
+		}
 	};
 	(*build)();
 }
@@ -2733,7 +2973,7 @@ void CommandsPage(
 
 void ShowCommandsPage(Window::SessionController *controller) {
 	if (controller) {
-		controller->show(Box(CommandsPage, controller));
+		controller->show(Box(CommandsPage, controller, QString()));
 	}
 }
 
@@ -2789,6 +3029,14 @@ void StartDebugCommands() {
 			return;
 		}
 		if (Mokagram::Pet::DebugCommand(cmd, &controller->session())) {
+			return;
+		}
+		if (cmd.startsWith(u"collectible:"_q)) {
+			const auto name = cmd.mid(12);
+			const auto &names = controller->session().user()->usernames();
+			if (ranges::contains(names, name)) {
+				controller->resolveCollectible(controller->session().userPeerId(), name);
+			}
 			return;
 		}
 		if (cmd == u"customize"_q) {

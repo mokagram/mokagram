@@ -11,6 +11,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mokagram/effects/mokagram_black_hole.h"
 #include "mokagram/music/mokagram_island.h"
 #include "mokagram/pet/mokagram_pet.h"
+#include "mokagram/appearance/mokagram_appearance.h"
+#include "mokagram/ui/mokagram_compose_header_motion.h"
+#include "mokagram/ui/mokagram_composer_layout.h"
 #include <QtWidgets/QGraphicsEffect>
 
 #include "api/api_bot.h"
@@ -18,6 +21,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_compose_with_ai.h"
 #include "api/api_editing.h"
 #include "api/api_global_privacy.h"
+#include "api/api_news_feed.h"
 #include "api/api_report.h"
 #include "api/api_send_progress.h"
 #include "api/api_sending.h"
@@ -47,6 +51,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/star_gift_box.h"
 #include "calls/calls_instance.h"
 #include "chat_helpers/bot_keyboard.h"
+#include "chat_helpers/emoji_pack_source.h"
 #include "chat_helpers/emoji_suggestions_widget.h"
 #include "chat_helpers/field_autocomplete.h"
 #include "chat_helpers/message_field.h"
@@ -93,8 +98,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_todo_list.h"
 #include "data/data_user.h"
 #include "data/data_web_page.h"
-#include "data/stickers/data_stickers.h"
-#include "data/stickers/data_custom_emoji.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "dialogs/dialogs_key.h"
@@ -114,8 +117,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/controls/compose_controls_common.h"
 #include "history/view/controls/history_view_bot_menu_button.h"
 #include "history/view/controls/history_view_bot_menu_hold.h"
+#include "history/view/controls/history_view_channel_bar.h"
 #include "history/view/controls/history_view_characters_limit.h"
 #include "history/view/controls/history_view_compose_ai_button.h"
+#include "history/view/controls/history_view_compose_ai_rewrite.h"
 #include "history/view/controls/history_view_compose_ai_tooltip.h"
 #include "history/view/controls/history_view_compose_search.h"
 #include "history/view/controls/history_view_compose_stash.h"
@@ -125,6 +130,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/controls/history_view_rich_draft_preview.h"
 #include "history/view/controls/history_view_suggest_options.h"
 #include "history/view/controls/history_view_ttl_button.h"
+#include "history/view/controls/history_view_voice_live_text.h"
 #include "history/view/controls/history_view_voice_record_bar.h"
 #include "history/view/controls/history_view_webpage_processor.h"
 #include "history/view/media/history_view_media.h"
@@ -152,15 +158,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/history_view_subsection_tabs.h"
 #include "history/view/history_view_top_bar_widget.h"
 #include "history/view/history_view_translate_bar.h"
-#include "history/history.h"
-#include "history/history_drag_area.h"
-#include "history/history_inner_widget.h"
-#include "history/history_item.h"
-#include "history/history_item_components.h"
-#include "history/history_item_helpers.h" // GetErrorForSending.
-#include "history/history_streamed_drafts.h"
-#include "history/history_unread_things.h"
-#include "history/history_view_pull_to_next_channel.h"
+#include "history/history_view_timed_video.h"
 #include "info/profile/info_profile_values.h" // SharedMediaCountValue.
 #include "inline_bots/bot_attach_web_view.h"
 #include "inline_bots/inline_bot_result.h"
@@ -251,6 +249,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QWindow>
 #include <QtCore/QMimeData>
 
+enum class MokaComposerHeader {
+	None,
+	Suggestion,
+	Link,
+	Edit,
+	Forward,
+	Reply,
+	KeyboardReply,
+};
+
 namespace {
 
 constexpr auto kMessagesPerPageFirst = 30;
@@ -286,6 +294,14 @@ namespace {
 
 constexpr auto kMokaComposerButton = "moka-composer-button";
 
+[[nodiscard]] bool UseFloatingComposer() {
+	return Mokagram::Appearance::UseMaterial3();
+}
+
+[[nodiscard]] int ComposerPadding() {
+	return UseFloatingComposer() ? style::ConvertScale(2) : st::historySendPadding;
+}
+
 // Mokagram: панель ввода парит баббло́м, отступ от краёв окна.
 [[nodiscard]] int MokaBubbleSkip() {
 	return style::ConvertScale(14);
@@ -296,6 +312,7 @@ constexpr auto kMokaComposerButton = "moka-composer-button";
 }
 
 constexpr auto kMokaComposeOverlay = "moka-compose-overlay";
+constexpr auto kMokaContactActionsFade = "moka-contact-actions-fade";
 
 // Mokagram: часть ленты, ушедшая под баббл ввода.
 [[nodiscard]] int MokaScrollBottomSkip(not_null<QWidget*> scroll) {
@@ -307,35 +324,225 @@ constexpr auto kMokaComposeOverlay = "moka-compose-overlay";
 		{ 0, 0, 0, MokaScrollBottomSkip(scroll) });
 }
 
-[[nodiscard]] Ui::RpWidget *MokaComposeOverlay(not_null<QWidget*> parent) {
-	return parent->findChild<Ui::RpWidget*>(
-		kMokaComposeOverlay,
-		Qt::FindDirectChildrenOnly);
+struct MokaComposerHeaderKey {
+	MokaComposerHeader kind;
+	FullMsgId message;
+	QString link;
+	MessageIdsList forwarded;
+
+	friend bool operator==(
+		const MokaComposerHeaderKey &,
+		const MokaComposerHeaderKey &) = default;
+};
+
+class MokaComposerOverlayWidget final : public Ui::RpWidget {
+public:
+	using Ui::RpWidget::RpWidget;
+
+	Ui::Animations::Simple sendMerge;
+	Ui::Animations::Simple focusMotion;
+	bool fieldFocused = false;
+	Mokagram::ComposeHeaderMotion headerMotion;
+	int headerInset = 0;
+	QImage backdrop;
+
+	MokaComposerHeader selectHeader(
+			PeerId peer,
+			std::vector<MokaComposerHeaderKey> available) {
+		if (_peer != peer) {
+			_peer = peer;
+			_headers.clear();
+			headerMotion.reset();
+		}
+		std::erase_if(_headers, [&](const auto &key) {
+			return ranges::find(available, key) == end(available);
+		});
+		for (auto i = available.rbegin(); i != available.rend(); ++i) {
+			if (ranges::find(_headers, *i) == end(_headers)) {
+				_headers.push_back(std::move(*i));
+			}
+		}
+		return _headers.empty() ? MokaComposerHeader::None : _headers.back().kind;
+	}
+
+private:
+	PeerId _peer;
+	std::vector<MokaComposerHeaderKey> _headers;
+};
+
+[[nodiscard]] MokaComposerOverlayWidget *MokaComposeOverlay(
+		not_null<const QWidget*> parent) {
+	return static_cast<MokaComposerOverlayWidget*>(
+		parent->findChild<Ui::RpWidget*>(
+			kMokaComposeOverlay,
+			Qt::FindDirectChildrenOnly));
 }
 
 [[nodiscard]] int MokaBubbleRadius(int height) {
 	return std::min(style::ConvertScale(22), height / 2);
 }
 
+// Telegram for macOS composer metrics. The surfaces still use mokaGram's theme.
+[[nodiscard]] int MokaComposerEdge() {
+	return style::ConvertScale(8);
+}
+
+// Mokagram: the lower edge is closer to the window than the side margins.
+[[nodiscard]] int MokaComposerBottomEdge() {
+	return style::ConvertScale(10);
+}
+
+[[nodiscard]] bool MokaSendInside(Ui::SendButton::Type type) {
+	return type == Ui::SendButton::Type::Send || type == Ui::SendButton::Type::Save;
+}
+
+// Mokagram: the action buttons match the single-line composer pill.
+[[nodiscard]] int MokaComposerActionSize() {
+	return st::historyComposeField.heightMin + 2 * ComposerPadding();
+}
+
+[[nodiscard]] int MokaComposerActionGap() {
+	return style::ConvertScale(6);
+}
+
+[[nodiscard]] int MokaComposerReplyHeight() {
+	return style::ConvertScale(40);
+}
+
+[[nodiscard]] int MokaComposerReplyGap() {
+	return style::ConvertScale(10);
+}
+
+[[nodiscard]] int MokaComposerReplySpace() {
+	return MokaComposerReplyHeight() + MokaComposerReplyGap();
+}
+
+// Mokagram: keep the native hit area and ripple with a larger composer glyph.
+class MokaComposerIconButton final : public Ui::IconButton {
+public:
+	using Ui::IconButton::IconButton;
+
+protected:
+	void paintEvent(QPaintEvent *) override {
+		auto p = QPainter(this);
+		paintRipple(p, st().rippleAreaPosition);
+		p.setRenderHint(QPainter::SmoothPixmapTransform);
+		const auto center = QRectF(rect()).center();
+		p.translate(center);
+		p.scale(1.08, 1.08);
+		p.translate(-center);
+		const auto over = iconOverOpacity();
+		st().icon.paintInCenter(p, rect());
+		if (over > 0. && !st().iconOver.empty()) {
+			p.setOpacity(over);
+			st().iconOver.paintInCenter(p, rect());
+		}
+	}
+};
+
+void MokaSizeComposerAction(style::IconButton &button) {
+	const auto size = MokaComposerActionSize();
+	button.width = button.height = button.rippleAreaSize = size;
+	button.iconPosition = QPoint(-1, -1);
+	button.rippleAreaPosition = QPoint();
+}
+
+[[nodiscard]] const style::IconButton &MokaComposerReplyCloseStyle() {
+	if (!UseFloatingComposer()) {
+		return st::historyReplyCancel;
+	}
+	static const auto result = [] {
+		auto button = st::historyReplyCancel;
+		MokaSizeComposerAction(button);
+		return button;
+	}();
+	return result;
+}
+
+[[nodiscard]] const style::IconButton &MokaComposerAttachStyle() {
+	if (!UseFloatingComposer()) {
+		return st::historyAttach;
+	}
+	static const auto result = [] {
+		auto button = st::historyAttach;
+		MokaSizeComposerAction(button);
+		return button;
+	}();
+	return result;
+}
+
+[[nodiscard]] const style::SendButton &MokaComposerSendStyle() {
+	if (!UseFloatingComposer()) {
+		return st::historySend;
+	}
+	static const auto result = [] {
+		auto button = st::historySend;
+		MokaSizeComposerAction(button.inner);
+		const auto recordSize = style::ConvertScale(28);
+		button.recordSize = QSize(recordSize, recordSize);
+		button.sendIconPosition = QPoint(
+			(button.inner.width - button.inner.icon.width()) / 2,
+			(button.inner.height - button.inner.icon.height()) / 2);
+		return button;
+	}();
+	return result;
+}
+
+[[nodiscard]] const style::ChooseSendAs &MokaComposerSendAsStyle() {
+	if (!UseFloatingComposer()) {
+		return st::defaultComposeControls.chooseSendAs;
+	}
+	static const auto result = [] {
+		auto style = st::defaultComposeControls.chooseSendAs;
+		style.button.width = style.button.height = MokaComposerActionSize();
+		style.button.size = style::ConvertScale(34);
+		style.button.cross.size = style.button.size;
+		style.button.cross.skip = style::ConvertScale(14);
+		return style;
+	}();
+	return result;
+}
+
+[[nodiscard]] QRect MokaComposerPill(
+		QRect area,
+		const QRect &attach,
+		int trailingReserve) {
+	const auto gap = MokaComposerActionGap();
+	const auto left = rtl()
+		? area.left() + trailingReserve
+		: (attach.isEmpty() ? area.left() : attach.right() + 1 + gap);
+	const auto right = rtl()
+		? (attach.isEmpty() ? area.right() + 1 : attach.left() - gap)
+		: area.right() + 1 - trailingReserve;
+	if (right > left) {
+		area.setLeft(left);
+		area.setRight(right - 1);
+	}
+	return area;
+}
+
 [[nodiscard]] const style::InputField &MokaComposerFieldStyle() {
+	if (!UseFloatingComposer()) {
+		return st::historyComposeField;
+	}
 	static const auto result = [] {
 		auto field = st::historyComposeField;
 		field.textBg = st::transparent;
 		field.textBgActive = st::transparent;
-		field.textMargins = QMargins(
-			style::ConvertScale(14),
-			0,
-			style::ConvertScale(14),
-			0);
+		Mokagram::CenterComposerText(field);
 		return field;
 	}();
 	return result;
 }
 
 [[nodiscard]] const style::EmojiButton &MokaComposerEmojiStyle() {
+	if (!UseFloatingComposer()) {
+		return st::historyAttachEmoji;
+	}
 	static const auto result = [] {
 		auto style = st::historyAttachEmoji;
 		style.bg = st::transparent;
+		MokaSizeComposerAction(style.inner);
 		return style;
 	}();
 	return result;
@@ -357,13 +564,14 @@ constexpr auto kMokaComposeOverlay = "moka-compose-overlay";
 	return *result;
 }
 
-class MokaBubbleButton final : public Ui::FlatButton {
+template <typename Button>
+class MokaBubbleButton final : public Button {
 public:
 	MokaBubbleButton(
 		QWidget *parent,
 		const QString &text,
 		const style::FlatButton &st)
-	: FlatButton(parent, text, MokaBubbleButtonStyle(st))
+	: Button(parent, text, MokaBubbleButtonStyle(st))
 	, _bg(st) {
 	}
 
@@ -373,17 +581,17 @@ protected:
 			auto p = QPainter(this);
 			auto hq = PainterHighQualityEnabler(p);
 			p.setPen(Qt::NoPen);
-			p.setBrush(isOver() ? _bg.overBgColor : _bg.bgColor);
-			const auto radius = MokaBubbleRadius(height());
-			p.drawRoundedRect(rect(), radius, radius);
+			p.setBrush(this->isOver() ? _bg.overBgColor : _bg.bgColor);
+			const auto radius = MokaBubbleRadius(this->height());
+			p.drawRoundedRect(this->rect(), radius, radius);
 		}
-		FlatButton::paintEvent(e);
+		Button::paintEvent(e);
 	}
 
 	QImage prepareRippleMask() const override {
 		return Ui::RippleAnimation::RoundRectMask(
-			size(),
-			MokaBubbleRadius(height()));
+			this->size(),
+			MokaBubbleRadius(this->height()));
 	}
 
 private:
@@ -391,12 +599,25 @@ private:
 
 };
 
-[[nodiscard]] object_ptr<Ui::FlatButton> MakeMokaBubbleButton(
+template <typename Button = Ui::FlatButton>
+[[nodiscard]] object_ptr<Button> MakeMokaBubbleButton(
 		QWidget *parent,
 		const QString &text,
 		const style::FlatButton &st) {
-	return object_ptr<Ui::FlatButton>::fromRaw(
-		new MokaBubbleButton(parent, text, st));
+	if (!UseFloatingComposer()) {
+		return object_ptr<Button>(parent, text, st);
+	}
+	return object_ptr<Button>::fromRaw(
+		new MokaBubbleButton<Button>(parent, text, st));
+}
+
+[[nodiscard]] object_ptr<Ui::IconButton> MakeComposerIconButton(
+		QWidget *parent,
+		const style::IconButton &st) {
+	if (!UseFloatingComposer()) {
+		return object_ptr<Ui::IconButton>(parent, st);
+	}
+	return object_ptr<MokaComposerIconButton>(parent, st);
 }
 
 // Mokagram: кнопки плагинов рядом с полем ввода (место "composer").
@@ -464,7 +685,7 @@ HistoryWidget::HistoryWidget(
 	ActivePeerValue(controller))
 , _api(&controller->session().mtp())
 , _updateEditTimeLeftDisplay([=] { updateField(); })
-, _fieldBarCancel(this, st::historyReplyCancel)
+, _fieldBarCancel(this, MokaComposerReplyCloseStyle())
 , _topBars(std::make_unique<Ui::RpWidget>(this))
 , _topBar(this, controller)
 , _scroll(
@@ -482,7 +703,8 @@ HistoryWidget::HistoryWidget(
 , _supportAutocomplete(session().supportMode()
 	? object_ptr<Support::Autocomplete>(this, &session())
 	: nullptr)
-, _send(std::make_shared<Ui::SendButton>(this, st::historySend))
+, _send(std::make_shared<Ui::SendButton>(this, MokaComposerSendStyle()))
+, _slowmodeLabelTimer([=] { updateSendButtonType(); })
 , _aiButton(Ui::CreateChild<HistoryView::Controls::ComposeAiButton>(
 	this,
 	st::historyAiComposeButton))
@@ -503,11 +725,11 @@ HistoryWidget::HistoryWidget(
 	this,
 	tr::lng_bot_start(tr::now, tr::upper),
 	st::historyComposeButton))
-, _joinChannel(MakeMokaBubbleButton(
+, _joinChannel(MakeMokaBubbleButton<HistoryView::ChannelBarButton>(
 	this,
 	tr::lng_profile_join_channel(tr::now, tr::upper),
 	st::historyComposeButton))
-, _muteUnmute(MakeMokaBubbleButton(
+, _muteUnmute(MakeMokaBubbleButton<HistoryView::ChannelBarButton>(
 	this,
 	tr::lng_channel_mute(tr::now, tr::upper),
 	st::historyComposeButton))
@@ -515,11 +737,24 @@ HistoryWidget::HistoryWidget(
 	this,
 	QString(),
 	st::historyComposeButton))
-, _attachToggle(this, st::historyAttach)
+, _attachToggle(MakeComposerIconButton(
+	this, MokaComposerAttachStyle()))
 , _tabbedSelectorToggle(this, MokaComposerEmojiStyle())
-, _botKeyboardShow(this, st::historyBotKeyboardShow)
-, _botKeyboardHide(this, st::historyBotKeyboardHide)
-, _botCommandStart(this, st::historyBotCommandStart)
+, _botKeyboardShow(MakeComposerIconButton(
+	this, st::historyBotKeyboardShow))
+, _botKeyboardHide(MakeComposerIconButton(this, []() -> const style::IconButton & {
+	if (!UseFloatingComposer()) {
+		return st::historyBotKeyboardHide;
+	}
+	static const auto result = [] {
+		auto button = st::historyBotKeyboardHide;
+		MokaSizeComposerAction(button);
+		return button;
+	}();
+	return result;
+}()))
+, _botCommandStart(MakeComposerIconButton(
+	this, st::historyBotCommandStart))
 , _voiceRecordBar(std::make_unique<VoiceRecordBar>(
 	this,
 	controller->uiShow(),
@@ -550,6 +785,7 @@ HistoryWidget::HistoryWidget(
 	[=] {
 		updateControlsGeometry();
 	}))
+, _aiRewrite(createAiRewrite())
 , _kbScroll(this, st::botKbScroll)
 , _keyboard(_kbScroll->setOwnedWidget(object_ptr<BotKeyboard>(
 	controller,
@@ -579,9 +815,21 @@ HistoryWidget::HistoryWidget(
 	// Mokagram: панель ввода рисуется слоем поверх ленты, чтобы
 	// переписка была видна под скруглёнными углами и по бокам баббла.
 	{
-		const auto overlay = Ui::CreateChild<Ui::RpWidget>(this);
+		const auto overlay = Ui::CreateChild<MokaComposerOverlayWidget>(this);
 		overlay->setObjectName(kMokaComposeOverlay);
+		_field->focusedChanges() | rpl::on_next([=](bool focused) {
+			const auto from = overlay->focusMotion.value(overlay->fieldFocused ? 1. : 0.);
+			overlay->fieldFocused = focused;
+			if (Mokagram::ComposeHeaderMotion::Enabled()) {
+				overlay->focusMotion.start([=] { overlay->update(); },
+					from, focused ? 1. : 0., crl::time(180), anim::easeOutCubic);
+			} else {
+				overlay->focusMotion.stop();
+				overlay->update();
+			}
+		}, overlay->lifetime());
 		overlay->setAttribute(Qt::WA_TransparentForMouseEvents);
+		overlay->hide();
 		overlay->stackUnder(_send.get());
 		_fieldBarCancel->stackUnder(_send.get());
 
@@ -593,19 +841,21 @@ HistoryWidget::HistoryWidget(
 		hit->hide();
 		rpl::combine(
 			_fieldBarCancel->shownValue(),
-			_fieldBarCancel->geometryValue()
-		) | rpl::on_next([=](bool shown, QRect cancel) {
-			if (!shown) {
+			_fieldBarCancel->geometryValue(),
+			_attachToggle->geometryValue()
+		) | rpl::on_next([=](bool shown, QRect cancel, QRect) {
+			if (!shown || !UseFloatingComposer()) {
 				hit->hide();
 				clearOverStates();
 				return;
 			}
-			const auto left = MokaBubbleSkip();
-			hit->setGeometry(
-				left,
-				cancel.y() + cancel.height() - st::historyReplyHeight,
-				std::max(cancel.x() - left, 0),
-				st::historyReplyHeight);
+			auto area = mokaComposerReplyRect();
+			if (rtl()) {
+				area.setLeft(cancel.right() + 1);
+			} else {
+				area.setRight(cancel.left() - 1);
+			}
+			hit->setGeometry(area);
 			hit->show();
 			hit->stackUnder(_fieldBarCancel.data());
 		}, hit->lifetime());
@@ -642,16 +892,22 @@ HistoryWidget::HistoryWidget(
 			return Result::Cancel;
 		});
 		overlay->paintRequest() | rpl::on_next([=](QRect clip) {
-			if (_list && MokaScrollBottomSkip(_scroll.data()) > 0) {
+			const auto bottomSkip = MokaScrollBottomSkip(_scroll.data());
+			if (_list && bottomSkip > 0) {
 				// лента под бабблом растворяется в обои
 				const auto ratio = style::DevicePixelRatio();
-				auto image = QImage(
-					overlay->size() * ratio,
-					QImage::Format_ARGB32_Premultiplied);
-				image.setDevicePixelRatio(ratio);
-				image.fill(Qt::transparent);
+				auto &image = overlay->backdrop;
+				const auto pixels = overlay->size() * ratio;
+				if (image.size() != pixels || image.devicePixelRatio() != ratio) {
+					image = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+					image.setDevicePixelRatio(ratio);
+				}
 				{
 					auto q = QPainter(&image);
+					q.setClipRect(clip);
+					q.setCompositionMode(QPainter::CompositionMode_Source);
+					q.fillRect(clip, Qt::transparent);
+					q.setCompositionMode(QPainter::CompositionMode_SourceOver);
 					const auto fromy
 						= controller->content()->backgroundFromY();
 					q.translate(-overlay->x(), -overlay->y() + fromy);
@@ -659,22 +915,29 @@ HistoryWidget::HistoryWidget(
 						q,
 						controller->currentChatTheme(),
 						QSize(width(), controller->content()->height()),
-						overlay->geometry().translated(0, -fromy),
+						clip.translated(overlay->pos() - QPoint(0, fromy)),
 						controller->isGifPausedAtLeastFor(
 							Window::GifPauseReason::Any));
 					q.resetTransform();
 					q.setCompositionMode(
 						QPainter::CompositionMode_DestinationIn);
+					// Mokagram: keep the fade anchored to the composer, not the
+					// animated reply header, so closing it cannot dim messages.
+					const auto fadeHeight = std::min(
+						MokaScrollBottomSkip(_scroll.data()),
+						fieldHeight() + 2 * ComposerPadding()
+							+ MokaComposerBottomEdge());
+					const auto fadeTop = overlay->height() - fadeHeight;
 					auto mask = QLinearGradient(
 						0,
-						0,
+						fadeTop,
 						0,
 						overlay->height());
 					mask.setStops({
 						{ 0., QColor(0, 0, 0, 0) },
 						{ 1., QColor(0, 0, 0, 255) },
 					});
-					q.fillRect(overlay->rect(), mask);
+					q.fillRect(clip, mask);
 				}
 				auto p = QPainter(overlay);
 				p.drawImage(0, 0, image);
@@ -691,7 +954,7 @@ HistoryWidget::HistoryWidget(
 				&& !_suggestOptions) {
 				return;
 			}
-			Painter p(overlay);
+			QPainter p(overlay);
 			p.translate(-overlay->pos());
 			drawField(p, clip.translated(overlay->pos()));
 		}, overlay->lifetime());
@@ -739,11 +1002,64 @@ HistoryWidget::HistoryWidget(
 	_scroll->setCrossAxisWheelProcess(crossAxis);
 	Tgw::ListScroll::WatchInput(
 		_scroll.data(),
-		[=] { Tgw::ListScroll::Input(this); },
+		[=] {
+			Tgw::ListScroll::Input(this);
+			if (_list) {
+				_list->registerReadMetricsActivity();
+			}
+		},
 		crossAxis);
 	_scroll->scrolls() | rpl::on_next([=] {
 		handleScroll();
 	}, lifetime());
+	if (Mokagram::Appearance::UseMaterial3()) {
+		// Mokagram: let scrolled messages fade into the wallpaper below the
+		// rounded contact actions instead of exposing the viewport's hard edge.
+		const auto fade = Ui::CreateChild<Ui::RpWidget>(_scroll.data());
+		fade->setObjectName(kMokaContactActionsFade);
+		fade->setAttribute(Qt::WA_TransparentForMouseEvents);
+		fade->hide();
+		_scroll->scrolls() | rpl::on_next([=] {
+			const auto show = fade->height() > 0 && _scroll->scrollTop() > 0;
+			if (show && fade->isHidden()) {
+				fade->raise();
+			}
+			fade->setVisible(show);
+		}, fade->lifetime());
+		const auto backdrop = fade->lifetime().make_state<QImage>();
+		fade->paintRequest() | rpl::on_next([=](QRect clip) {
+			const auto ratio = style::DevicePixelRatio();
+			const auto pixels = fade->size() * ratio;
+			if (backdrop->size() != pixels || backdrop->devicePixelRatio() != ratio) {
+				*backdrop = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+				backdrop->setDevicePixelRatio(ratio);
+			}
+			{
+				const auto fromY = controller->content()->backgroundFromY();
+				const auto origin = fade->mapTo(this, QPoint()) - QPoint(0, fromY);
+				auto p = QPainter(backdrop);
+				p.setClipRect(clip);
+				p.setCompositionMode(QPainter::CompositionMode_Source);
+				p.fillRect(clip, Qt::transparent);
+				p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+				p.translate(-origin);
+				Window::SectionWidget::PaintBackground(
+					p,
+					controller->currentChatTheme(),
+					QSize(width(), controller->content()->height()),
+					clip.translated(origin),
+					controller->isGifPausedAtLeastFor(
+						Window::GifPauseReason::Any));
+				p.resetTransform();
+				p.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+				auto mask = QLinearGradient(0, 0, 0, fade->height());
+				mask.setColorAt(0., Qt::black);
+				mask.setColorAt(1., Qt::transparent);
+				p.fillRect(clip, mask);
+			}
+			QPainter(fade).drawImage(0, 0, *backdrop);
+		}, fade->lifetime());
+	}
 	_scroll->setOverscrollTypes(
 		Ui::ElasticScroll::OverscrollType::Real,
 		Ui::ElasticScroll::OverscrollType::Real);
@@ -787,6 +1103,9 @@ HistoryWidget::HistoryWidget(
 		st::ivComposeSendLockBadgePosition,
 		_sendLockBadge.events());
 
+	_mediaEditManager.setViewLookup([=](const HistoryItem *item) {
+		return _list ? _list->viewByItem(item) : nullptr;
+	});
 	_mediaEditManager.updateRequests() | rpl::on_next([this] {
 		updateOverStates(mapFromGlobal(QCursor::pos()));
 		updateField();
@@ -802,7 +1121,15 @@ HistoryWidget::HistoryWidget(
 	_unblock->addClickHandler([=] { unblockUser(); });
 	_botStart->addClickHandler([=] { sendBotStartCommand(); });
 	_joinChannel->addClickHandler([=] { joinChannel(); });
-	_muteUnmute->addClickHandler([=] { toggleMuteUnmute(); });
+	_muteUnmute->addClickHandler([=] {
+		if (!HistoryView::HandleChannelBarClick(
+				_muteUnmute.data(),
+				_joinChannel.data(),
+				_history,
+				controller->uiShow())) {
+			toggleMuteUnmute();
+		}
+	});
 	setupGiftToChannelButton();
 	setupDirectMessageButton();
 	_reportMessages->addClickHandler([=] { reportSelectedMessages(); });
@@ -935,13 +1262,10 @@ HistoryWidget::HistoryWidget(
 		showPremiumToast(document);
 		return false;
 	});
+	if (UseFloatingComposer()) {
+		Mokagram::FitComposerField(_field, MokaComposerFieldStyle());
+	}
 	InitMessageFieldFade(_field, st::historyComposeField.textBg);
-	// Mokagram: плейсхолдер и текст по центру пилюли (шрифт садил их ниже на 3px).
-	_field->setAdditionalMargins(QMargins(
-		0,
-		-style::ConvertScale(3),
-		0,
-		style::ConvertScale(3)));
 
 	setupFastButtonMode();
 	initAiButton();
@@ -1212,6 +1536,13 @@ HistoryWidget::HistoryWidget(
 		}
 	}, lifetime());
 
+	session().changes().localDraftAdditions(
+	) | rpl::filter([=](const Data::LocalDraftAddition &addition) {
+		return (addition.thread.get() == _history);
+	}) | rpl::on_next([=](const Data::LocalDraftAddition &addition) {
+		applyLocalDraftAddition(addition);
+	}, lifetime());
+
 	using HistoryUpdateFlag = Data::HistoryUpdate::Flag;
 	session().changes().historyUpdates(
 		HistoryUpdateFlag::MessageSent
@@ -1423,6 +1754,9 @@ HistoryWidget::HistoryWidget(
 			_list->refreshAboutView();
 			_list->updateBotInfo();
 		}
+		if (flags & PeerUpdateFlag::ChannelAmIn) {
+			refreshJoinChannelText();
+		}
 		if (flags & (PeerUpdateFlag::IsBlocked
 			| PeerUpdateFlag::Admins
 			| PeerUpdateFlag::Members
@@ -1466,6 +1800,15 @@ HistoryWidget::HistoryWidget(
 		if ((flags & PeerUpdateFlag::BarSettings) && _list) {
 			_list->update();
 		}
+	}, lifetime());
+
+	Api::NewsAvailableValue(
+		&session()
+	) | rpl::skip(1) | rpl::filter([=] {
+		return _peer && _peer->isBroadcast();
+	}) | rpl::on_next([=] {
+		refreshJoinChannelText();
+		updateNotifyControls();
 	}, lifetime());
 
 	using Type = Data::DefaultNotify;
@@ -1569,6 +1912,7 @@ HistoryWidget::HistoryWidget(
 		} else {
 			fastShowAtEnd(action.history);
 			if (!_justMarkingAsRead
+				&& !action.replyTo.storyId
 				&& cancelReplyOrSuggest(lastKeyboardUsed)
 				&& !action.clearDraft) {
 				saveCloudDraft();
@@ -1651,11 +1995,7 @@ Dialogs::EntryState HistoryWidget::computeDialogsEntryState() const {
 
 void HistoryWidget::refreshJoinChannelText() {
 	if (const auto channel = _peer ? _peer->asChannel() : nullptr) {
-		_joinChannel->setText(Ui::Text::Upper(channel->isBroadcast()
-			? tr::lng_profile_join_channel(tr::now)
-			: (channel->requestToJoin() && !channel->amCreator())
-			? tr::lng_profile_apply_to_join_group(tr::now)
-			: tr::lng_profile_join_group(tr::now)));
+		HistoryView::UpdateJoinBarButton(_joinChannel.data(), channel);
 	}
 }
 
@@ -1708,23 +2048,9 @@ void HistoryWidget::refreshTabbedPanel() {
 
 void HistoryWidget::initVoiceRecordBar() {
 	_voiceRecordBar->setStartRecordingFilter([=] {
-		const auto error = [&]() -> Data::SendError {
-			if (_peer) {
-				if (const auto error = Data::RestrictionError(
-						_peer,
-						ChatRestriction::SendVoiceMessages)) {
-					return error;
-				}
-			}
-			return {};
-		}();
-		if (error) {
-			Data::ShowSendErrorToast(controller(), _peer, error);
-			return true;
-		} else if (showSlowmodeError()) {
-			return true;
-		}
-		return false;
+		return _peer;
+	}, [=] {
+		return showSlowmodeError();
 	});
 	_voiceRecordBar->setTTLFilter([=] {
 		if (_editMsgId) {
@@ -1761,6 +2087,19 @@ void HistoryWidget::initVoiceRecordBar() {
 	_voiceRecordBar->sendVoiceRequests(
 	) | rpl::on_next([=](const VoiceToSend &data) {
 		sendVoice(data);
+	}, lifetime());
+
+	_voiceRecordBar->sendTextRequests(
+	) | rpl::filter([=] {
+		return HistoryView::Controls::CanSendLiveText(
+			controller()->uiShow(),
+			_history,
+			Data::DraftKey::Local(MsgId(), PeerId()),
+			_field);
+	}) | rpl::on_next([=](const QString &text) {
+		_voiceRecordBar->dismiss();
+		setFieldText({ text });
+		send({});
 	}, lifetime());
 
 	_voiceRecordBar->cancelRequests(
@@ -1804,17 +2143,26 @@ void HistoryWidget::initVoiceRecordBar() {
 	}, lifetime());
 
 	_voiceRecordBar->recordingTipRequests(
-	) | rpl::on_next([=] {
-		Core::App().settings().setRecordVideoMessages(
-			!Core::App().settings().recordVideoMessages());
+	) | rpl::on_next([=](bool refused) {
+		const auto can = Webrtc::RecordAvailability::VideoAndAudio;
+		if (refused && _recordAvailability != can) {
+			return;
+		}
+		const auto textOnly = _voiceRecordBar->recordTextOnly();
+		if (!textOnly) {
+			Core::App().settings().setRecordVideoMessages(
+				!Core::App().settings().recordVideoMessages());
+		}
 		updateSendButtonType();
+		if (refused) {
+			return;
+		}
 		switch (_send->type()) {
-		case Ui::SendButton::Type::Record: {
-			const auto can = Webrtc::RecordAvailability::VideoAndAudio;
-			controller()->showToast((_recordAvailability == can)
+		case Ui::SendButton::Type::Record:
+			controller()->showToast((_recordAvailability == can && !textOnly)
 				? tr::lng_record_voice_tip(tr::now)
 				: tr::lng_record_hold_tip(tr::now));
-		} break;
+			break;
 		case Ui::SendButton::Type::Round:
 			controller()->showToast(tr::lng_record_video_tip(tr::now));
 			break;
@@ -1851,8 +2199,7 @@ void HistoryWidget::initAiButton() {
 		this,
 		_aiButton,
 		tr::lng_ai_compose_tooltip(tr::rich),
-		"ai_compose_tooltip_hidden"_cs,
-		[=] { return width(); });
+		"ai_compose_tooltip_hidden"_cs);
 }
 
 void HistoryWidget::initSendAsFileButton() {
@@ -1870,8 +2217,7 @@ void HistoryWidget::initSendAsFileButton() {
 		this,
 		_sendAsFile,
 		tr::lng_send_as_file_tooltip(tr::rich),
-		"send_as_file_tooltip_hidden"_cs,
-		[=] { return width(); });
+		"send_as_file_tooltip_hidden"_cs);
 }
 
 void HistoryWidget::initExpandButton() {
@@ -2038,14 +2384,18 @@ void HistoryWidget::sendTextAsFile(
 			_stash->takeFromBox(std::move(stashed));
 		}));
 	box->setCancelledCallback(crl::guard(this, [=] {
-		_field->setTextWithTags(restoreText);
-		auto cursor = _field->textCursor();
-		cursor.setPosition(restoreAnchor);
-		if (restorePosition != restoreAnchor) {
-			cursor.setPosition(restorePosition, QTextCursor::KeepAnchor);
-		}
-		_field->setTextCursor(cursor);
+		restoreFieldText(
+			restoreText,
+			restoreAnchor,
+			restorePosition,
+			QString());
 	}));
+	box->takeTextWithTagsRequests(
+	) | rpl::on_next(crl::guard(this, [=](TextWithTags &&caption) {
+		const auto joined = JoinDraftTexts(restoreText, caption);
+		const auto length = int(joined.text.size());
+		restoreFieldText(joined, length, length, QString());
+	}), box->lifetime());
 
 	Window::ActivateWindow(controller());
 	controller()->show(std::move(box));
@@ -2176,7 +2526,7 @@ void HistoryWidget::supportShareContact(Support::Contact contact) {
 			.sendAs = prepareSendAction({}).options.sendAs,
 		};
 		auto action = Api::SendAction(history);
-		send(options);
+		send(options, false);
 		options.handleSupportSwitch = Support::HandleSwitch(modifiers);
 		action.options = options;
 		session().api().shareContact(
@@ -2371,12 +2721,14 @@ HistoryView::Element *HistoryWidget::closestLoadedView(MsgId id) const {
 int HistoryWidget::itemTopForHighlight(
 		not_null<HistoryView::Element*> view) const {
 	if (const auto group = session().data().groups().find(view->data())) {
-		if (const auto leader = group->items.front()->mainView()) {
+		if (const auto leader = group->items.front()->mainView();
+				leader && _list->itemTop(leader) >= 0) {
 			view = leader;
 		}
 	}
 	const auto itemTop = _list->itemTop(view);
-	Assert(itemTop >= 0);
+	// Mokagram: the album leader may still be outside the loaded slice.
+	if (itemTop < 0) return _scroll->scrollTop();
 
 	const auto item = view->data();
 	const auto unwatchedEffect = item->hasUnwatchedEffect();
@@ -2788,6 +3140,10 @@ void HistoryWidget::fieldChanged() {
 		return;
 	}
 
+	if (_draftHeldByRecording && !_voiceRecordBar->isActive()) {
+		_draftHeldByRecording = false;
+		_history->clearLocalDraft(MsgId(), PeerId());
+	}
 	_saveDraftText = true;
 	saveDraft(true);
 }
@@ -2829,7 +3185,7 @@ void HistoryWidget::saveFieldToHistoryLocalDraft() {
 	if (bypassNormalDraftHandling()) {
 		return;
 	}
-	if (!_history) {
+	if (!_history || localDraftHeld()) {
 		return;
 	}
 
@@ -2846,9 +3202,6 @@ void HistoryWidget::saveFieldToHistoryLocalDraft() {
 			suggestOptions(true),
 			_preview->draft(),
 			_saveEditMsgRequestId));
-	} else if (shouldShowRichDraftPreview()) {
-		_history->clearLocalDraft(topicRootId, monoforumPeerId);
-		_history->clearLocalEditDraft(topicRootId, monoforumPeerId);
 	} else {
 		const auto suggest = suggestOptions();
 		if (_replyTo || suggest.exists || !_field->empty()) {
@@ -2895,6 +3248,15 @@ bool HistoryWidget::bypassNormalDraftHandling() const {
 		&& isComposeBoxOpen();
 }
 
+bool HistoryWidget::localDraftHeld() const {
+	if (_draftHeldByRecording || shouldShowRichDraftPreview()) {
+		return true;
+	} else if (!_history || _editMsgId || !_field->empty()) {
+		return false;
+	}
+	return session().changes().localDraftAwaitsField(_history);
+}
+
 bool HistoryWidget::shouldShowRichDraftPreview() const {
 	const auto draft = cloudDraft();
 	return !_threadFieldVisible
@@ -2908,31 +3270,28 @@ void HistoryWidget::clearRichDraft() {
 		return;
 	}
 	const auto reply = _replyTo;
+	const auto discard = Data::PrepareRichDraftDiscard(
+		_history,
+		Data::DraftKey::Local(MsgId(), PeerId()),
+		reply,
+		shouldShowRichDraftPreview());
 	clearFieldText();
-	if (reply.messageId) {
-		_history->setLocalDraft(std::make_unique<Data::Draft>(
-			TextWithTags(),
-			reply,
-			SuggestOptions(),
-			MessageCursor(),
-			Data::WebPageDraft()));
-	} else {
-		_history->clearLocalDraft(MsgId(), PeerId());
+	if (!discard.keepLocal) {
+		if (reply.messageId) {
+			_history->setLocalDraft(
+				std::make_unique<Data::Draft>(discard.cloud));
+		} else {
+			_history->clearLocalDraft(MsgId(), PeerId());
+		}
 	}
 	_history->clearCloudDraft(MsgId(), PeerId());
 	applyDraft(Ui::InputField::HistoryAction::NewEntry);
 	updateControlsVisibility();
 	updateControlsGeometry();
-	auto draft = Data::Draft(
-		TextWithTags(),
-		reply,
-		SuggestOptions(),
-		MessageCursor(),
-		Data::WebPageDraft());
 	if (const auto cloudDraft = _history->createCloudDraft(
 			MsgId(),
 			PeerId(),
-			&draft)) {
+			&discard.cloud)) {
 		session().api().saveDraftToCloud(
 			not_null{ _history },
 			*cloudDraft);
@@ -2962,7 +3321,7 @@ void HistoryWidget::fileChosen(ChatHelpers::FileChosen &&data) {
 					data.document))) {
 			showPremiumToast(data.document);
 		} else if (!_field->isHidden()) {
-			Data::InsertCustomEmoji(_field.data(), data.document);
+			ChatHelpers::InsertEmojiFromPicker(_field.data(), data);
 		}
 	} else if (_history) {
 		if (data.needsCaption) {
@@ -3283,7 +3642,7 @@ void HistoryWidget::setupComposeStash() {
 			return showSendingFilesError(list);
 		},
 		.menuDetails = [=] { return sendMenuDetails(); },
-		.send = [=](Api::SendOptions options) { send(options); },
+		.send = [=](Api::SendOptions options) { send(options, false); },
 	});
 }
 
@@ -3484,6 +3843,7 @@ void HistoryWidget::fastShowAtEnd(not_null<History*> history) {
 
 bool HistoryWidget::applyDraft(FieldHistoryAction fieldHistoryAction) {
 	if (bypassNormalDraftHandling()) {
+		_draftHeldByRecording = false;
 		clearFieldText(0, fieldHistoryAction);
 		if (_preview) {
 			_preview->apply({ .removed = true });
@@ -3514,11 +3874,16 @@ bool HistoryWidget::applyDraft(FieldHistoryAction fieldHistoryAction) {
 	const auto editMsgId = editDraft ? editDraft->reply.messageId.msg : 0;
 	if (_voiceRecordBar->isActive()
 		|| (!_canSendTexts && !editMsgId && !richDraft)) {
+		if (_voiceRecordBar->isActive()) {
+			_draftHeldByRecording = _history
+				&& _history->localDraft(MsgId(), PeerId());
+		}
 		if (!_canSendTexts) {
 			clearFieldText(0, fieldHistoryAction);
 		}
 		return false;
 	}
+	_draftHeldByRecording = false;
 
 	if (richDraft) {
 		_textUpdateEvents = 0;
@@ -3640,6 +4005,22 @@ void HistoryWidget::applyCloudDraft(History *history) {
 		updateControlsVisibility();
 		updateControlsGeometry();
 	}
+}
+
+void HistoryWidget::applyLocalDraftAddition(
+		const Data::LocalDraftAddition &addition) {
+	if (_editMsgId || bypassNormalDraftHandling()) {
+		return;
+	}
+	if ((_replyTo || suggestOptions().exists || !_field->empty())
+		&& !localDraftHeld()) {
+		saveFieldToHistoryLocalDraft();
+		addition.append();
+	}
+	applyDraft(Ui::InputField::HistoryAction::NewEntry);
+
+	updateControlsVisibility();
+	updateControlsGeometry();
 }
 
 bool HistoryWidget::insideJumpToEndInsteadOfToUnread() const {
@@ -3804,6 +4185,7 @@ void HistoryWidget::showHistory(
 
 	_cornerButtons.clearReplyReturns();
 	if (_history) {
+		_aiRewrite->cancel();
 		if (Ui::InFocusChain(this)) {
 			// Removing focus from list clears selected and updates top bar.
 			setFocus();
@@ -3981,6 +4363,7 @@ void HistoryWidget::showHistory(
 
 		_list = _scroll->setOwnedWidget(
 			object_ptr<HistoryInner>(this, _scroll, controller(), _history));
+		_joinChannel->bindVisit(_list.data());
 		_pullToNext->reset(anim::type::instant);
 		_list->sendIntroSticker(
 		) | rpl::on_next([=](not_null<DocumentData*> sticker) {
@@ -4045,6 +4428,7 @@ void HistoryWidget::showHistory(
 			clearFieldText();
 		}
 		checkCharsCount();
+		_aiRewrite->setPeer(_peer);
 		_send->finishAnimating();
 
 		updateControlsGeometry();
@@ -4142,6 +4526,7 @@ void HistoryWidget::setHistory(History *history) {
 	if (_history == history) {
 		return;
 	}
+	_aiRewrite->setPeer(nullptr);
 	_pullToNext->setHistory(history);
 
 	const auto was = _attachBotsMenu && _history && _history->peer->isUser();
@@ -4164,6 +4549,7 @@ void HistoryWidget::setHistory(History *history) {
 	if (_history) {
 		untrackThreadFieldVisibility();
 		unregisterDraftSources();
+		_draftHeldByRecording = false;
 		clearAllLoadRequests();
 		clearSupportPreloadRequest();
 		_historySponsoredPreloading.destroy();
@@ -4283,7 +4669,13 @@ void HistoryWidget::registerDraftSource() {
 	if (!editMsgId && isComposeBoxOpen()) {
 		return;
 	}
+	const auto key = editMsgId
+		? Data::DraftKey::LocalEdit(MsgId(), PeerId())
+		: Data::DraftKey::Local(MsgId(), PeerId());
 	const auto draft = [=] {
+		if (localDraftHeld() && !editMsgId) {
+			return Storage::MessageDraftFrom(_history->draft(key));
+		}
 		return Storage::MessageDraft{
 			(editMsgId
 				? FullReplyTo{ FullMsgId(peerId, editMsgId) }
@@ -4299,9 +4691,7 @@ void HistoryWidget::registerDraftSource() {
 	};
 	session().local().registerDraftSource(
 		_history,
-		(editMsgId
-			? Data::DraftKey::LocalEdit(MsgId(), PeerId())
-			: Data::DraftKey::Local(MsgId(), PeerId())),
+		key,
 		std::move(draftSource));
 }
 
@@ -4410,6 +4800,13 @@ bool HistoryWidget::updateReplaceMediaButton() {
 	_replaceMedia->setAccessibleName(_canReplaceMedia
 		? tr::lng_attach_replace(tr::now)
 		: tr::lng_attach(tr::now));
+	if (_canReplaceMedia) {
+		_mediaEditManager.setupReplaceHover(
+			_replaceMedia.data(),
+			this,
+			[=] { return fieldHasSendText(); },
+			controller()->uiShow());
+	}
 	const auto hideDuration = st::historyReplaceMedia.ripple.hideDuration;
 	_replaceMedia->setClickedCallback([=] {
 		base::call_delayed(hideDuration, this, [=] {
@@ -4442,9 +4839,7 @@ void HistoryWidget::updateNotifyControls() {
 		return;
 	}
 
-	_muteUnmute->setText(Ui::Text::Upper(_history->muted()
-		? tr::lng_channel_unmute(tr::now)
-		: tr::lng_channel_mute(tr::now)));
+	HistoryView::UpdateMuteBarButton(_muteUnmute.data(), _history);
 	if (!session().data().notifySettings().silentPostsUnknown(_peer)) {
 		if (_silent) {
 			_silent->setChecked(
@@ -4636,12 +5031,14 @@ void HistoryWidget::refreshSendAsToggle() {
 
 	const auto key = Main::SendAsKey{ _peer, Main::SendAsType::Message };
 	if (_editMsgId || !session().sendAsPeers().shouldChoose(key)) {
-		_sendAs.destroy();
+		if (_sendAs) {
+			_sendAs.destroy();
+		}
 		return;
 	} else if (_sendAs) {
 		return;
 	}
-	const auto &st = st::defaultComposeControls.chooseSendAs;
+	const auto &st = MokaComposerSendAsStyle();
 	_sendAs.create(this, st.button);
 	_sendAs->setAccessibleName(tr::lng_send_as_title(tr::now));
 	Ui::SetupSendAsButton(_sendAs.data(), st, controller());
@@ -5447,13 +5844,20 @@ bool HistoryWidget::markingMessagesRead() const {
 }
 
 bool HistoryWidget::markingContentsRead() const {
+	return historyShown() && controller()->widget()->markingAsRead();
+}
+
+bool HistoryWidget::countingReads() const {
+	return historyShown() && controller()->widget()->countingReads();
+}
+
+bool HistoryWidget::historyShown() const {
 	return _history
 		&& _list
 		&& _historyInited
 		&& !_firstLoadRequest
 		&& !_delayedShowAtRequest
-		&& !_showAnimation
-		&& controller()->widget()->markingAsRead();
+		&& !_showAnimation;
 }
 
 void HistoryWidget::checkActivation() {
@@ -5982,7 +6386,14 @@ void HistoryWidget::setupSendMenu(
 	SetupMenuAndShortcuts(
 		button,
 		controller()->uiShow(),
-		[=] { return sendButtonMenuDetails(); },
+		[=] {
+			auto result = sendButtonMenuDetails();
+			if ((button == _send.get())
+				&& (result.type != SendMenu::Type::Disabled)) {
+				result.aiCompose = _aiRewrite->menuState();
+			}
+			return result;
+		},
 		[=](Action value, Details details) {
 			if (value.type == ActionType::CaptionUp
 				|| value.type == ActionType::CaptionDown
@@ -5991,6 +6402,11 @@ void HistoryWidget::setupSendMenu(
 				|| value.type == ActionType::EditCover
 				|| value.type == ActionType::RemoveCover) {
 				_mediaEditManager.apply(value, controller()->uiShow());
+			} else if (value.type == ActionType::AiCompose) {
+				_aiRewrite->handleMenuAction(
+					details,
+					this,
+					[=] { showAiComposeBox(); });
 			} else {
 				action(value, details);
 			}
@@ -6037,6 +6453,7 @@ void HistoryWidget::showAiComposeBox() {
 		}),
 		.send = std::move(send),
 		.setupMenu = std::move(setupMenu),
+		.chatStylePeer = _peer,
 	});
 }
 
@@ -6132,7 +6549,12 @@ void HistoryWidget::saveEditMessage(Api::SendOptions options) {
 			if (requestId == _saveEditMsgRequestId) {
 				_saveEditMsgRequestId = 0;
 			}
-			if (ranges::contains(Api::kDefaultEditMessagesErrors, error)) {
+			if (error == Api::kAlbumOrderFailed) {
+				controller()->showToast(
+					tr::lng_unconfirmed_auth_review_failed(tr::now));
+			} else if (ranges::contains(
+					Api::kDefaultEditMessagesErrors,
+					error)) {
 				controller()->showToast(tr::lng_edit_error(tr::now));
 			} else if (error == u"MESSAGE_NOT_MODIFIED"_q) {
 				cancelEdit();
@@ -6173,7 +6595,8 @@ void HistoryWidget::saveEditMessage(Api::SendOptions options) {
 		done,
 		fail,
 		_mediaEditManager.spoilered(),
-		_mediaEditManager.videoCover());
+		_mediaEditManager.videoCover(),
+		_mediaEditManager.albumOrder());
 }
 
 void HistoryWidget::hideChildWidgets() {
@@ -6283,7 +6706,10 @@ Api::SendAction HistoryWidget::prepareSendAction(
 }
 
 void HistoryWidget::sendVoice(const VoiceToSend &data) {
-	if (!canWriteMessage() || data.bytes.isEmpty() || !_history) {
+	if (!canWriteMessage()
+		|| data.bytes.isEmpty()
+		|| !_history
+		|| (data.outdated && data.outdated())) {
 		return;
 	}
 
@@ -6309,10 +6735,13 @@ void HistoryWidget::sendVoice(const VoiceToSend &data) {
 		data.videoSource,
 		action);
 	_voiceRecordBar->clearListenState();
+	if (_draftHeldByRecording) {
+		applyDraft();
+	}
 }
 
-void HistoryWidget::send(Api::SendOptions options) {
-	if (!_history) {
+void HistoryWidget::send(Api::SendOptions options, bool withAiStyle) {
+	if (!_history || (withAiStyle && _aiRewrite->cancelActive())) {
 		return;
 	} else if (_editMsgId) {
 		saveEditMessage({});
@@ -6361,11 +6790,16 @@ void HistoryWidget::send(Api::SendOptions options) {
 		}
 		return;
 	}
+	options.fromStickerSet = ChatHelpers::HasEmojiFromPack(_field.data());
+	if (withAiStyle && interceptSendWithAiStyle(options)) {
+		return;
+	}
 	sendTextWithTags(
 		_field->getTextWithAppliedMarkdown(),
 		true,
 		options,
-		nullptr);
+		nullptr,
+		true);
 }
 
 void HistoryWidget::sendRichDraft(
@@ -6490,7 +6924,8 @@ void HistoryWidget::sendTextWithTags(
 		TextWithTags textWithTags,
 		bool useWebPageDraft,
 		Api::SendOptions options,
-		Fn<void()> done) {
+		Fn<void()> done,
+		bool fromField) {
 	if (!options.scheduled) {
 		_cornerButtons.clearReplyReturns();
 	}
@@ -6535,6 +6970,7 @@ void HistoryWidget::sendTextWithTags(
 			nextLocalMessageId,
 			(options.scheduled != 0));
 		if (from) {
+			// Mokagram: FieldText stores the text frame without the composer background.
 			if (from->fieldText
 				&& _list
 				&& _historyInited
@@ -6552,6 +6988,10 @@ void HistoryWidget::sendTextWithTags(
 	session().api().sendMessage(std::move(message), nextLocalMessageId);
 	_justMarkingAsRead = false;
 
+	const auto created = session().data().message(_peer, nextLocalMessageId);
+	const auto key = Data::DraftKey::Local(MsgId(), PeerId());
+	const auto sent = (fromField && created) ? &textWithTags : nullptr;
+	HistoryView::Controls::DropSentDraft(_history, key, _field, sent);
 	clearFieldText();
 	if (_preview) {
 		_preview->apply({ .removed = true });
@@ -6603,7 +7043,7 @@ void HistoryWidget::sendWithModifiers(Qt::KeyboardModifiers modifiers) {
 }
 
 void HistoryWidget::sendScheduled(Api::SendOptions initialOptions) {
-	if (!_list) {
+	if (!_list || _aiRewrite->cancelActive()) {
 		return;
 	}
 	const auto ignoreSlowmodeCountdown = true;
@@ -6659,7 +7099,9 @@ auto HistoryWidget::computeSendButtonType() const {
 	} else if (showRecordButton()) {
 		const auto both = Webrtc::RecordAvailability::VideoAndAudio;
 		const auto video = Core::App().settings().recordVideoMessages();
-		return (video && _recordAvailability == both)
+		return (video
+			&& _recordAvailability == both
+			&& !_voiceRecordBar->recordTextOnly())
 			? Type::Round
 			: Type::Record;
 	}
@@ -6724,8 +7166,13 @@ void HistoryWidget::joinChannel() {
 	if (!_peer || !_peer->isChannel() || !isJoinChannel()) {
 		updateControlsVisibility();
 		return;
+	} else if (!HistoryView::HandleChannelBarClick(
+			_joinChannel.data(),
+			_joinChannel.data(),
+			_history,
+			controller()->uiShow())) {
+		session().api().joinChannel(_peer->asChannel());
 	}
-	session().api().joinChannel(_peer->asChannel());
 }
 
 void HistoryWidget::toggleMuteUnmute() {
@@ -7074,11 +7521,7 @@ void HistoryWidget::mouseMoveEvent(QMouseEvent *e) {
 
 void HistoryWidget::updateOverStates(QPoint pos) {
 	const auto isReadyToForward = readyToForward();
-	const auto detailsRect = QRect(
-		MokaBubbleSkip(),
-		_field->y() - st::historySendPadding - st::historyReplyHeight,
-		width() - MokaBubbleSkip() - _fieldBarCancel->width(),
-		st::historyReplyHeight);
+	const auto detailsRect = mokaComposerReplyRect();
 	const auto hasWebPage = !!_previewDrawPreview;
 	const auto inDetails = detailsRect.contains(pos)
 		&& (_editMsgId
@@ -7088,6 +7531,7 @@ void HistoryWidget::updateOverStates(QPoint pos) {
 			|| _suggestOptions);
 	const auto canEditPreview = canEditMediaPreview();
 	const auto inMediaEdit = inDetails
+		&& mokaComposerHeader() == MokaComposerHeader::Edit
 		&& canEditPreview
 		&& QRect(
 			detailsRect.x() + st::historyReplySkip,
@@ -7304,11 +7748,13 @@ bool HistoryWidget::insertBotCommand(const QString &cmd) {
 	return false;
 }
 
-void HistoryWidget::insertTextAtCursor(const QString &text) {
-	if (!_canSendTexts) {
-		return;
+bool HistoryWidget::insertTextAtCursor(const QString &text) {
+	if (shouldShowRichDraftPreview()) {
+		return false;
+	} else if (_canSendTexts) {
+		Menu::InsertTextAtCursor(_field, text);
 	}
-	Menu::InsertTextAtCursor(_field, text);
+	return true;
 }
 
 void HistoryWidget::insertTextWithTags(const TextWithTags &text) {
@@ -7482,21 +7928,14 @@ bool HistoryWidget::showStopButton() const {
 void HistoryWidget::updateSendButtonType() {
 	using Type = Ui::SendButton::Type;
 
-	const auto type = showStopButton()
+	const auto rewriting = _aiRewrite->active();
+	const auto type = rewriting
+		? Type::Send
+		: showStopButton()
 		? Type::Stop
 		: computeSendButtonType();
-	const auto forbidden = [&] {
-		if (type != Type::Record && type != Type::Round) {
-			return false;
-		}
-		if (!_peer) {
-			return false;
-		}
-		const auto restriction = (type == Type::Record)
-			? ChatRestriction::SendVoiceMessages
-			: ChatRestriction::SendVideoMessages;
-		return !!Data::RestrictionError(_peer, restriction);
-	}();
+	const auto forbidden = (type == Type::Record || type == Type::Round)
+		&& _voiceRecordBar->recordForbidden(type == Type::Round);
 	// This logic is duplicated in ChatWidget.
 	const auto disabledBySlowmode = _peer
 		&& _peer->slowmodeApplied()
@@ -7529,23 +7968,47 @@ void HistoryWidget::updateSendButtonType() {
 			.richMessage = richMessage,
 		});
 	const auto stars = perMessage ? (perMessage * messages) : 0;
+	const auto wasInside = MokaSendInside(_send->type());
+	const auto shownDelay = rewriting ? 0 : delay;
 	_send->setState({
-		.type = (delay > 0) ? Type::Slowmode : type,
-		.slowmodeDelay = delay,
+		.type = (shownDelay > 0) ? Type::Slowmode : type,
+		.slowmodeDelay = shownDelay,
 		.starsToSend = stars,
 		.forbidden = forbidden,
 	});
-	_send->setDisabled(disabledBySlowmode
+	const auto inside = MokaSendInside(_send->type());
+	if (UseFloatingComposer() && wasInside != inside) {
+		if (const auto overlay = MokaComposeOverlay(this)) {
+			if (_send->isVisible() && Mokagram::ComposeHeaderMotion::Enabled()) {
+				const auto from = overlay->sendMerge.value(wasInside ? 1. : 0.);
+				overlay->sendMerge.start([=](float64 progress) {
+					_send->moveToRight(
+						MokaComposerEdge()
+							+ anim::interpolate(0, style::ConvertScale(4), progress),
+						_send->y());
+					if (!_fieldBarCancel->isHidden()) {
+						moveComposerHeaderClose();
+					}
+					updateExpandButtonGeometry();
+					overlay->update();
+				}, from, inside ? 1. : 0., crl::time(220), anim::easeOutCirc);
+			} else {
+				overlay->sendMerge.stop();
+			}
+		}
+		updateFieldSize();
+		updateField();
+	}
+	_send->setDisabled(!rewriting
+		&& disabledBySlowmode
 		&& (type == Type::Send
 			|| type == Type::Record
 			|| type == Type::Round));
 
 	if (delay != 0) {
-		base::call_delayed(
-			kRefreshSlowmodeLabelTimeout,
-			this,
-			[=] { updateSendButtonType(); });
+		_slowmodeLabelTimer.callOnce(kRefreshSlowmodeLabelTimeout);
 	}
+	_aiRewrite->refresh();
 }
 
 bool HistoryWidget::updateCmdStartShown() {
@@ -7564,12 +8027,12 @@ bool HistoryWidget::updateCmdStartShown() {
 			&& !_keyboard->hasMarkup()
 			&& !_keyboard->forceReply()
 			&& !_editMsgId) {
-			if (!hasSendableContent()) {
-				cmdStartShown = true;
-			}
+			cmdStartShown = true;
 		}
 	}
-	constexpr auto kSmallMenuAfter = 10;
+	// Mokagram: only the available width selects the compact bot menu.
+	const auto compactMenu = width() < st::historyBotMenuMaxWidth
+		+ style::ConvertScale(260);
 	const auto commandsChanged = (_cmdStartShown != cmdStartShown);
 	auto buttonChanged = false;
 	if (!bot
@@ -7583,7 +8046,7 @@ bool HistoryWidget::updateCmdStartShown() {
 		_botMenu = std::make_unique<HistoryView::BotMenuButton>(
 			this,
 			bot->botInfo->botMenuButtonText,
-			_fieldCharsCountManager.count() > kSmallMenuAfter,
+			compactMenu,
 			[=] {
 				const auto user = _peer ? _peer->asUser() : nullptr;
 				const auto bot = (user && user->isBot()) ? user : nullptr;
@@ -7621,9 +8084,11 @@ bool HistoryWidget::updateCmdStartShown() {
 		_botMenuPeer = bot->id;
 		orderWidgets();
 	}
-	const auto textSmall = _fieldCharsCountManager.count() > kSmallMenuAfter;
 	const auto textChanged = _botMenu
-		&& _botMenu->refresh(bot->botInfo->botMenuButtonText, textSmall);
+		&& _botMenu->refresh(
+			bot->botInfo->botMenuButtonText,
+			compactMenu,
+			_field->document());
 	_cmdStartShown = cmdStartShown;
 	return commandsChanged || buttonChanged || textChanged;
 }
@@ -7633,12 +8098,13 @@ bool HistoryWidget::searchInChatEmbedded(
 		Dialogs::Key chat,
 		PeerData *searchFrom) {
 	const auto peer = chat.peer(); // windows todo
-	const auto archiveWindow = (controller()->windowId().type
-		== Window::SeparateType::Archive);
+	const auto type = controller()->windowId().type;
+	const auto archiveOrNews = (type == Window::SeparateType::Archive)
+		|| (type == Window::SeparateType::News);
 	if (!peer
 		|| ((Window::SeparateId(peer) != controller()->windowId())
 			&& !controller()->isPrimary()
-			&& !archiveWindow)) {
+			&& !archiveOrNews)) {
 		return false;
 	} else if (_peer != peer) {
 		const auto weak = base::make_weak(this);
@@ -7827,6 +8293,11 @@ void HistoryWidget::toggleKeyboard(bool manual) {
 }
 
 void HistoryWidget::startBotCommand() {
+	if (_autocomplete && hasSendableContent() && _peer) {
+		_autocomplete->setProperty("moka-command-menu", true);
+		_autocomplete->showFiltered(_peer, u"/"_q, true);
+		return;
+	}
 	setFieldText(
 		{ u"/"_q, TextWithTags::Tags() },
 		0,
@@ -7949,12 +8420,21 @@ void HistoryWidget::recountChatWidth() {
 }
 
 int HistoryWidget::fieldHeight() const {
+	if (!UseFloatingComposer()) {
+		if (!_richDraftPreview->isHidden()) {
+			return _richDraftPreview->height();
+		}
+		return (_canSendTexts || _editMsgId)
+			? _field->height()
+			: (st::historySendSize.height() - 2 * st::historySendPadding);
+	}
+	const auto minimum = st::historyComposeField.heightMin;
 	if (!_richDraftPreview->isHidden()) {
-		return _richDraftPreview->height();
+		return std::max(_richDraftPreview->height(), minimum);
 	}
 	return (_canSendTexts || _editMsgId)
-		? _field->height()
-		: (st::historySendSize.height() - 2 * st::historySendPadding);
+		? std::max(_field->height(), minimum)
+		: minimum;
 }
 
 bool HistoryWidget::fieldOrDisabledShown() const {
@@ -8036,8 +8516,14 @@ void HistoryWidget::updateExpandButtonGeometry() {
 	if (_expand->isHidden()) {
 		return;
 	}
-	const auto x = _send->x() + _send->width() - _expand->width();
-	_expand->move(QPoint(x, _field->y()) + st::historyAiComposeButtonPosition);
+	if (!UseFloatingComposer()) {
+		const auto x = _send->x() + _send->width() - _expand->width();
+		_expand->move(QPoint(x, _field->y()) + st::historyAiComposeButtonPosition);
+		return;
+	}
+	// Mokagram: align the upper actions with the buttons below them.
+	const auto x = _send->x() + (_send->width() - _expand->width()) / 2;
+	_expand->move(x, _field->y());
 }
 
 void HistoryWidget::initDiscardRichDraftButton() {
@@ -8096,9 +8582,15 @@ void HistoryWidget::updateAiButtonGeometry() {
 	if (_aiButton->isHidden()) {
 		return;
 	}
-	const auto x = _attachToggle->x() - st::historyAiComposeButtonPosition.x();
-	const auto y = _field->y() + st::historyAiComposeButtonPosition.y();
-	_aiButton->move(x, y);
+	if (UseFloatingComposer()) {
+		// Mokagram: keep AI inside the field, above the emoji button.
+		const auto x = _tabbedSelectorToggle->x()
+			+ (_tabbedSelectorToggle->width() - _aiButton->width()) / 2;
+		_aiButton->move(x, _field->y());
+	} else {
+		const auto offset = st::historyAiComposeButtonPosition;
+		_aiButton->move(_attachToggle->x() - offset.x(), _field->y() + offset.y());
+	}
 	if (_aiTooltipManager) {
 		_aiTooltipManager->updateGeometry();
 	}
@@ -8134,8 +8626,11 @@ void HistoryWidget::updateSendAsFileGeometry() {
 }
 
 void HistoryWidget::moveFieldControls() {
+	(void)mokaComposerHeader();
 	auto keyboardHeight = 0;
-	auto bottom = height() - MokaBubbleVerticalSkip();
+	const auto floating = UseFloatingComposer();
+	const auto edge = floating ? MokaComposerEdge() : 0;
+	auto bottom = height() - (floating ? MokaComposerBottomEdge() : 0);
 	auto maxKeyboardHeight = computeMaxFieldHeight() - fieldHeight();
 	_keyboard->resizeToWidth(width(), maxKeyboardHeight);
 	if (_kbShown) {
@@ -8148,88 +8643,113 @@ void HistoryWidget::moveFieldControls() {
 // (_attachDocument|_attachPhoto) _field (_ttlInfo) (_scheduled) (_giftToUser) (_silent|_cmdStart|_kbShow) (_toggleSuggestPost) (_kbHide|_tabbedSelectorToggle) _send
 // (_botStart|_unblock|_joinChannel|_muteUnmute|_reportMessages)
 
-	auto buttonsBottom = bottom - _attachToggle->height();
-	auto left = st::historySendRight + MokaBubbleSkip();
+	const auto centerY = bottom - MokaComposerActionSize() / 2;
+	const auto buttonsTop = floating
+		? centerY - st::historySendSize.height() / 2
+		: bottom - _attachToggle->height();
+	const auto gap = floating ? MokaComposerActionGap() : 0;
+	auto left = floating ? edge : st::historySendRight;
 	if (_botMenu) {
 		const auto skip = st::historyBotMenuSkip;
-		_botMenu->moveToLeft(left + skip, buttonsBottom + skip);
-		left += skip + _botMenu->width();
+		_botMenu->moveToLeft(
+			left + (floating ? 0 : skip),
+			floating ? centerY - _botMenu->height() / 2 : buttonsTop + skip);
+		left += _botMenu->width() + skip;
 	}
 	if (_replaceMedia) {
-		_replaceMedia->moveToLeft(left, buttonsBottom);
+		_replaceMedia->moveToLeft(
+			left + (floating ? (_attachToggle->width() - _replaceMedia->width()) / 2 : 0),
+			buttonsTop);
 	}
-	_attachToggle->moveToLeft(left, buttonsBottom);
-	left += _attachToggle->width();
+	_attachToggle->moveToLeft(left, bottom - _attachToggle->height());
+	left += _attachToggle->width() + gap;
 	if (_sendAs) {
-		_sendAs->moveToLeft(left, buttonsBottom);
+		_sendAs->moveToLeft(
+			left,
+			floating ? centerY - _sendAs->height() / 2 : buttonsTop);
 		left += _sendAs->width();
 	}
-	const auto fieldTop = bottom - fieldHeight() - st::historySendPadding;
-	_field->moveToLeft(left, fieldTop);
-	_richDraftPreview->moveToLeft(left, fieldTop);
+	const auto inputHeight = fieldHeight();
+	const auto fieldTop = bottom - inputHeight - ComposerPadding();
+	const auto moveInput = [&](not_null<Ui::RpWidget*> input) {
+		input->moveToLeft(left, fieldTop + (floating ? (inputHeight - input->height()) / 2 : 0));
+	};
+	moveInput(_field.data());
+	moveInput(_richDraftPreview.get());
 	if (_fieldDisabled) {
-		_fieldDisabled->moveToLeft(
-			left,
-			bottom - fieldHeight() - st::historySendPadding);
+		moveInput(_fieldDisabled.get());
 	}
-	auto right = st::historySendRight + MokaBubbleSkip();
-	_send->moveToRight(right, buttonsBottom); right += _send->width();
+	const auto sendInside = floating && MokaSendInside(_send->type());
+	const auto sendInset = style::ConvertScale(4);
+	auto right = floating ? edge : st::historySendRight;
+	const auto overlay = MokaComposeOverlay(this);
+	const auto merge = overlay
+		? overlay->sendMerge.value(sendInside ? 1. : 0.)
+		: (sendInside ? 1. : 0.);
+	_send->moveToRight(
+		right + anim::interpolate(0, sendInset, merge),
+		floating ? bottom - _send->height() : buttonsTop);
+	right += _send->width() + (sendInside ? sendInset : gap);
 	_voiceRecordBar->moveToLeft(0, bottom - _voiceRecordBar->height());
-	_tabbedSelectorToggle->moveToRight(right, buttonsBottom);
-	_botKeyboardHide->moveToRight(right, buttonsBottom);
-	right += _botKeyboardHide->width();
-	_botKeyboardShow->moveToRight(right, buttonsBottom);
-	_botCommandStart->moveToRight(right, buttonsBottom);
+	_tabbedSelectorToggle->moveToRight(
+		right, floating ? bottom - _tabbedSelectorToggle->height() : buttonsTop);
+	_botKeyboardHide->moveToRight(
+		right, floating ? bottom - _botKeyboardHide->height() : buttonsTop);
+	right += floating ? _tabbedSelectorToggle->width() : _botKeyboardHide->width();
+	_botKeyboardShow->moveToRight(right, buttonsTop);
+	const auto commandInset = floating ? style::ConvertScale(4) : 0;
+	_botCommandStart->moveToRight(right + commandInset, buttonsTop);
 	if (_silent) {
-		_silent->moveToRight(right, buttonsBottom);
+		_silent->moveToRight(right, buttonsTop);
 	}
 	const auto kbShowShown = _history && !_kbShown && _keyboard->hasMarkup();
 	if (kbShowShown || _cmdStartShown || _silent) {
-		right += _botCommandStart->width();
+		right += _botCommandStart->width() + (_cmdStartShown ? commandInset : 0);
 	}
 	if (_toggleSuggestPost) {
-		_toggleSuggestPost->moveToRight(right, buttonsBottom);
+		_toggleSuggestPost->moveToRight(right, buttonsTop);
 		right += _toggleSuggestPost->width();
 	}
 	if (_giftToUser) {
-		_giftToUser->moveToRight(right, buttonsBottom);
+		_giftToUser->moveToRight(right, buttonsTop);
 		right += _giftToUser->width();
 	}
 	if (_scheduled) {
-		_scheduled->moveToRight(right, buttonsBottom);
+		_scheduled->moveToRight(right, buttonsTop);
 		right += _scheduled->width();
 	}
 	for (const auto button : ComposerPluginButtons(this)) {
-		button->moveToRight(right, buttonsBottom);
+		button->moveToRight(right, buttonsTop);
 		right += button->width();
 	}
 	if (_ttlInfo) {
-		_ttlInfo->move(width() - right - _ttlInfo->width(), buttonsBottom);
+		_ttlInfo->move(width() - right - _ttlInfo->width(), buttonsTop);
 	}
 	updateAiButtonGeometry();
 	updateSendAsFileGeometry();
 	updateExpandButtonGeometry();
 	updateDiscardRichDraftGeometry();
 
-	_fieldBarCancel->moveToRight(
-		MokaBubbleSkip(),
-		_field->y() - st::historySendPadding - _fieldBarCancel->height());
+	moveComposerHeaderClose();
 	if (_inlineResults) {
-		_inlineResults->moveBottom(_field->y() - st::historySendPadding);
+		_inlineResults->moveBottom(fieldTop - ComposerPadding());
 	}
 	if (_tabbedPanel) {
-		_tabbedPanel->moveBottomRight(buttonsBottom, width());
+		_tabbedPanel->moveBottomRight(buttonsTop, width());
 	}
 	if (_attachBotsMenu) {
 		_attachBotsMenu->moveToLeft(
 			0,
-			buttonsBottom - _attachBotsMenu->height());
+			buttonsTop - _attachBotsMenu->height());
 	}
 
+	const auto bubbleSkip = floating ? MokaBubbleSkip() : 0;
 	const auto fullWidthButtonRect = myrtlrect(
-		MokaBubbleSkip(),
-		bottom - _botStart->height(),
-		width() - 2 * MokaBubbleSkip(),
+		bubbleSkip,
+		height() - keyboardHeight
+			- (floating ? MokaBubbleVerticalSkip() : 0)
+			- _botStart->height(),
+		width() - 2 * bubbleSkip,
 		_botStart->height());
 	_botStart->setGeometry(fullWidthButtonRect);
 	_unblock->setGeometry(fullWidthButtonRect);
@@ -8245,15 +8765,24 @@ void HistoryWidget::moveFieldControls() {
 	if (_directMessage) {
 		_directMessage->moveToLeft(0, 0);
 	}
+	if (overlay) {
+		// Mokagram: invalidate the old and new pill after moving its controls.
+		overlay->update();
+	}
 }
 
 void HistoryWidget::updateFieldSize() {
 	const auto kbShowShown = _history && !_kbShown && _keyboard->hasMarkup();
+	const auto floating = UseFloatingComposer();
+	const auto margins = floating
+		? 2 * MokaComposerEdge() + MokaComposerActionGap()
+			+ (MokaSendInside(_send->type())
+				? style::ConvertScale(4)
+				: MokaComposerActionGap())
+		: st::historySendRight;
 	auto fieldWidth = width()
 		- _attachToggle->width()
-		- style::ConvertScale(34)
-		- st::historySendRight
-		- 2 * MokaBubbleSkip()
+		- margins
 		- _send->width()
 		- _tabbedSelectorToggle->width();
 	if (_botMenu) {
@@ -8266,7 +8795,7 @@ void HistoryWidget::updateFieldSize() {
 		fieldWidth -= _botKeyboardShow->width();
 	}
 	if (_cmdStartShown) {
-		fieldWidth -= _botCommandStart->width();
+		fieldWidth -= _botCommandStart->width() + (floating ? style::ConvertScale(4) : 0);
 	}
 	if (_silent && !_silent->isHidden()) {
 		fieldWidth -= _silent->width();
@@ -8290,6 +8819,7 @@ void HistoryWidget::updateFieldSize() {
 	if (_fieldDisabled) {
 		_fieldDisabled->resize(width(), st::historySendSize.height());
 	}
+	fieldWidth = std::max(fieldWidth, 0);
 	if (_field->width() != fieldWidth) {
 		_field->resize(fieldWidth, _field->height());
 	}
@@ -8604,19 +9134,11 @@ bool HistoryWidget::confirmSendingFiles(
 			_stash->takeFromBox(std::move(stashed));
 		}));
 	box->setCancelledCallback(crl::guard(this, [=] {
-		_field->setTextWithTags(text);
-		auto cursor = _field->textCursor();
-		cursor.setPosition(anchor);
-		if (position != anchor) {
-			cursor.setPosition(position, QTextCursor::KeepAnchor);
-		}
-		_field->setTextCursor(cursor);
-		if (Ui::InsertTextOnImageCancel(insertTextOnCancel)) {
-			_field->textCursor().insertText(insertTextOnCancel);
-		}
+		restoreFieldText(text, anchor, position, insertTextOnCancel);
 	}));
 	box->takeTextWithTagsRequests() | rpl::on_next([=](TextWithTags &&text) {
-		_field->setTextWithTags(std::move(text));
+		const auto length = int(text.text.size());
+		restoreFieldText(text, length, length, QString());
 	}, box->lifetime());
 
 	Window::ActivateWindow(controller());
@@ -8849,6 +9371,9 @@ void HistoryWidget::handlePendingHistoryUpdate() {
 void HistoryWidget::resizeEvent(QResizeEvent *e) {
 	//updateTabbedSelectorSectionShown();
 	recountChatWidth();
+	if (_botMenu) {
+		updateCmdStartShown();
+	}
 	updateControlsGeometry();
 }
 
@@ -8936,6 +9461,23 @@ void HistoryWidget::updateControlsGeometry() {
 		false,
 		false,
 		{ ScrollChangeAdd, base::take(_topDelta) });
+
+	const auto contactFade = _scroll->findChild<Ui::RpWidget*>(
+		kMokaContactActionsFade,
+		Qt::FindDirectChildrenOnly);
+	if (contactFade) {
+		const auto contactActionsAtEdge = _contactStatus
+			&& _contactStatus->bar().height() > 0
+			&& (!_businessBotStatus || _businessBotStatus->bar().height() == 0);
+		const auto fadeHeight = contactActionsAtEdge
+			? std::min(style::ConvertScale(18), _scroll->height())
+			: 0;
+		contactFade->setGeometry(0, 0, _scroll->width(), fadeHeight);
+		contactFade->setVisible(fadeHeight > 0 && _scroll->scrollTop() > 0);
+		if (!contactFade->isHidden()) {
+			contactFade->raise();
+		}
+	}
 
 	updateFieldSize();
 
@@ -9103,11 +9645,12 @@ int HistoryWidget::countAutomaticScrollTop() {
 		const auto possibleUnreadBarTop = _scroll->scrollTopMax()
 			+ HistoryView::UnreadBar::height()
 			- HistoryView::UnreadBar::marginTop();
-		if (firstUnreadTop < possibleUnreadBarTop) {
+		if (firstUnreadTop >= 0 && firstUnreadTop < possibleUnreadBarTop) {
 			createUnreadBarAndResize();
 			if (_history->unreadBar() != nullptr) {
 				setMsgId(ShowAtUnreadMsgId);
-				return countInitialScrollTop();
+				// Mokagram: resizing can detach the unread view. Do not recurse.
+				return unreadBarTop().value_or(firstUnreadTop);
 			}
 		}
 	}
@@ -9213,7 +9756,70 @@ void HistoryWidget::updateHistoryGeometry(
 	if (_businessBotStatus) {
 		newScrollHeight -= _businessBotStatus->bar().height();
 	}
+	const auto floating = UseFloatingComposer();
+	const auto updateFloatingBounds = [=] {
+		if (_autocomplete) {
+			_autocomplete->setBoundings(
+				MokaVisibleScrollGeometry(_scroll.data()));
+		}
+		if (_supportAutocomplete) {
+			_supportAutocomplete->setBoundings(
+				MokaVisibleScrollGeometry(_scroll.data()));
+		}
+		_cornerButtons.updatePositions();
+		controller()->floatPlayerAreaUpdated();
+	};
 	const auto mokaHeightAboveBottom = newScrollHeight;
+	// Mokagram: animate the list inset independently of the overlay bounds.
+	const auto overlay = MokaComposeOverlay(this);
+	const auto headerShown = (mokaComposerHeader() != MokaComposerHeader::None);
+	const auto animateHeader = !initial && !_inGrab && _list && _list->isVisible()
+		&& !isChoosingTheme() && !isSearching();
+	const auto headerInset = [=] {
+		return anim::interpolate(
+			0,
+			MokaComposerReplySpace(),
+			overlay->headerMotion.progress());
+	};
+	if (floating) {
+		if (overlay->headerMotion.setShown(headerShown, animateHeader, [=] {
+			moveComposerHeaderClose();
+			overlay->headerMotion.updateCloseButton(_fieldBarCancel.data());
+			overlay->update();
+			const auto skip = MokaScrollBottomSkip(_scroll.data());
+			if (!overlay->headerMotion.occupiesSpace() || !skip
+				|| _subsectionTabs || !_historyInited || _showAnimation
+				|| _updateHistoryGeometryRequired || hasPendingResizedItems()) {
+				updateHistoryGeometry();
+				_itemsRevealHeightChanges.fire({});
+				return;
+			}
+			const auto inset = headerInset();
+			const auto delta = inset - overlay->headerInset;
+			if (!delta) {
+				return;
+			}
+			// Mokagram: the floating composer does not resize the viewport.
+			// Only update the bottom margin while the preview is in motion.
+			const auto top = _scroll->scrollTop();
+			const auto atBottom = (top >= _scroll->scrollTopMax());
+			overlay->headerInset = inset;
+			_scroll->setProperty("mokaBottomSkip", skip + delta);
+			_list->updateSize();
+			const auto max = _scroll->scrollTopMax();
+			synteticScrollToY((atBottom && !_history->unreadBar())
+				? max
+				: std::clamp(top, 0, max));
+			updateFloatingBounds();
+			_itemsRevealHeightChanges.fire({});
+		})) {
+			moveComposerHeaderClose();
+			overlay->update();
+		}
+		overlay->headerMotion.updateCloseButton(_fieldBarCancel.data());
+	}
+	auto appliedHeaderInset = 0;
+	auto headerPaintOverhang = 0;
 	if (isChoosingTheme()) {
 		newScrollHeight -= _chooseTheme->height();
 	} else if (!editingMessage()
@@ -9223,20 +9829,20 @@ void HistoryWidget::updateHistoryGeometry(
 			|| isJoinChannel()
 			|| isMuteUnmute()
 			|| isReportMessages())) {
-		newScrollHeight -= _unblock->height() + MokaBubbleVerticalSkip();
+		newScrollHeight -= _unblock->height() + (floating ? MokaBubbleVerticalSkip() : 0);
 	} else {
 		if (editingMessage() || _canSendMessages) {
 			newScrollHeight -= (fieldHeight()
-				+ 2 * st::historySendPadding
-				+ MokaBubbleVerticalSkip());
+				+ 2 * ComposerPadding()
+				+ (floating ? MokaComposerBottomEdge() : 0));
 		} else if (_sendRestriction) {
 			newScrollHeight -= _sendRestriction->height();
 		}
-		if (_editMsgId
-			|| replyTo()
-			|| readyToForward()
-			|| _previewDrawPreview
-			|| _suggestOptions) {
+		if (floating && overlay->headerMotion.occupiesSpace()) {
+			appliedHeaderInset = headerInset();
+			newScrollHeight -= appliedHeaderInset;
+			headerPaintOverhang = MokaComposerReplySpace() - appliedHeaderInset;
+		} else if (!floating && headerShown) {
 			newScrollHeight -= st::historyReplyHeight;
 		}
 		if (_kbShown) {
@@ -9256,20 +9862,18 @@ void HistoryWidget::updateHistoryGeometry(
 			|| isMuteUnmute()
 			|| isReportMessages());
 	const auto mokaField = (editingMessage() || _canSendMessages);
-	const auto mokaFloat = !isChoosingTheme()
+	const auto mokaFloat = floating && !isChoosingTheme()
 		&& !isSearching()
 		&& !_kbShown
 		&& (mokaButtons || mokaField);
 	const auto mokaBottomSkip = mokaFloat ? mokaBottomZone : 0;
 	const auto mokaSkipChanged
 		= (MokaScrollBottomSkip(_scroll.data()) != mokaBottomSkip);
-	_scroll->setProperty("mokaBottomSkip", mokaBottomSkip);
-	if (const auto overlay = MokaComposeOverlay(this)) {
-		overlay->setGeometry(
-			0,
-			height() - mokaBottomZone,
-			width(),
-			mokaBottomZone);
+	if (floating) {
+		overlay->headerInset = appliedHeaderInset;
+		_scroll->setProperty("mokaBottomSkip", mokaBottomSkip);
+		const auto overlayHeight = mokaBottomZone + headerPaintOverhang;
+		overlay->setGeometry(0, height() - overlayHeight, width(), overlayHeight);
 		overlay->show();
 	}
 	const auto visibleScrollHeight = newScrollHeight;
@@ -9288,16 +9892,7 @@ void HistoryWidget::updateHistoryGeometry(
 		}
 	}
 	if (needResize || initial || mokaSkipChanged) {
-		if (_autocomplete) {
-			_autocomplete->setBoundings(
-				MokaVisibleScrollGeometry(_scroll.data()));
-		}
-		if (_supportAutocomplete) {
-			_supportAutocomplete->setBoundings(
-				MokaVisibleScrollGeometry(_scroll.data()));
-		}
-		_cornerButtons.updatePositions();
-		controller()->floatPlayerAreaUpdated();
+		updateFloatingBounds();
 	}
 	if (_subsectionTabs) {
 		const auto tabsBottomSkip = _subsectionTabs->bottomSkip();
@@ -9360,18 +9955,11 @@ void HistoryWidget::updateHistoryGeometry(
 	if (initial && _showAtMsgId) {
 		const auto timestamp = base::take(_showAtMsgParams.videoTimestamp);
 		if (timestamp.has_value()) {
-			const auto item = session().data().message(_peer, _showAtMsgId);
-			const auto media = item ? item->media() : nullptr;
-			const auto document = media ? media->document() : nullptr;
-			if (document && document->isVideoFile()) {
-				const auto draw = canWriteMessage();
-				controller()->openDocument(
-					document,
-					true,
-					{ .id = item->fullId(), .showDrawButton = draw },
-					nullptr,
-					timestamp);
-			}
+			HistoryView::OpenTimedVideo(
+				controller(),
+				FullMsgId(_peer->id, _showAtMsgId),
+				canWriteMessage(),
+				*timestamp);
 		}
 	}
 }
@@ -9518,6 +10106,12 @@ void HistoryWidget::startItemRevealAnimations() {
 				if (const auto height = view->height()) {
 					const auto reveal = startMessageSendingAnimation(item);
 					if (!_itemRevealAnimations.contains(item)) {
+						// Mokagram: avoid a fast first step while the composer
+						// is releasing space for the outgoing message.
+						const auto &header = MokaComposeOverlay(this)->headerMotion;
+						const auto closingHeader = item->isSending()
+							&& !header.shown()
+							&& header.occupiesSpace();
 						auto &animation = _itemRevealAnimations[item];
 						_itemsRevealHeight += Ui::StartItemReveal(
 							animation,
@@ -9527,8 +10121,12 @@ void HistoryWidget::startItemRevealAnimations() {
 							[=] { revealItemsCallback(); },
 							0.,
 							1.,
-							reveal ? reveal->duration : st::itemRevealDuration,
-							reveal ? anim::linear : anim::easeOutCirc);
+							reveal ? reveal->duration : closingHeader
+								? crl::time(200)
+								: st::itemRevealDuration,
+							reveal ? anim::linear : closingHeader
+								? anim::sineInOut
+								: anim::easeOutCirc);
 						if (item->out() || _history->peer->isSelf()) {
 							_list->theme()->rotateComplexGradientBackground();
 						}
@@ -9622,8 +10220,9 @@ std::optional<int> HistoryWidget::unreadBarTop() const {
 		return _history->unreadBar();
 	}();
 	if (bar) {
-		const auto result = _list->itemTop(bar)
-			+ HistoryView::UnreadBar::marginTop();
+		const auto top = _list->itemTop(bar);
+		if (top < 0) return std::nullopt;
+		const auto result = top + HistoryView::UnreadBar::marginTop();
 		if (bar->Has<HistoryView::DateBadge>()) {
 			return result + bar->Get<HistoryView::DateBadge>()->height();
 		}
@@ -9823,9 +10422,9 @@ int HistoryWidget::computeMaxFieldHeight() const {
 			|| replyTo()
 			|| readyToForward()
 			|| _previewDrawPreview)
-			? st::historyReplyHeight
+			? (UseFloatingComposer() ? MokaComposerReplySpace() : st::historyReplyHeight)
 			: 0)
-		- (2 * st::historySendPadding)
+		- (2 * ComposerPadding())
 		- st::historyReplyHeight; // at least this height for history.
 	return std::min(st::historyComposeFieldMaxHeight, available);
 }
@@ -9892,13 +10491,13 @@ void HistoryWidget::mousePressEvent(QMouseEvent *e) {
 		controller()->widget()->setInnerFocus();
 		return;
 	}
-	const auto isReadyToForward = readyToForward();
-	if (_editMsgId
+	using Header = MokaComposerHeader;
+	const auto header = mokaComposerHeader();
+	if (header == Header::Edit
 		&& (_inDetails || _inMediaEdit)
 		&& (e->button() == Qt::RightButton)) {
 		_mediaEditManager.showMenu(
 			_list,
-			[=] { mouseMoveEvent(nullptr); },
 			fieldHasSendText(),
 			controller()->uiShow());
 	} else if (_inMediaEdit && canEditMediaPreview()) {
@@ -9913,9 +10512,9 @@ void HistoryWidget::mousePressEvent(QMouseEvent *e) {
 			crl::guard(_list, [=] { cancelEdit(); }));
 	} else if (!_inDetails) {
 		return;
-	} else if (_previewDrawPreview) {
+	} else if (header == Header::Link) {
 		editDraftOptions();
-	} else if (_editMsgId) {
+	} else if (header == Header::Edit) {
 		if (_suggestOptions) {
 			_suggestOptions->edit();
 		} else {
@@ -9924,21 +10523,40 @@ void HistoryWidget::mousePressEvent(QMouseEvent *e) {
 				Window::SectionShow::Way::Forward,
 				_editMsgId);
 		}
-	} else if (_replyTo
-		&& ((e->modifiers() & Qt::ControlModifier)
-			|| (e->button() != Qt::LeftButton))) {
-		jumpToReply(_replyTo);
-	} else if (_replyTo
-		|| (isReadyToForward && e->button() == Qt::LeftButton)) {
+	} else if (header == Header::Reply) {
+		if (e->button() == Qt::LeftButton) {
+			jumpToReply(_replyTo);
+		} else if (e->button() == Qt::RightButton) {
+			const auto reply = _replyTo;
+			const auto history = _history;
+			const auto item = session().data().message(reply.messageId);
+			if (item && item->allowsForward()) {
+				const auto menu = Ui::CreateChild<Ui::PopupMenu>(this);
+				menu->addAction(tr::lng_reply_in_another_chat(tr::now), [=] {
+					if (_history != history) {
+						return;
+					}
+					HistoryView::Controls::ShowReplyToChatBox(
+						controller()->uiShow(),
+						reply,
+						crl::guard(this, [=] {
+							HistoryView::Controls::ClearDraftReplyTo(
+								history, MsgId(), PeerId(), reply.messageId);
+						}));
+				});
+				menu->popup(e->globalPos());
+			}
+		}
+	} else if (header == Header::Forward && e->button() == Qt::LeftButton) {
 		editDraftOptions();
-	} else if (isReadyToForward) {
+	} else if (header == Header::Forward) {
 		_forwardPanel->editToNextOption();
-	} else if (_kbReplyTo) {
+	} else if (header == Header::KeyboardReply) {
 		controller()->showPeerHistory(
 			_kbReplyTo->history()->peer->id,
 			Window::SectionShow::Way::Forward,
 			_kbReplyTo->id);
-	} else if (_suggestOptions) {
+	} else if (header == Header::Suggestion) {
 		_suggestOptions->edit();
 	}
 }
@@ -9987,8 +10605,12 @@ void HistoryWidget::editDraftOptions() {
 }
 
 void HistoryWidget::jumpToReply(FullReplyTo to) {
-	if (const auto item = session().data().message(to.messageId)) {
-		JumpToMessageClickHandler(item, {}, to.highlight())->onClick({});
+	if (to.messageId) {
+		JumpToMessageClickHandler(
+			session().data().peer(to.messageId.peer),
+			to.messageId.msg,
+			{},
+			to.highlight())->onClick({});
 	}
 }
 
@@ -10124,6 +10746,7 @@ HistoryItem *HistoryWidget::lookupReplyNavItem(FullMsgId itemId) const {
 bool HistoryWidget::replyToPreviousMessage() {
 	if (!_history
 		|| _editMsgId
+		|| fieldHasSendText()
 		|| _history->isForum()
 		|| (_replyTo && _replyTo.messageId.peer != _history->peer->id)) {
 		return false;
@@ -10133,18 +10756,18 @@ bool HistoryWidget::replyToPreviousMessage() {
 		(_field->isVisible()
 			? _replyTo.messageId.msg
 			: _highlighter.latestSingleHighlightedMsgId()));
-	const auto skipLocal = [](HistoryView::Element *from) {
+	const auto findReplyable = [](HistoryView::Element *from) {
 		auto view = from;
 		while (view
-			&& view->data()->isLocal()
-			&& !CanReplyToEphemeral(view->data())) {
+			&& ((!view->data()->isRegular() && !CanReplyToEphemeral(view->data()))
+				|| !CanSendReply(view->data()))) {
 			view = view->previousDisplayedInBlocks();
 		}
 		return view;
 	};
 	if (const auto item = lookupReplyNavItem(fullId)) {
 		if (const auto view = item->mainView()) {
-			if (const auto target = skipLocal(
+			if (const auto target = findReplyable(
 					view->previousDisplayedInBlocks())) {
 				const auto previous = target->data();
 				controller()->showMessage(previous);
@@ -10154,7 +10777,7 @@ bool HistoryWidget::replyToPreviousMessage() {
 				return true;
 			}
 		}
-	} else if (const auto target = skipLocal(
+	} else if (const auto target = findReplyable(
 			_history->findLastDisplayed())) {
 		const auto previous = target->data();
 		controller()->showMessage(previous);
@@ -10169,6 +10792,7 @@ bool HistoryWidget::replyToPreviousMessage() {
 bool HistoryWidget::replyToNextMessage() {
 	if (!_history
 		|| _editMsgId
+		|| fieldHasSendText()
 		|| _history->isForum()
 		|| (_replyTo && _replyTo.messageId.peer != _history->peer->id)) {
 		return false;
@@ -10182,8 +10806,8 @@ bool HistoryWidget::replyToNextMessage() {
 		if (const auto view = item->mainView()) {
 			auto next = view->nextDisplayedInBlocks();
 			while (next
-				&& next->data()->isLocal()
-				&& !CanReplyToEphemeral(next->data())) {
+				&& ((!next->data()->isRegular() && !CanReplyToEphemeral(next->data()))
+					|| !CanSendReply(next->data()))) {
 				next = next->nextDisplayedInBlocks();
 			}
 			if (next) {
@@ -10191,11 +10815,6 @@ bool HistoryWidget::replyToNextMessage() {
 				controller()->showMessage(item);
 				if (_field->isVisible()) {
 					replyToMessage(item);
-				}
-			} else {
-				_highlighter.clear();
-				if (cancelReply()) {
-					saveCloudDraft();
 				}
 			}
 			return true;
@@ -10288,38 +10907,25 @@ void HistoryWidget::updatePinnedViewer() {
 		|| !_pinnedTracker) {
 		return;
 	}
-	const auto visibleBottom = _scroll->scrollTop() + _scroll->height();
-	auto [view, offset] = _list->findViewForPinnedTracking(visibleBottom);
-	const auto lessThanId = !view
-		? (ServerMaxMsgId - 1)
-		: (view->history() != _history)
-		? (view->data()->id + (offset > 0 ? 1 : 0) - ServerMaxMsgId)
-		: (view->data()->id + (offset > 0 ? 1 : 0));
-	const auto lastClickedId = !_pinnedClickedId
-		? (ServerMaxMsgId - 1)
-		: (!_migrated || peerIsChannel(_pinnedClickedId.peer))
-		? _pinnedClickedId.msg
-		: (_pinnedClickedId.msg - ServerMaxMsgId);
-	if (_pinnedClickedId
-		&& lessThanId <= lastClickedId
-		&& !_scrollToAnimation.animating()) {
-		_pinnedClickedId = FullMsgId();
-	}
-	if (_pinnedClickedId && !_minPinnedId) {
+	const auto universal = [&](FullMsgId id) {
+		return (!_migrated || peerIsChannel(id.peer))
+			? id.msg
+			: (id.msg - ServerMaxMsgId);
+	};
+	const auto viewportTop = _scroll->scrollTop();
+	const auto view = _list->findViewForPinnedTracking(viewportTop).first;
+	const auto latest = ServerMaxMsgId - 1;
+	const auto visibleLimit = view ? (universal(view->data()->fullId()) + 1) : latest;
+	const auto clickedLimit = _pinnedClickedId ? universal(_pinnedClickedId) : latest;
+	if (!_minPinnedId || !*_minPinnedId) {
 		_minPinnedId = Data::ResolveMinPinnedId(
-			_peer,
-			MsgId(0), // topicRootId
-			PeerId(0), // monoforumPeerId
-			_migrated ? _migrated->peer.get() : nullptr);
+			_peer, MsgId(), PeerId(), _migrated ? _migrated->peer.get() : nullptr);
 	}
-	if (_pinnedClickedId
-		&& _minPinnedId
-		&& (_minPinnedId >= _pinnedClickedId)) {
-		// After click on the last pinned message we should the top one.
-		_pinnedTracker->trackAround(ServerMaxMsgId - 1);
-	} else {
-		_pinnedTracker->trackAround(std::min(lessThanId, lastClickedId));
-	}
+	const auto minimum = *_minPinnedId;
+	const auto limit = std::min(visibleLimit, clickedLimit);
+	_pinnedTracker->trackAround((minimum && limit <= universal(minimum))
+		? latest
+		: limit);
 }
 
 void HistoryWidget::checkLastPinnedClickedIdReset(
@@ -10332,10 +10938,16 @@ void HistoryWidget::checkLastPinnedClickedIdReset(
 		|| !_historyInited) {
 		return;
 	}
-	if (wasScrollTop < nowScrollTop && _pinnedClickedId) {
-		// User scrolled down.
+	if (!_pinnedClickedId || wasScrollTop == nowScrollTop
+		|| _scrollToAnimation.animating()) {
+		return;
+	}
+	const auto item = session().data().message(_pinnedClickedId);
+	const auto top = item ? _list->itemTop(item) : -1;
+	const auto view = item ? item->mainView() : nullptr;
+	const auto bottom = nowScrollTop + MokaVisibleScrollGeometry(_scroll.data()).height();
+	if (!view || top < 0 || top >= bottom || top + view->height() <= nowScrollTop) {
 		_pinnedClickedId = FullMsgId();
-		_minPinnedId = std::nullopt;
 		updatePinnedViewer();
 	}
 }
@@ -10437,11 +11049,11 @@ void HistoryWidget::checkPinnedBarState() {
 		Storage::SharedMediaType::Pinned
 	) | rpl::distinct_until_changed(
 	) | rpl::map([=](int count) {
+		_minPinnedId = std::nullopt;
 		if (_pinnedClickedId) {
 			_pinnedClickedId = FullMsgId();
-			_minPinnedId = std::nullopt;
-			updatePinnedViewer();
 		}
+		updatePinnedViewer();
 		return (count > 1);
 	}) | rpl::distinct_until_changed();
 	auto customButtonItem = HistoryView::PinnedBarItemWithCustomButton(
@@ -10513,44 +11125,25 @@ void HistoryWidget::checkPinnedBarState() {
 
 	_pinnedBar->barRightClicks(
 	) | rpl::on_next([=] {
-		if (_pinnedBarHasCustomButton) {
+		const auto id = _pinnedTracker->currentMessageId().message;
+		if (!id || _pinnedBarHasCustomButton) {
 			return;
 		}
-		const auto reference = _pinnedClickedId
-			? _pinnedClickedId
-			: _pinnedTracker->currentMessageId().message;
-		if (!reference) {
-			return;
-		}
-		const auto universal = [&](FullMsgId id) {
-			return (!id || !_migrated || peerIsChannel(id.peer))
-				? id.msg
-				: (id.msg - ServerMaxMsgId);
-		};
-		const auto migrated = _migrated ? _migrated->peer.get() : nullptr;
-		const auto referenceId = universal(reference);
-		const auto top = Data::ResolveTopPinnedId(
-			_peer,
-			MsgId(0), // topicRootId
-			PeerId(0), // monoforumPeerId
-			migrated);
-		const auto targetId = (top && referenceId >= universal(top))
-			? Data::ResolveMinPinnedId(
-				_peer,
-				MsgId(0), // topicRootId
-				PeerId(0), // monoforumPeerId
-				migrated)
-			: _pinnedTracker->nextPinnedId(referenceId);
-		if (!targetId) {
-			return;
-		}
-		controller()->showPeerHistory(
-			session().data().peer(targetId.peer),
-			Window::SectionShow::Way::Forward,
-			targetId.msg);
-		_pinnedClickedId = FullMsgId();
-		_minPinnedId = std::nullopt;
-		updatePinnedViewer();
+		const auto peer = _peer;
+		const auto menu = Ui::CreateChild<Ui::PopupMenu>(this);
+		menu->addAction(
+			peer->canPinMessages() ? tr::lng_pinned_unpin(tr::now) : tr::lng_pinned_hide_all_hide(tr::now),
+			[=] {
+				if (_peer != peer || !_pinnedBar) {
+					return;
+				}
+				if (peer->canPinMessages()) {
+					Window::ToggleMessagePinned(controller(), id, false);
+				} else {
+					hidePinnedMessage();
+				}
+			});
+		menu->popup(QCursor::pos());
 	}, _pinnedBar->lifetime());
 
 	_pinnedBarHeight = 0;
@@ -11173,6 +11766,45 @@ void HistoryWidget::clearFieldText(
 	setFieldText(TextWithTags(), events, fieldHistoryAction);
 }
 
+void HistoryWidget::restoreFieldText(
+		const TextWithTags &text,
+		int anchor,
+		int position,
+		const QString &insertTextOnCancel) {
+	const auto pending = _history
+		&& !_editMsgId
+		&& !bypassNormalDraftHandling()
+		&& session().changes().cloudDraftAwaitsField(_history);
+	const auto stored = pending
+		? _history->localDraft(MsgId(), PeerId())
+		: nullptr;
+	const auto reload = (stored != nullptr);
+	const auto arrived = reload
+		? stored->textWithTags
+		: pending
+		? TextWithTags()
+		: _field->getTextWithTags();
+	const auto restored = RestoreFieldText(
+		_field,
+		text,
+		anchor,
+		position,
+		insertTextOnCancel,
+		arrived);
+	if (pending && !reload && !restored) {
+		_field->setTextWithTags({});
+	}
+	if (restored && reload && !localDraftHeld()) {
+		if (const auto draft = _history->localDraft(MsgId(), PeerId())) {
+			draft->textWithTags = _field->getTextWithTags();
+			draft->cursor = MessageCursor(_field);
+		}
+	}
+	if (reload) {
+		applyDraft(FieldHistoryAction::NewEntry);
+	}
+}
+
 void HistoryWidget::replyToMessage(FullReplyTo id) {
 	if (const auto item = session().data().message(id.messageId)) {
 		if (CanSendReply(item) && !base::IsCtrlPressed()) {
@@ -11336,7 +11968,8 @@ void HistoryWidget::editMessage(
 		// Just fix some strange inconsistency.
 		_send->clearState();
 	}
-	if (!_editMsgId) {
+	_aiRewrite->cancel();
+	if (!_editMsgId && !localDraftHeld()) {
 		const auto suggest = suggestOptions();
 		if (_replyTo || suggest.exists || !_field->empty()) {
 			_history->setLocalDraft(std::make_unique<Data::Draft>(
@@ -11453,6 +12086,17 @@ bool HistoryWidget::cancelReply(bool lastKeyboardUsed) {
 	_processingReplyItem = nullptr;
 
 	if (wasReply) {
+		// Mokagram: Clawd starts from the reply before its panel is removed.
+		if (mokaComposerHeader() == MokaComposerHeader::Reply) {
+			Mokagram::Pet::ReplyClosed(this);
+		}
+		// Mokagram: capture the visible header before clearing its reply data.
+		if (const auto overlay = MokaComposeOverlay(this);
+			overlay && overlay->isVisible()
+			&& overlay->headerMotion.shown()
+			&& Mokagram::ComposeHeaderMotion::Enabled()) {
+			overlay->repaint();
+		}
 		_replyEditMsg = nullptr;
 		_replyTo = FullReplyTo();
 		mouseMoveEvent(0);
@@ -11561,19 +12205,28 @@ void HistoryWidget::cancelEdit() {
 
 void HistoryWidget::cancelFieldAreaState() {
 	controller()->hideLayer();
-	if (_previewDrawPreview) {
+	switch (mokaComposerHeader()) {
+	case MokaComposerHeader::Link:
 		_preview->apply({ .removed = true });
-	} else if (_editMsgId) {
+		break;
+	case MokaComposerHeader::Edit:
 		cancelEdit();
-	} else if (_replyTo) {
+		break;
+	case MokaComposerHeader::Reply:
 		cancelReply();
 		saveCloudDraft();
-	} else if (readyToForward()) {
+		break;
+	case MokaComposerHeader::Forward:
 		_history->setForwardDraft(MsgId(), PeerId(), {});
-	} else if (_kbReplyTo) {
+		break;
+	case MokaComposerHeader::KeyboardReply:
 		toggleKeyboard();
-	} else if (_suggestOptions) {
+		break;
+	case MokaComposerHeader::Suggestion:
 		cancelSuggestPost();
+		break;
+	case MokaComposerHeader::None:
+		break;
 	}
 }
 
@@ -11785,6 +12438,8 @@ void HistoryWidget::escape() {
 		}
 	} else if (_autocomplete && !_autocomplete->isHidden()) {
 		_autocomplete->hideAnimated();
+	} else if (_attachBotsMenu && !_attachBotsMenu->isHidden()) {
+		_attachBotsMenu->hideAnimated();
 	} else if (_replyTo || _processingReplyTo) {
 		// Mokagram: Escape cancels the reply without clearing typed text.
 		cancelReply();
@@ -11914,6 +12569,9 @@ void HistoryWidget::updateReplyEditText(not_null<HistoryItem*> item) {
 		.repaint = [=] { updateField(); },
 	});
 	const auto text = [&] {
+		if (!_editMsgId && !item->computeUnavailableReason().isEmpty()) {
+			return item->inReplyText();
+		}
 		const auto media = (_replyTo.todoItemId
 				|| !_replyTo.pollOption.isEmpty())
 			? item->media()
@@ -12038,7 +12696,55 @@ void HistoryWidget::updateReplyToName() {
 		context);
 }
 
+MokaComposerHeader HistoryWidget::mokaComposerHeader() const {
+	using Header = MokaComposerHeader;
+	const auto overlay = MokaComposeOverlay(this);
+	if (!overlay || !_peer) {
+		return Header::None;
+	}
+	auto available = std::vector<MokaComposerHeaderKey>();
+	if (_suggestOptions) {
+		available.push_back({ .kind = Header::Suggestion });
+	} else {
+		if (_previewDrawPreview) {
+			available.push_back({
+				.kind = Header::Link,
+				.message = FullMsgId(_peer->id, _editMsgId),
+				.link = _preview->link(),
+			});
+		}
+		if (_editMsgId) {
+			available.push_back({
+				.kind = Header::Edit,
+				.message = FullMsgId(_peer->id, _editMsgId),
+			});
+		}
+		if (readyToForward()) {
+			available.push_back({
+				.kind = Header::Forward,
+				.forwarded = _history->forwardDraft(MsgId(), PeerId()).ids,
+			});
+		}
+		if (_replyTo) {
+			available.push_back({
+				.kind = Header::Reply,
+				.message = _replyTo.messageId,
+			});
+		} else if (_kbReplyTo) {
+			available.push_back({
+				.kind = Header::KeyboardReply,
+				.message = _kbReplyTo->fullId(),
+			});
+		}
+	}
+	return overlay->selectHeader(_peer->id, std::move(available));
+}
+
 void HistoryWidget::updateField() {
+	(void)mokaComposerHeader();
+	if (!_fieldBarCancel->isHidden()) {
+		moveComposerHeaderClose();
+	}
 	if (_repaintFieldScheduled) {
 		return;
 	}
@@ -12048,6 +12754,71 @@ void HistoryWidget::updateField() {
 }
 
 // Mokagram: баббл поля ввода для питомца Clawd, как его рисует drawField.
+QRect HistoryWidget::mokaComposerRect() const {
+	if (!UseFloatingComposer()) {
+		return QRect(0, _field->y() - st::historySendPadding,
+			width(), fieldHeight() + 2 * st::historySendPadding);
+	}
+	const auto edge = MokaComposerEdge();
+	const auto inputHeight = fieldHeight();
+	const auto rowTop = _field->y() - (inputHeight - _field->height()) / 2;
+	const auto area = QRect(
+		edge,
+		rowTop - ComposerPadding(),
+		width() - 2 * edge,
+		inputHeight + 2 * ComposerPadding());
+	const auto overlay = MokaComposeOverlay(this);
+	const auto target = MokaSendInside(_send->type()) ? 1. : 0.;
+	const auto merge = overlay ? overlay->sendMerge.value(target) : target;
+	const auto reserve = _send->isHidden()
+		? 0
+		: anim::interpolate(MokaComposerActionSize() + MokaComposerActionGap(), 0, merge);
+	const auto hasAttach = !_attachToggle->isHidden()
+		|| (_replaceMedia && !_replaceMedia->isHidden());
+	return MokaComposerPill(
+		area,
+		hasAttach ? _attachToggle->geometry() : QRect(),
+		reserve);
+}
+
+// Mokagram: the reply stays aligned to the animated field surface.
+QRect HistoryWidget::mokaComposerReplyRect() const {
+	auto result = mokaComposerRect();
+	if (!UseFloatingComposer()) {
+		return QRect(0, result.top() - st::historyReplyHeight,
+			width(), st::historyReplyHeight);
+	}
+	result.setTop(result.top() - MokaComposerReplySpace());
+	result.setHeight(MokaComposerReplyHeight());
+	if (mokaComposerHeader() == MokaComposerHeader::Forward) {
+		const auto contentWidth = st::historyReplySkip
+			+ _forwardPanel->contentWidth()
+			+ st::msgReplyPadding.right()
+			+ _fieldBarCancel->width();
+		const auto overhang = std::max(result.width() - contentWidth, 0);
+		if (rtl()) {
+			result.setLeft(result.left() + overhang);
+		} else {
+			result.setWidth(result.width() - overhang);
+		}
+	}
+	// Mokagram: keep the close button and the panel hit target in sync.
+	result.translate(0, MokaComposeOverlay(this)->headerMotion.offset());
+	return result;
+}
+
+void HistoryWidget::moveComposerHeaderClose() {
+	if (!UseFloatingComposer()) {
+		_fieldBarCancel->moveToRight(0,
+			_field->y() - st::historySendPadding - _fieldBarCancel->height());
+		return;
+	}
+	const auto replyArea = mokaComposerReplyRect();
+	_fieldBarCancel->move(
+		rtl() ? replyArea.left() : replyArea.right() + 1 - _fieldBarCancel->width(),
+		replyArea.y() + (replyArea.height() - _fieldBarCancel->height()) / 2);
+}
+
 QRect HistoryWidget::mokaPetBubble() const {
 	if (!_history
 		|| !_list
@@ -12057,19 +12828,13 @@ QRect HistoryWidget::mokaPetBubble() const {
 		|| _field->isHidden()) {
 		return QRect();
 	}
-	auto backy = _field->y() - st::historySendPadding;
-	auto backh = fieldHeight() + 2 * st::historySendPadding;
-	if (_editMsgId
+	const auto hasHeader = _editMsgId
 		|| _replyTo
 		|| readyToForward()
 		|| _kbReplyTo
 		|| _previewDrawPreview
-		|| _suggestOptions) {
-		backy -= st::historyReplyHeight;
-		backh += st::historyReplyHeight;
-	}
-	const auto skip = MokaBubbleSkip();
-	return QRect(skip, backy, width() - 2 * skip, backh);
+		|| _suggestOptions;
+	return hasHeader ? mokaComposerReplyRect() : mokaComposerRect();
 }
 
 // Mokagram: снимает ленту, обои, шапку и островок, запускает чёрную дыру
@@ -12165,83 +12930,117 @@ bool HistoryWidget::mokaClearWithBlackHole(
 	return true;
 }
 
-void HistoryWidget::drawField(Painter &p, const QRect &rect) {
+void HistoryWidget::drawField(QPainter &target, const QRect &rect) {
 	_repaintFieldScheduled = false;
 
-	auto backy = _field->y() - st::historySendPadding;
-	auto backh = fieldHeight() + 2 * st::historySendPadding;
-	auto hasForward = readyToForward();
-	auto drawMsgText = (_editMsgId || _replyTo) ? _replyEditMsg : _kbReplyTo;
-	if (_editMsgId
-		|| _replyTo
-		|| hasForward
-		|| _kbReplyTo
-		|| _previewDrawPreview
-		|| _suggestOptions) {
-		backy -= st::historyReplyHeight;
-		backh += st::historyReplyHeight;
-	}
-	p.setInactive(
-		controller()->isGifPausedAtLeastFor(Window::GifPauseReason::Any));
-	// Mokagram: use separate surfaces for the composer actions.
-	{
+	using Header = MokaComposerHeader;
+	const auto header = mokaComposerHeader();
+	const auto drawMsgText = (header == Header::Edit || header == Header::Reply)
+		? _replyEditMsg
+		: (header == Header::KeyboardReply)
+		? _kbReplyTo
+		: nullptr;
+	const auto hasHeader = (header != Header::None);
+	const auto floating = UseFloatingComposer();
+	const auto bubble = mokaComposerRect();
+	const auto replyArea = mokaComposerReplyRect();
+	auto &motion = MokaComposeOverlay(this)->headerMotion;
+	const auto backy = replyArea.y() + (replyArea.height() - st::historyReplyHeight) / 2;
+	const auto paused =
+		controller()->isGifPausedAtLeastFor(Window::GifPauseReason::Any);
+	if (!floating) {
+		target.fillRect(hasHeader ? bubble.united(replyArea) : bubble, st::historyReplyBg);
+	} else {
+		// Mokagram: reply headers and composer actions have independent surfaces.
+		auto &p = target;
 		auto hq = PainterHighQualityEnabler(p);
 		p.setPen(Qt::NoPen);
 		p.setBrush(st::historyReplyBg);
-		const auto skip = MokaBubbleSkip();
-		const auto radius = std::min(
-			style::ConvertScale(22),
-			backh / 2);
-		auto bubble = myrtlrect(skip, backy, width() - 2 * skip, backh);
-		if (!_attachToggle->isHidden() && !_botMenu
-			&& (!_replaceMedia || _replaceMedia->isHidden())
-			&& !_editMsgId && !_replyTo && !hasForward && !_kbReplyTo
-			&& !_previewDrawPreview
-			&& !_suggestOptions) {
-			const auto attach = _attachToggle->geometry();
-			const auto send = _send->geometry();
-			const auto emoji = _tabbedSelectorToggle->isHidden()
-				? QRect()
-				: _tabbedSelectorToggle->geometry();
-			const auto gap = style::ConvertScale(6);
-			auto actionLeft = send.left();
-			auto actionRight = send.right();
-			if (!emoji.isEmpty()) {
-				actionLeft = std::min(actionLeft, emoji.left());
-				actionRight = std::max(actionRight, emoji.right());
-			}
-			const auto left = rtl()
-				? actionRight + gap + 1
-				: attach.right() + gap + 1;
-			const auto right = rtl()
-				? attach.left() - gap - 1
-				: actionLeft - gap - 1;
-			if (right > left) {
-				const auto paintButton = [&](QRect button) {
-					if (button.isEmpty()) {
-						return;
-					}
-					const auto side = std::min(
-						{ style::ConvertScale(40), button.width(), button.height() });
-					p.drawEllipse(QRectF(
-						button.center().x() - side / 2.,
-						button.center().y() - side / 2.,
-						side,
-						side));
-				};
-				paintButton(attach);
-				paintButton(emoji);
+		const auto attach = _attachToggle->geometry();
+		const auto hasAttach = !_attachToggle->isHidden()
+			|| (_replaceMedia && !_replaceMedia->isHidden());
+		const auto inside = MokaSendInside(_send->type());
+		const auto overlay = MokaComposeOverlay(this);
+		const auto merge = overlay ? overlay->sendMerge.value(inside ? 1. : 0.) : (inside ? 1. : 0.);
+		const auto send = _send->geometry();
+		if (hasAttach && !bubble.intersects(attach)) {
+			const auto paintButton = [&](const QRect &button) {
+				if (button.isEmpty()) {
+					return;
+				}
+				const auto side = MokaComposerActionSize();
+				const auto center = QRectF(button).center();
+				const auto wide = std::max(side, button.width());
+				p.drawRoundedRect(
+					QRectF(center.x() - wide / 2., center.y() - side / 2., wide, side),
+					side / 2.,
+					side / 2.);
+			};
+			paintButton(attach);
+			if (!_send->isHidden() && merge < 1.) {
 				paintButton(send);
-				bubble = QRect(left, bubble.top(), right - left, bubble.height());
 			}
 		}
+		const auto radius = MokaBubbleRadius(bubble.height());
 		p.drawRoundedRect(bubble, radius, radius);
+		// Mokagram: a quiet focus transition keeps the field geometry stable.
+		const auto focus = overlay ? overlay->focusMotion.value(overlay->fieldFocused ? 1. : 0.) : 0.;
+		if (focus > 0.) {
+			const auto line = std::max(1, style::ConvertScale(1));
+			p.setPen(QPen(anim::with_alpha(st::windowBgActive->c, focus * 0.32), line));
+			p.setBrush(Qt::NoBrush);
+			p.drawRoundedRect(QRectF(bubble).adjusted(line / 2., line / 2., -line / 2., -line / 2.), radius, radius);
+			p.setPen(Qt::NoPen);
+			p.setBrush(st::historyReplyBg);
+		}
+		// Mokagram: the upper composer actions use the same circular surface.
+		for (const auto button : { static_cast<QWidget*>(_aiButton), static_cast<QWidget*>(_expand) }) {
+			if (!button || !button->isVisible()) continue;
+			const auto bounds = button->geometry();
+			const auto side = std::min({ style::ConvertScale(40), bounds.width(), bounds.height() });
+			p.drawEllipse(QRectF(bounds.center().x() - side / 2.,
+				bounds.center().y() - side / 2., side, side));
+		}
 	}
 	// всё содержимое панели (ответ, правка, превью) сдвинуто внутрь баббла
+	if (!hasHeader) {
+		if (floating && motion.occupiesSpace()) {
+			motion.paintFrame(target, replyArea, _fieldBarCancel->st());
+		}
+		return;
+	}
+	if (!rect.intersects(replyArea)) {
+		return;
+	}
+	// Mokagram: only rasterize the header, never the composer or chat.
+	const auto frame = floating && motion.shown()
+		? motion.prepareFrame(replyArea.size(), width(), target.device()->devicePixelRatioF())
+		: nullptr;
+	const auto finish = gsl::finally([&] {
+		if (frame) {
+			motion.paintFrame(target, replyArea, _fieldBarCancel->st());
+		}
+	});
+	auto cached = std::optional<QPainter>();
+	if (frame) {
+		cached.emplace(frame);
+		cached->translate(-replyArea.topLeft());
+	}
+	auto &p = cached ? *cached : target;
 	p.save();
-	p.translate(MokaBubbleSkip(), 0);
+	if (floating) {
+		auto hq = PainterHighQualityEnabler(p);
+		p.setPen(Qt::NoPen);
+		p.setBrush(st::historyReplyBg);
+		const auto radius = MokaBubbleRadius(replyArea.height());
+		p.drawRoundedRect(replyArea, radius, radius);
+	}
+	p.translate(replyArea.x(), 0);
+	const auto headerWidth = replyArea.width();
 
-	const auto media = (!_previewDrawPreview && drawMsgText)
+	const auto media = (!_previewDrawPreview
+			&& drawMsgText
+			&& drawMsgText->computeUnavailableReason().isEmpty())
 		? drawMsgText->media()
 		: nullptr;
 	const auto poll = media ? media->poll() : nullptr;
@@ -12255,17 +13054,17 @@ void HistoryWidget::drawField(Painter &p, const QRect &rect) {
 		: nullptr;
 	const auto pollMediaHasPreview = pollMediaPtr
 		&& (pollMediaPtr->photo || pollMediaPtr->document);
-	const auto hasPreview = pollMediaHasPreview
-		|| (media && media->hasReplyPreview());
-	const auto preview = _mediaEditManager
+	const auto hasMediaPreview = media && media->hasReplyPreview();
+	const auto preview = (header == Header::Edit && _mediaEditManager)
 		? _mediaEditManager.mediaPreview()
 		: pollMediaHasPreview
 		? (pollMediaPtr->photo
 			? pollMediaPtr->photo->getReplyPreview(drawMsgText)
 			: pollMediaPtr->document->getReplyPreview(drawMsgText))
-		: (media && media->hasReplyPreview())
+		: hasMediaPreview
 		? media->replyPreview()
 		: nullptr;
+	const auto hasPreview = preview || pollMediaHasPreview || hasMediaPreview;
 	const auto spoilered = _mediaEditManager.spoilered();
 	if (!spoilered) {
 		_replySpoiler = nullptr;
@@ -12275,11 +13074,11 @@ void HistoryWidget::drawField(Painter &p, const QRect &rect) {
 		});
 	}
 
-	if (_previewDrawPreview) {
+	if (header == Header::Link) {
 		st::historyLinkIcon.paint(
 			p,
 			st::historyReplyIconPosition + QPoint(0, backy),
-			width());
+			headerWidth);
 		const auto textTop = backy + st::msgReplyPadding.top();
 		auto previewLeft = st::historyReplySkip;
 
@@ -12292,41 +13091,44 @@ void HistoryWidget::drawField(Painter &p, const QRect &rect) {
 			previewLeft += st::historyReplyPreview + st::msgReplyBarSkip;
 		}
 		p.setPen(st::historyReplyNameFg);
-		const auto elidedWidth = width()
+		const auto elidedWidth = headerWidth
 			- previewLeft
 			- _fieldBarCancel->width()
 			- st::msgReplyPadding.right();
 
-		_previewTitle.drawElided(
+		_previewTitle.draw(
 			p,
-			previewLeft,
-			textTop,
-			elidedWidth);
+			{
+				.position = { previewLeft, textTop },
+				.availableWidth = elidedWidth,
+				.paused = paused,
+				.elisionLines = 1,
+			});
 		p.setPen(st::historyComposeAreaFg);
-		_previewDescription.drawElided(
+		_previewDescription.draw(
 			p,
-			previewLeft,
-			textTop + st::msgServiceNameFont->height,
-			elidedWidth);
-	} else if (_editMsgId || _replyTo || (!hasForward && _kbReplyTo)) {
+			{
+				.position = QPoint(
+					previewLeft,
+					textTop + st::msgServiceNameFont->height),
+				.availableWidth = elidedWidth,
+				.paused = paused,
+				.elisionLines = 1,
+			});
+	} else if (header == Header::Edit
+		|| header == Header::Reply
+		|| header == Header::KeyboardReply) {
 		const auto now = crl::now();
-		const auto paused = p.inactive();
 		const auto pausedSpoiler = paused || On(PowerSaving::kChatSpoiler);
 		auto replyLeft = st::historyReplySkip;
-		if (_suggestOptions) {
-			_suggestOptions->paintIcon(p, 0, backy, width());
-		} else {
-			const auto quoted = _replyTo
-				&& !HistoryView::Reply::ComposePreviewQuote(_replyTo).empty();
-			(_editMsgId
-				? st::historyEditIcon
-				: quoted
-				? st::historyQuoteIcon
-				: st::historyReplyIcon).paint(
-					p,
-					st::historyReplyIconPosition + QPoint(0, backy),
-					width());
-		}
+		const auto quoted = header == Header::Reply
+			&& !HistoryView::Reply::ComposePreviewQuote(_replyTo).empty();
+		(header == Header::Edit
+			? st::historyEditIcon
+			: quoted
+			? st::historyQuoteIcon
+			: st::historyReplyIcon
+		).paint(p, st::historyReplyIconPosition + QPoint(0, backy), headerWidth);
 		if (drawMsgText) {
 			if (hasPreview) {
 				if (preview) {
@@ -12366,41 +13168,42 @@ void HistoryWidget::drawField(Painter &p, const QRect &rect) {
 				}
 				replyLeft += st::historyReplyPreview + st::msgReplyBarSkip;
 			}
-			if (_suggestOptions) {
-				_suggestOptions->paintLines(p, replyLeft, backy, width());
+			p.setPen(st::historyReplyNameFg);
+			if (header == Header::Edit) {
+				paintEditHeader(
+					p,
+					(frame ? replyArea : rect).translated(-replyArea.x(), 0),
+					replyLeft,
+					backy,
+					headerWidth);
 			} else {
-				p.setPen(st::historyReplyNameFg);
-				if (_editMsgId) {
-					paintEditHeader(p, rect, replyLeft, backy);
-				} else {
-					_replyToName.drawElided(
-						p,
-						replyLeft,
-						backy + st::msgReplyPadding.top(),
-						width()
-							- replyLeft
-							- _fieldBarCancel->width()
-							- st::msgReplyPadding.right());
-				}
-				p.setPen(st::historyComposeAreaFg);
-				_replyEditMsgText.draw(p, {
-					.position = QPoint(
-						replyLeft,
-						st::msgReplyPadding.top()
-							+ st::msgServiceNameFont->height
-							+ backy),
-					.availableWidth = width()
+				_replyToName.drawElided(
+					p,
+					replyLeft,
+					backy + st::msgReplyPadding.top(),
+					headerWidth
 						- replyLeft
 						- _fieldBarCancel->width()
-						- st::msgReplyPadding.right(),
-					.palette = &st::historyComposeAreaPalette,
-					.spoiler = Ui::Text::DefaultSpoilerCache(),
-					.now = now,
-					.pausedEmoji = paused || On(PowerSaving::kEmojiChat),
-					.pausedSpoiler = pausedSpoiler,
-					.elisionLines = 1,
-				});
+						- st::msgReplyPadding.right());
 			}
+			p.setPen(st::historyComposeAreaFg);
+			_replyEditMsgText.draw(p, {
+				.position = QPoint(
+					replyLeft,
+					st::msgReplyPadding.top()
+						+ st::msgServiceNameFont->height
+						+ backy),
+				.availableWidth = headerWidth
+					- replyLeft
+					- _fieldBarCancel->width()
+					- st::msgReplyPadding.right(),
+				.palette = &st::historyComposeAreaPalette,
+				.spoiler = Ui::Text::DefaultSpoilerCache(),
+				.now = now,
+				.pausedEmoji = paused || On(PowerSaving::kEmojiChat),
+				.pausedSpoiler = pausedSpoiler,
+				.elisionLines = 1,
+			});
 		} else {
 			p.setFont(st::msgDateFont);
 			p.setPen(st::historyComposeAreaFgService);
@@ -12411,42 +13214,45 @@ void HistoryWidget::drawField(Painter &p, const QRect &rect) {
 					+ st::msgDateFont->ascent,
 				st::msgDateFont->elided(
 					tr::lng_profile_loading(tr::now),
-					width()
+					headerWidth
 						- replyLeft
 						- _fieldBarCancel->width()
 						- st::msgReplyPadding.right()));
 		}
-	} else if (hasForward) {
+	} else if (header == Header::Forward) {
 		st::historyForwardIcon.paint(
 			p,
-			st::historyReplyIconPosition + QPoint(0, backy), width());
+			st::historyReplyIconPosition + QPoint(0, backy), headerWidth);
 		const auto x = st::historyReplySkip;
-		const auto available = width()
+		const auto available = headerWidth
 			- x
 			- _fieldBarCancel->width()
 			- st::msgReplyPadding.right();
-		_forwardPanel->paint(p, x, backy, available, width());
-	} else if (_suggestOptions) {
-		_suggestOptions->paintBar(p, 0, backy, width());
+		_forwardPanel->paint(p, x, backy, available, headerWidth, paused);
+	} else if (header == Header::Suggestion) {
+		_suggestOptions->paintBar(p, 0, backy, headerWidth);
 	}
 	p.restore();
 }
 
 void HistoryWidget::paintEditHeader(
-		Painter &p,
+		QPainter &p,
 		const QRect &rect,
 		int left,
-		int top) const {
-	if (!rect.intersects(
-			myrtlrect(left, top, width() - left, st::normalFont->height))) {
+		int top,
+		int width) const {
+	const auto headerText = QRect(
+		rtl() ? 0 : left, top, width - left, st::normalFont->height);
+	if (!rect.intersects(headerText)) {
 		return;
 	}
 
 	p.setFont(st::msgServiceNameFont);
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		left,
 		top + st::msgReplyPadding.top(),
-		width(),
+		width,
 		tr::lng_edit_message(tr::now));
 
 	if (!_replyEditMsg
@@ -12480,9 +13286,7 @@ void HistoryWidget::paintEditHeader(
 	}
 
 	// Restart timer only if we are sure that we've painted the whole timer.
-	if (rect.contains(
-			myrtlrect(left, top, width() - left, st::normalFont->height))
-		&& (updateIn > 0)) {
+	if (rect.contains(headerText) && (updateIn > 0)) {
 		_updateEditTimeLeftDisplay.callOnce(updateIn);
 	}
 
@@ -12522,12 +13326,19 @@ void HistoryWidget::paintEvent(QPaintEvent *e) {
 		this,
 		e->rect());
 
-	Painter p(this);
+	auto p = QPainter(this);
 	const auto clip = e->rect();
 	if (_list) {
 		Mokagram::Commands::QuoteStageReset();
-		// Mokagram: панель ввода рисует слой kMokaComposeOverlay поверх
-		// ленты, он перерисовывается вместе с этой областью.
+		if (!UseFloatingComposer() && !isSearching()
+			&& (fieldOrDisabledShown()
+				|| isRecording()
+				|| replyTo()
+				|| readyToForward()
+				|| _kbShown
+				|| _suggestOptions)) {
+			drawField(p, clip);
+		}
 	} else if (Mokagram::Commands::PaintQuoteStage(
 			p,
 			rect(),
@@ -12547,7 +13358,7 @@ void HistoryWidget::paintEvent(QPaintEvent *e) {
 			(width() - w) / 2,
 			st::msgServiceMargin.top() + (height()
 				- fieldHeight()
-				- 2 * st::historySendPadding
+				- 2 * ComposerPadding()
 				- h
 				- st::msgServiceMargin.top()
 				- st::msgServiceMargin.bottom()) / 2,
@@ -12558,7 +13369,8 @@ void HistoryWidget::paintEvent(QPaintEvent *e) {
 
 		p.setPen(st->msgServiceFg());
 		p.setFont(st::msgServiceFont->f);
-		p.drawTextLeft(
+		Ui::DrawTextLeft(
+			p,
 			tr.left() + st::msgPadding.left(),
 			tr.top() + st::msgServicePadding.top(),
 			width(),
@@ -12602,6 +13414,7 @@ void HistoryWidget::synteticScrollToY(int y) {
 }
 
 HistoryWidget::~HistoryWidget() {
+	_aiRewrite->cancel();
 	if (_history) {
 		// Saving a draft on account switching.
 		saveFieldToHistoryLocalDraft();

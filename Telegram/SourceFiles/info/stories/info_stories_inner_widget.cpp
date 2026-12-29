@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/stories/info_stories_inner_widget.h"
+#include "info/profile/info_profile_style.h"
 
 #include "apiwrap.h"
 #include "boxes/share_box.h"
@@ -37,7 +38,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "settings/settings_common.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/controls/sub_tabs.h"
-#include "ui/layers/generic_box.h"
 #include "ui/text/text_utilities.h"
 #include "ui/widgets/menu/menu_add_action_callback.h"
 #include "ui/widgets/menu/menu_add_action_callback_factory.h"
@@ -209,11 +209,11 @@ void EditAlbumBox::resizeEvent(QResizeEvent *e) {
 		? object_ptr<Ui::SettingsButton>(object_ptr<Profile::CardButton>(
 			parent,
 			std::move(text),
-			st::infoSharedMediaButton))
+			Info::Profile::ProfileRowStyle()))
 		: object_ptr<Ui::SettingsButton>(
 			parent,
 			std::move(text),
-			st::infoSharedMediaButton);
+			Info::Profile::ProfileRowStyle());
 	return object_ptr<Ui::SlideWrap<Ui::SettingsButton>>(
 		parent,
 		std::move(button));
@@ -380,7 +380,7 @@ object_ptr<Ui::SlideWrap<>> InnerWidget::makePostButton() {
 		object_ptr<Ui::SettingsButton>(
 			_top,
 			tr::lng_story_post_button(),
-			st::infoSharedMediaButton));
+			Info::Profile::ProfileRowStyle()));
 	const auto post = wrap.data()->entity();
 	post->addClickHandler([=] {
 		::Media::Stories::PostStory(
@@ -390,7 +390,7 @@ object_ptr<Ui::SlideWrap<>> InnerWidget::makePostButton() {
 	object_ptr<Profile::FloatingIcon>(
 		post,
 		st::infoIconMediaStories,
-		st::infoSharedMediaButtonIconPosition)->show();
+		Info::Profile::ProfileRowIconPosition())->show();
 	return wrap;
 }
 
@@ -415,9 +415,12 @@ object_ptr<Ui::SlideWrap<>> InnerWidget::makeArchiveButton() {
 		return stories->albumIdsCount(_peer->id, kArchive);
 	}) | rpl::start_spawning(_top->lifetime());
 
+	const auto title = _peer->isSelf()
+		? tr::lng_stories_profile_archive_button
+		: tr::lng_stories_archive_button;
 	auto wrap = MakeShortcutButton(
 		_top.data(),
-		tr::lng_stories_archive_button(),
+		title(),
 		_peer->isSelf());
 	const auto archiveWrap = wrap.data();
 	archiveWrap->setDuration(
@@ -438,12 +441,12 @@ object_ptr<Ui::SlideWrap<>> InnerWidget::makeArchiveButton() {
 	::Settings::CreateRightLabel(
 		archive,
 		std::move(label),
-		st::infoSharedMediaButton,
-		tr::lng_stories_archive_button());
+		Info::Profile::ProfileRowStyle(),
+		title());
 	object_ptr<Profile::FloatingIcon>(
 		archive,
 		st::infoIconMediaStoriesArchive,
-		st::infoSharedMediaButtonIconPosition)->show();
+		Info::Profile::ProfileRowIconPosition())->show();
 	return wrap;
 }
 
@@ -452,7 +455,7 @@ object_ptr<Ui::SlideWrap<>> InnerWidget::makeRecentButton() {
 
 	auto wrap = MakeShortcutButton(
 		_top.data(),
-		tr::lng_stories_recent_button(),
+		_peer->isSelf() ? tr::lng_stories_profile_recent_button() : tr::lng_stories_recent_button(),
 		_peer->isSelf());
 	const auto recentWrap = wrap.data();
 
@@ -496,7 +499,7 @@ object_ptr<Ui::SlideWrap<>> InnerWidget::makeRecentButton() {
 	object_ptr<Profile::FloatingIcon>(
 		recent,
 		st::infoIconMediaStoriesRecent,
-		st::infoSharedMediaButtonIconPosition)->show();
+		Info::Profile::ProfileRowIconPosition())->show();
 	recentWrap->toggleOn(rpl::duplicate(
 		last
 	) | rpl::map([](const Content &content) {
@@ -538,12 +541,12 @@ object_ptr<Ui::SlideWrap<>> InnerWidget::makeGiftsButton() {
 	::Settings::CreateRightLabel(
 		gifts,
 		std::move(label),
-		st::infoSharedMediaButton,
+		Info::Profile::ProfileRowStyle(),
 		tr::lng_stories_archive_button());
 	object_ptr<Profile::FloatingIcon>(
 		gifts,
 		st::infoIconMediaGifts,
-		st::infoSharedMediaButtonIconPosition)->show();
+		Info::Profile::ProfileRowIconPosition())->show();
 	return wrap;
 }
 

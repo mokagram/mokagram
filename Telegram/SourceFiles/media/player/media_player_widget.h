@@ -90,6 +90,11 @@ private:
 	void handleSeekProgress(float64 progress);
 	void handleSeekFinished(float64 progress);
 
+	[[nodiscard]] bool compactSong() const;
+	[[nodiscard]] int compactSongControlsTop() const;
+	[[nodiscard]] int compactSongTitleTop() const;
+	[[nodiscard]] QRect songCoverRect() const;
+	[[nodiscard]] QRect songLabelsRect() const;
 	[[nodiscard]] int getNameLeft() const;
 	[[nodiscard]] int buttonsBlockWidth() const;
 	[[nodiscard]] int songTextWidth() const;

@@ -68,13 +68,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "platform/platform_integration.h"
 #include "history/history.h"
 #include "apiwrap.h"
+#include "api/api_feed_events.h"
+#include "api/api_news_interests.h"
+#include "api/api_read_metrics.h"
 #include "api/api_stories.h"
 #include "api/api_updates.h"
 #include "calls/calls_instance.h"
 #include "countries/countries_manager.h"
 #include "iv/iv_delegate_impl.h"
 #include "iv/iv_instance.h"
-#include "iv/iv_data.h"
 #include "iv/editor/iv_editor_session.h"
 #include "iv/editor/iv_editor_window.h"
 #include "lang/lang_translator.h"
@@ -94,6 +96,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/mtproto_dc_options.h"
 #include "mtproto/mtproto_config.h"
 #include "mtproto/web_proxy/web_proxy_transport.h"
+#include "speech/speech_catalog.h"
 #include "media/audio/media_audio_track.h"
 #include "media/player/media_player_instance.h"
 #include "media/player/media_player_float.h"
@@ -128,7 +131,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/abstract_box.h"
 #include "boxes/keys_legend.h"
 #include "base/qthelp_regex.h"
-#include "base/qthelp_url.h"
 #include "boxes/premium_limits_box.h"
 #include "ui/accessible/ui_accessible_factory.h"
 #include "ui/boxes/confirm_box.h"
@@ -158,6 +160,20 @@ void Start();
 
 namespace Core {
 namespace {
+
+// Mokagram: register our scheme independently of the Telegram version.
+void RegisterMokaUrlScheme(const QString &arguments) {
+	base::Platform::RegisterUrlScheme(base::Platform::UrlSchemeDescriptor{
+		.executable = Platform::ExecutablePathForShortcuts(),
+		.arguments = arguments,
+		.protocol = u"moka"_q,
+		.protocolName = u"mokaGram Link"_q,
+		.shortAppName = u"mokagram"_q,
+		.longAppName = QCoreApplication::applicationName(),
+		.displayAppName = AppName.utf16(),
+		.displayAppDescription = AppName.utf16(),
+	});
+}
 
 // Mokagram: Windows builds carry the requested Adwaita Sans family next to
 // Telegram.exe, so Latin UI text uses the same face on every machine.
@@ -244,6 +260,7 @@ Application::Application()
 , _langpack(std::make_unique<Lang::Instance>())
 , _langCloudManager(std::make_unique<Lang::CloudManager>(langpack()))
 , _emojiKeywords(std::make_unique<ChatHelpers::EmojiKeywords>())
+, _speechCatalog(std::make_unique<Speech::Catalog>())
 , _tray(std::make_unique<Tray>())
 , _setupEmailLock(false)
 , _autoLockTimer([=] { checkAutoLock(); }) {
@@ -253,11 +270,8 @@ Application::Application()
 	_platformIntegration->init();
 
 	passcodeLockChanges(
-	) | rpl::on_next([=](bool locked) {
+	) | rpl::on_next([=] {
 		_shouldLockAt = 0;
-		if (locked) {
-			closeAdditionalWindows();
-		}
 	}, _lifetime);
 
 	passcodeLockChanges(
@@ -384,11 +398,14 @@ void Application::run() {
 	// Depends on notifications settings.
 	_notifications = std::make_unique<Window::Notifications::System>();
 
+	// Mokagram: the interface mode selects the embedded night palette at load.
+	Mokagram::Plugins::ApplyPendingRestore();
+	Mokagram::Settings::Load();
+	Mokagram::Appearance::InitInterfaceStyle();
+
 	startLocalStorage();
 	perfStage("localStorage");
 
-	Mokagram::Plugins::ApplyPendingRestore();
-	Mokagram::Settings::Load();
 	// Mokagram: local on-device speech recognition for voice messages.
 	Mokagram::Asr::RegisterSettings();
 	Mokagram::Asr::Start();
@@ -460,6 +477,13 @@ void Application::run() {
 	if (const auto old = Local::oldSettingsVersion(); old < AppVersion) {
 		autoRegisterUrlScheme();
 		Platform::NewVersionLaunched(old);
+	} else if (!OptionSkipUrlSchemeRegister.value()
+		&& Test::AllowAutomaticUrlRegistration()) {
+		InvokeQueued(this, [] {
+			RegisterMokaUrlScheme(Launcher::Instance().customWorkingDir()
+				? u"-workdir \"%1\""_q.arg(cWorkingDir())
+				: QString());
+		});
 	}
 
 	if (cAutoStart() && !Platform::AutostartSupported()) {
@@ -604,7 +628,7 @@ void Application::run() {
 
 	_openInMediaViewRequests.events(
 	) | rpl::on_next([=](Media::View::OpenRequest &&request) {
-		if (_mediaView) {
+		if (_mediaView && !passcodeLocked()) {
 			_mediaView->show(std::move(request));
 		}
 	}, _lifetime);
@@ -874,6 +898,20 @@ bool Application::hideMediaView() {
 		return true;
 	}
 	return false;
+}
+
+Media::View::ShownMediaState Application::mediaViewShown() const {
+	return _mediaView
+		? _mediaView->shownMedia()
+		: Media::View::ShownMediaState();
+}
+
+auto Application::mediaViewShownChanges() const
+-> rpl::producer<Media::View::ShownMediaState> {
+	if (!_mediaView) {
+		return rpl::never<Media::View::ShownMediaState>();
+	}
+	return _mediaView->shownMediaChanges();
 }
 
 bool Application::eventFilter(QObject *object, QEvent *e) {
@@ -1501,6 +1539,35 @@ void Application::registerWindowActivation(not_null<QWidget*> window) {
 
 bool Application::openLocalUrl(const QString &url, QVariant context) {
 	const auto urlTrimmed = url.trimmed();
+	// Mokagram: use the same session and passcode checks as Telegram links.
+	if (urlTrimmed.startsWith(u"moka://"_q, Qt::CaseInsensitive)) {
+		static const auto handlers = std::vector<LocalUrlHandler>{
+			{
+				uR"(^([a-z][a-z0-9-]*)(?:\?([a-z0-9_]+(?:[.-][a-z0-9_]+)*))?$)"_q,
+				[](Window::SessionController *controller, const auto &match, const auto &) {
+					if (!controller) {
+						return false;
+					}
+					const auto page = match->captured(1).toLower();
+					const auto target = match->captured(2).toLower();
+					// Mokagram: open shared artist profiles in the receiving session.
+					if (page == u"artist"_q) {
+						if (!Mokagram::Music::OpenArtistLink(controller, target)) return false;
+					} else if (target.isEmpty() && page == u"unitaz"_q) {
+						Mokagram::Avatar::ToggleToilets(controller);
+					} else if (target.isEmpty() && page == u"tyankahikka"_q) {
+						Mokagram::Music::PlayTyankaHikkaFullscreen(controller);
+					} else if (!Mokagram::Settings::OpenSettingsLink(
+							controller, page, target)) {
+						return false;
+					}
+					controller->window().activate();
+					return true;
+				},
+			},
+		};
+		return openCustomUrl(u"moka://"_q, handlers, urlTrimmed, context);
+	}
 	const auto protocol = u"tg://"_q;
 	if (urlTrimmed.startsWith(protocol, Qt::CaseInsensitive)
 		&& !passcodeLocked()) {
@@ -1511,7 +1578,7 @@ bool Application::openLocalUrl(const QString &url, QVariant context) {
 			: _lastActivePrimaryWindow
 			? _lastActivePrimaryWindow->sessionController()
 			: nullptr;
-		if (TryRouterForLocalUrl(controller, command)) {
+		if (TryRouterForLocalUrl(controller, command, context)) {
 			return true;
 		}
 	}
@@ -1581,6 +1648,8 @@ void Application::updateWindowTitles() {
 
 void Application::lockByPasscode() {
 	_passcodeLock = true;
+	// After the lock observers: closing windows may run queued callbacks.
+	closeAdditionalWindows();
 	enumerateWindows([&](not_null<Window::Controller*> w) {
 		w->setupPasscodeLock();
 	});
@@ -1868,12 +1937,13 @@ Window::Controller *Application::activeWindow() const {
 }
 
 bool Application::closeNonLastAsync(not_null<Window::Controller*> window) {
+	const auto news = (window->id().type == Window::SeparateType::News);
 	const auto hasOther = [&] {
 		for (const auto &[id, controller] : _windows) {
 			if (id.primary()
 				&& !_closingAsyncWindows.contains(controller.get())
 				&& controller.get() != window
-				&& controller->maybeSession()) {
+				&& (news || controller->maybeSession())) {
 				return true;
 			}
 		}
@@ -2273,6 +2343,15 @@ bool Application::readyToQuit() {
 				if (session->api().isQuitPrevent()) {
 					prevented = true;
 				}
+				if (session->api().newsInterests().isQuitPrevent()) {
+					prevented = true;
+				}
+				if (session->api().readMetrics().isQuitPrevent()) {
+					prevented = true;
+				}
+				if (session->api().feedEvents().isQuitPrevent()) {
+					prevented = true;
+				}
 				if (session->data().stories().isQuitPrevent()) {
 					prevented = true;
 				}
@@ -2395,6 +2474,8 @@ void Application::RegisterUrlScheme() {
 		.displayAppName = AppName.utf16(),
 		.displayAppDescription = AppName.utf16(),
 	});
+
+	RegisterMokaUrlScheme(arguments);
 }
 
 bool IsAppLaunched() {

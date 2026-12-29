@@ -75,4 +75,11 @@ const char *Tr(const char *russian) {
 	return (i != map.end()) ? i->second : russian;
 }
 
+QString EnglishLabel(const QString &label) {
+	const auto utf8 = label.toUtf8();
+	const auto &map = Map();
+	const auto i = map.find(std::string_view(utf8.constData(), utf8.size()));
+	return (i != map.end()) ? QString::fromUtf8(i->second) : label;
+}
+
 } // namespace Mokagram::Lang

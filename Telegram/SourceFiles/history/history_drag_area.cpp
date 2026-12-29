@@ -7,22 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/history_drag_area.h"
 
-#include "apiwrap.h"
 #include "base/event_filter.h"
-#include "boxes/sticker_set_box.h"
 #include "core/application.h"
 #include "core/local_url_handlers.h"
 #include "core/mime_type.h"
-#include "dialogs/ui/dialogs_layout.h"
 #include "history/history_widget.h"
-#include "inline_bots/inline_bot_layout_item.h"
-#include "inline_bots/inline_bot_result.h"
 #include "lang/lang_keys.h"
-#include "mainwidget.h"
 #include "mainwindow.h"
-#include "storage/localstorage.h"
 #include "storage/storage_media_prepare.h"
-#include "ui/boxes/confirm_box.h"
 #include "ui/widgets/shadow.h"
 #include "ui/cached_round_corners.h"
 #include "ui/painter.h"
@@ -632,7 +624,7 @@ void DragArea::setIcon(const style::icon *icon) {
 }
 
 void DragArea::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	const auto opacity = _a_opacity.value(_hiding ? 0. : 1.);
 	if (!_a_opacity.animating() && _hiding) {
@@ -642,7 +634,8 @@ void DragArea::paintEvent(QPaintEvent *e) {
 	const auto inner = rect() - st::dragPadding;
 
 	if (!_cache.isNull()) {
-		p.drawPixmapLeft(
+		Ui::DrawPixmapLeft(
+			p,
 			inner.x() - st::boxRoundShadow.extend.left(),
 			inner.y() - st::boxRoundShadow.extend.top(),
 			width(),
@@ -674,21 +667,18 @@ void DragArea::paintEvent(QPaintEvent *e) {
 			color);
 	}
 
-	p.setFont(st::dragFont);
-	const auto rText = QRect(
-		0,
-		textTop,
-		width(),
-		st::dragFont->height);
-	p.drawText(rText, _text, QTextOption(style::al_top));
-
-	p.setFont(st::dragSubfont);
-	const auto rSubtext = QRect(
-		0,
-		textTop + st::dragHeight - st::dragSubfont->height,
-		width(),
-		st::dragSubfont->height * 2);
-	p.drawText(rSubtext, _subtext, QTextOption(style::al_top));
+	const auto inset = st::dragPadding.left() + style::ConvertScale(12);
+	const auto available = std::max(width() - 2 * inset, 0);
+	const auto drawLabel = [&](const style::font &font, const QString &text, int y) {
+		p.setFont(font);
+		p.drawText(
+			QRect(inset, y, available, font->height),
+			font->elided(text, available),
+			QTextOption(style::al_top));
+	};
+	drawLabel(st::dragFont, _text, textTop);
+	drawLabel(st::dragSubfont, _subtext,
+		textTop + st::dragHeight - st::dragSubfont->height);
 }
 
 void DragArea::dragEnterEvent(QDragEnterEvent *e) {

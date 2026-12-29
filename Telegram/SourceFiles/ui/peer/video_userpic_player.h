@@ -32,6 +32,8 @@ public:
 		not_null<PeerData*> peer,
 		bool paused,
 		bool unmasked = false);
+	// Mokagram: square export cover without the on-screen avatar mask.
+	[[nodiscard]] QImage coverFrame(int side);
 	[[nodiscard]] bool ready() const;
 
 private:

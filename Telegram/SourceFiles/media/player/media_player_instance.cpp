@@ -19,6 +19,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/shortcuts.h"
 #include "data/data_changes.h"
 #include "data/data_document.h"
+#include "data/data_document_media.h"
 #include "data/data_file_click_handler.h"
 #include "data/data_file_origin.h"
 #include "data/data_media_types.h"
@@ -30,12 +31,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_account.h" // session->account().sessionChanges().
 #include "main/main_domain.h" // Domain::activeSessionValue.
 #include "main/main_session.h"
-#include "main/main_session_settings.h"
 #include "mainwindow.h"
 #include "media/audio/media_audio.h"
 #include "media/audio/media_audio_capture.h"
 #include "media/player/media_player_listen_tracker.h"
+#include "media/streaming/media_streaming_document.h" // Mokagram
 #include "media/streaming/media_streaming_instance.h"
+#include "media/streaming/media_streaming_loader_local.h" // Mokagram
 #include "media/streaming/media_streaming_player.h"
 #include "media/view/media_view_playback_progress.h"
 #include "storage/storage_account.h"
@@ -88,6 +90,9 @@ struct Instance::Streamed {
 		std::shared_ptr<Streaming::Document> document);
 
 	AudioMsgId id;
+	// Mokagram: hold the temporary clip until its streaming instance closes.
+	std::shared_ptr<const QString> songVideo;
+	crl::time songVideoStart = 0;
 	Streaming::Instance instance;
 	View::PlaybackProgress progress;
 	QSize videoSize;
@@ -163,6 +168,15 @@ bool IsRealPlaybackContext(not_null<const HistoryItem*> item) {
 		}
 	}
 	return result;
+}
+
+[[nodiscard]] bool IsViewOnceRound(const AudioMsgId &audioId) {
+	const auto document = audioId.audio();
+	const auto item = document->isVideoMessage()
+		? document->owner().message(audioId.contextId())
+		: nullptr;
+	const auto media = item ? item->media() : nullptr;
+	return media && media->ttlSeconds();
 }
 
 Instance::Streamed::Streamed(
@@ -368,7 +382,7 @@ void Instance::clearStreamed(not_null<Data*> data, bool savePosition) {
 		return;
 	}
 	data->streamed->clearing = true;
-	if (savePosition) {
+	if (savePosition && !data->streamed->songVideo) { // Mokagram
 		SaveLastPlaybackPosition(
 			data->current.audio(),
 			data->streamed->instance.player().prepareLegacyState());
@@ -626,6 +640,11 @@ bool Instance::moveInPlaylist(
 				return false;
 			}
 			if (const auto document = media->document()) {
+				if (document->isVideoMessage()
+					&& !document->supportsStreaming()
+					&& !document->createMediaView()->canBePlayed()) {
+					return false;
+				}
 				if (autonext) {
 					_switchToNext.fire({
 						data->current,
@@ -938,7 +957,8 @@ void Instance::play(
 		}
 		playStreamed(audioId, std::move(shared));
 	}
-	if (document->isVoiceMessage() || document->isVideoMessage()) {
+	if (document->isVoiceMessage()
+		|| (document->isVideoMessage() && !IsViewOnceRound(audioId))) {
 		document->owner().markMediaRead(document);
 	}
 	_playerStartedPlay.fire_copy({audioId.type()});
@@ -956,9 +976,59 @@ void Instance::playPause(
 	}
 }
 
+// Mokagram: switch the transport while preserving queue and media controls.
+bool Instance::switchSongVideo(
+		const AudioMsgId &id,
+		std::shared_ptr<const QString> path) {
+	const auto data = getData(AudioMsgId::Type::Song);
+	if (!data->streamed || data->streamed->clearing || !id.audio()
+		|| data->current.audio() != id.audio()
+		|| data->current.contextId() != id.contextId()
+		|| data->streamed->id.audio() != id.audio()
+		|| data->streamed->id.contextId() != id.contextId()
+		|| (!path && !data->streamed->songVideo)) {
+		return false;
+	}
+	const auto streamed = data->streamed.get();
+	const auto state = getState(data->type);
+	if (path && IsStopped(state.state)) {
+		return false;
+	}
+	crl::time position = state.frequency > 0 && state.position >= 0
+		? state.position * 1000 / state.frequency
+		: streamed->songVideoStart;
+	const auto paused = streamed->instance.paused();
+	auto shared = path
+		? std::make_shared<Streaming::Document>(Streaming::MakeFileLoader(*path))
+		: id.audio()->owner().streaming().sharedDocument(id.audio(), id.contextId());
+	if (!shared) {
+		return false;
+	}
+	position = std::max<crl::time>(position, 0);
+	if (!path && id.audio()->duration() > 0) {
+		position = std::min(position, id.audio()->duration() - 1);
+	}
+	const auto original = streamed->id;
+	playStreamed(original, std::move(shared), position, paused, std::move(path));
+	return true;
+}
+
+Streaming::Instance *Instance::songVideo(const AudioMsgId &id) const {
+	const auto data = getData(AudioMsgId::Type::Song);
+	const auto streamed = data->streamed.get();
+	return (streamed && streamed->songVideo
+		&& streamed->id.audio() == id.audio()
+		&& streamed->id.contextId() == id.contextId())
+		? &streamed->instance
+		: nullptr;
+}
+
 void Instance::playStreamed(
 		const AudioMsgId &audioId,
-		std::shared_ptr<Streaming::Document> shared) {
+		std::shared_ptr<Streaming::Document> shared,
+		crl::time position,
+		bool paused,
+		std::shared_ptr<const QString> songVideo) {
 	Expects(audioId.audio() != nullptr);
 
 	const auto data = getData(audioId.type());
@@ -968,6 +1038,9 @@ void Instance::playStreamed(
 	data->streamed = std::make_unique<Streamed>(
 		audioId,
 		std::move(shared));
+	// Mokagram: preserve the selected media mode through seeks.
+	data->streamed->songVideo = std::move(songVideo);
+	data->streamed->songVideoStart = position;
 	data->streamed->instance.lockPlayer();
 
 	data->streamed->instance.player().updates(
@@ -977,7 +1050,10 @@ void Instance::playStreamed(
 		handleStreamingError(data, std::move(error));
 	}, data->streamed->lifetime);
 
-	data->streamed->instance.play(streamingOptions(audioId));
+	data->streamed->instance.play(streamingOptions(audioId, position));
+	if (paused) { // Mokagram
+		data->streamed->instance.pause();
+	}
 
 	emitUpdate(audioId.type());
 }
@@ -987,7 +1063,7 @@ Streaming::PlaybackOptions Instance::streamingOptions(
 		crl::time position) {
 	const auto document = audioId.audio();
 	auto result = Streaming::PlaybackOptions();
-	result.mode = (document && document->isVideoMessage())
+	result.mode = (songVideo(audioId) || (document && document->isVideoMessage())) // Mokagram
 		? Streaming::Mode::Both
 		: Streaming::Mode::Audio;
 	result.speed = LookupPlaybackSpeed(audioId);
@@ -1434,12 +1510,24 @@ TrackState Instance::getState(AudioMsgId::Type type) const {
 	return TrackState();
 }
 
+bool Instance::isPlaying(AudioMsgId::Type type) const {
+	if (const auto data = getData(type)) {
+		if (const auto streamed = data->streamed.get()) {
+			const auto &player = streamed->instance.player();
+			return player.playing() && !player.buffering();
+		}
+	}
+	return false;
+}
+
 Streaming::Instance *Instance::roundVideoStreamed(HistoryItem *item) const {
 	if (!item) {
 		return nullptr;
 	} else if (const auto data = getData(AudioMsgId::Type::Voice)) {
 		if (const auto streamed = data->streamed.get()) {
-			if (streamed->id.contextId() == item->fullId()) {
+			if (streamed->id.contextId() == item->fullId()
+				&& (&streamed->id.audio()->session()
+					== &item->history()->session())) {
 				const auto player = &streamed->instance.player();
 				if (player->ready() && !player->videoSize().isEmpty()) {
 					return &streamed->instance;
@@ -1592,12 +1680,17 @@ void Instance::handleStreamingUpdate(
 	}, [&](PreloadedVideo) {
 		//emitUpdate(data->type, [](AudioMsgId) { return true; });
 	}, [&](UpdateVideo) {
+		if (IsViewOnceRound(data->streamed->id)) {
+			const auto document = data->streamed->id.audio();
+			document->owner().markMediaRead(document);
+		}
 		emitUpdate(data->type);
 	}, [&](PreloadedAudio) {
 		//emitUpdate(data->type, [](AudioMsgId) { return true; });
 	}, [&](UpdateAudio) {
 		emitUpdate(data->type);
-	}, [](WaitingForData) {
+	}, [&](WaitingForData) {
+		emitUpdate(data->type);
 	}, [](SpeedEstimate) {
 	}, [](MutedByOther) {
 	}, [&](Finished) {
@@ -1634,9 +1727,19 @@ void Instance::handleStreamingError(
 		Streaming::Error &&error) {
 	Expects(data->streamed != nullptr);
 
+	// Mokagram: reopen the original audio if the clip cannot be decoded.
+	if (data->streamed->songVideo) {
+		const auto id = data->current;
+		if (switchSongVideo(id, {})) {
+			return;
+		}
+		clearStreamed(data, false);
+		return;
+	}
 	const auto document = data->streamed->id.audio();
 	const auto contextId = data->streamed->id.contextId();
-	if (error == Streaming::Error::NotStreamable) {
+	if (error == Streaming::Error::NotStreamable
+		&& !document->isVideoMessage()) {
 		DocumentSaveClickHandler::SaveAndTrack(
 			contextId,
 			document);

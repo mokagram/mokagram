@@ -140,12 +140,6 @@
 - `Telegram/SourceFiles/mokagram/effects/mokagram_effects.cpp` (1007 строк); типы: `DeleteStyle`, `TypingStyle`, `Tile`, `Smoke`, `Burst`, `Spark`
 - `Telegram/SourceFiles/mokagram/effects/mokagram_effects.h` (36 строк); типы: `QWidget`, `QPainter`, `InputField`
 
-### feed
-
-- `Telegram/SourceFiles/mokagram/feed/mokagram_feed.cpp` (1829 строк); типы: `Category`, `Post`, `Source`, `FeedSnapshot`, `FeedMemento`, `ReactionControl`
-- `Telegram/SourceFiles/mokagram/feed/mokagram_feed.h` (11 строк); типы: `SessionController`
-- `Telegram/SourceFiles/mokagram/feed/mokagram_feed.style` (166 строк)
-
 ### forward
 
 - `Telegram/SourceFiles/mokagram/forward/mokagram_copy_forward.cpp` (402 строк); типы: `Kind`, `Prepared`, `Job`

@@ -8,11 +8,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #ifdef Q_OS_MAC
 #include "mokagram/music/mokagram_island_mac.h"
 #endif
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+#include "mokagram/music/rust_island_view.h"
+#endif
 #include "mokagram/effects/mokagram_black_hole.h"
 
 #include "mokagram/music/mokagram_island_glyphs.h"
 #include "mokagram/music/mokagram_music_library.h"
 #include "mokagram/music/mokagram_music_ui.h"
+#include "mokagram/music/mokagram_player_text.h"
 #include "mokagram/music/mokagram_soundcloud.h"
 #include "mokagram/lang/mokagram_lang.h"
 #include "mokagram/settings/mokagram_settings.h"
@@ -24,6 +28,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_file_origin.h"
 #include "data/data_session.h"
 #include "main/main_session.h"
+#include "mainwidget.h"
 #include "window/window_session_controller.h"
 #include "window/window_adaptive.h"
 #include "core/application.h"
@@ -50,6 +55,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QScreen>
 #endif
 #include <QtSvg/QSvgRenderer>
+#include <cmath>
 
 namespace Mokagram::Music {
 namespace {
@@ -91,6 +97,11 @@ constexpr auto kCompactHeight = 32;
 constexpr auto kCompactHeight = 37;
 #endif
 constexpr auto kCompactMinWidth = 150;
+#ifdef Q_OS_MAC
+constexpr auto kCompactContentMinWidth = kCompactMinWidth;
+#else
+constexpr auto kCompactContentMinWidth = 68;
+#endif
 constexpr auto kCompactMaxWidth = 260;
 constexpr auto kCompactPadding = 7;
 constexpr auto kCompactCover = 24;
@@ -114,8 +125,8 @@ constexpr auto kTransportY = 130;
 constexpr auto kSmall = 22;
 constexpr auto kSmallGap = 14;
 constexpr auto kVolumeY = 172;
-constexpr auto kBars = 5;
-constexpr auto kBarWidth = 3;
+constexpr auto kBars = Media::Player::TrackState::kVisualizerBands;
+constexpr auto kBarWidth = 2;
 constexpr auto kBarGap = 2;
 
 const auto kLiked = QColor(0xFF, 0x3B, 0x5C);
@@ -129,6 +140,7 @@ const auto kMuted = QColor(0x8e, 0x8e, 0x93);
 	return a + (b - a) * t;
 }
 
+#ifndef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
 [[nodiscard]] QRectF Lerp(const QRectF &a, const QRectF &b, double t) {
 	return QRectF(
 		Lerp(a.x(), b.x(), t),
@@ -136,10 +148,79 @@ const auto kMuted = QColor(0x8e, 0x8e, 0x93);
 		Lerp(a.width(), b.width(), t),
 		Lerp(a.height(), b.height(), t));
 }
+#endif
 
 [[nodiscard]] int BarsWidth() {
 	return S(kBars * kBarWidth + (kBars - 1) * kBarGap);
 }
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+[[nodiscard]] const RustIslandView::Metrics &IslandViewMetrics() {
+	static auto scale = 0;
+	static auto metrics = RustIslandView::Metrics{};
+	const auto currentScale = style::Scale();
+	if (scale != currentScale) {
+		const auto s = [=](int value) { return style::ConvertScale(value, currentScale); };
+		metrics = {
+			.compactHeight = s(kCompactHeight),
+			.expandedHeight = s(kExpandedHeight),
+			.notchInset = s(37),
+			.notchTop = s(1),
+			.floatingExtra = s(21),
+			.padding = s(kPadding),
+			.compactCover = s(kCompactCover),
+			.compactCoverInset = s(kCompactPadding),
+			.desktopCover = s(23),
+			.desktopCoverInset = s(13),
+			.fullCover = s(kCover),
+			.barsWidth = BarsWidth(),
+			.compactBarsInset = s(kCompactPadding + 4),
+			.desktopBarsInset = s(15),
+			.barsHeight = s(16),
+			.desktopBarsLow = s(18),
+			.desktopBarsHigh = s(23),
+			.titleInset = s(kCompactPadding + kCompactCover + 10),
+			.titleGap = s(10),
+			.infoHeight = s(kPadding + kCover + 8),
+			.detailsWidth = s(kCompactContentMinWidth - kCompactHeight),
+			.progressY = s(kProgressY),
+			.desktopProgressHeight = s(7),
+			.trackHeight = s(6),
+			.halfTrackHeight = s(3),
+			.volumeY = s(kVolumeY),
+			.volumeInset = s(kPadding + 20 + 10),
+			.volumeTrailing = s(kSmall / 2 + kSmallGap + 20 + 10),
+			.transportY = s(kTransportY),
+			.transportFar = s(132),
+			.transportNear = s(66),
+			.small = s(kSmall),
+			.smallSlot = s(kSmall + kSmallGap),
+			.smallGap = s(kSmallGap),
+			.heartTop = s(kPadding + kCover / 2),
+			.desktopControlInset = s(kPadding + 24),
+			.speakerInset = s(kPadding + 10),
+			.largeHit = s(24),
+			.smallHit = s(16),
+			.trackHitY = s(10),
+			.volumeHitX = s(4),
+		};
+		scale = currentScale;
+	}
+	return metrics;
+}
+
+[[nodiscard]] RustIslandView::Rect IslandViewRect(const QRectF &rect) {
+	return { rect.x(), rect.y(), rect.width(), rect.height() };
+}
+
+[[nodiscard]] QRectF IslandViewRect(const RustIslandView::Rect &rect) {
+	return { rect.x, rect.y, rect.width, rect.height };
+}
+
+[[nodiscard]] QPointF IslandViewPoint(RustIslandView::Point point) {
+	return { point.x, point.y };
+}
+#endif
 
 class Spring final {
 public:
@@ -268,6 +349,43 @@ void PaintGlyphScaled(
 	p.restore();
 }
 
+#ifndef Q_OS_MAC
+struct IslandHeaderSpace {
+	QPointer<Ui::RpWidget> header;
+	QRect rect;
+};
+
+using IslandHeaderSpaces = std::vector<IslandHeaderSpace>;
+constexpr auto kIslandHeaderSpaces = "mokaIslandHeaderSpaces";
+
+QRect FindIslandHeaderSpace(QWidget *parent, QRect anchor) {
+	const auto spaces = static_cast<IslandHeaderSpaces*>(
+		parent->property(kIslandHeaderSpaces).value<void*>());
+	if (!spaces) {
+		return {};
+	}
+	auto best = QRect();
+	auto distance = std::numeric_limits<int>::max();
+	for (const auto &space : *spaces) {
+		const auto header = space.header.data();
+		if (!header || !header->isVisible()) {
+			continue;
+		}
+		const auto origin = header->mapTo(parent, QPoint());
+		if (std::abs(origin.x() - anchor.x()) > S(12)
+			|| header->width() < anchor.width() / 2) {
+			continue;
+		}
+		const auto offset = std::abs(origin.y() - anchor.y());
+		if (offset <= distance) {
+			distance = offset;
+			best = space.rect.translated(origin);
+		}
+	}
+	return best;
+}
+#endif
+
 class Island final : public Ui::RpWidget {
 public:
 	Island(
@@ -280,6 +398,8 @@ public:
 	[[nodiscard]] std::optional<IslandShot> shot();
 
 protected:
+	void showEvent(QShowEvent *e) override;
+	void hideEvent(QHideEvent *e) override;
 	void paintEvent(QPaintEvent *e) override;
 	void enterEventHook(QEnterEvent *e) override;
 	void leaveEventHook(QEvent *e) override;
@@ -290,6 +410,9 @@ protected:
 	void contextMenuEvent(QContextMenuEvent *e) override;
 
 private:
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	using Part = RustIslandView::Part;
+#else
 	enum class Part {
 		None,
 		Body,
@@ -307,6 +430,7 @@ private:
 		Lyrics,
 		Queue,
 	};
+#endif
 
 	[[nodiscard]] bool cursorNear() const;
 #ifdef Q_OS_MAC
@@ -335,14 +459,18 @@ private:
 	[[nodiscard]] bool areaVisible() const;
 	[[nodiscard]] int expandedWidth() const;
 	[[nodiscard]] int compactWidth() const;
+	[[nodiscard]] bool canExpandInPlace() const;
 	[[nodiscard]] double expanded() const;
 	[[nodiscard]] QRectF shapeRect() const;
-	[[nodiscard]] QPainterPath shapePath() const;
+	[[nodiscard]] QPainterPath shapePath(const QRectF &rect) const;
+#ifndef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
 	[[nodiscard]] QRectF frameRect(int width) const;
+#endif
 	[[nodiscard]] QRectF compactFrame() const;
 	[[nodiscard]] QRectF fullFrame() const;
 	[[nodiscard]] QRectF coverRect() const;
 	[[nodiscard]] QRectF barsRect() const;
+	[[nodiscard]] int progressTimeWidth() const;
 	[[nodiscard]] QRectF progressRect() const;
 	[[nodiscard]] QRectF volumeRect() const;
 	[[nodiscard]] QPointF center(Part part) const;
@@ -350,10 +478,12 @@ private:
 	[[nodiscard]] static double RatioIn(const QRectF &rect, QPoint point);
 	void paintCover(QPainter &p);
 	void paintBars(QPainter &p);
+#ifndef Q_OS_MAC
 	void paintCompactTitle(QPainter &p);
+#endif
 	void paintHeart(QPainter &p);
 	void paintExpanded(QPainter &p);
-	void paintTrack(QPainter &p, const QRectF &rect, double ratio);
+	void paintTrack(QPainter &p, const QRectF &rect, double ratio, Part part);
 	void paintPressed(QPainter &p, Part part, int radius);
 	void paintToggle(QPainter &p, Part part, Glyph glyph, bool active, bool enabled);
 	void paintPlay(QPainter &p);
@@ -369,6 +499,13 @@ private:
 	base::Timer _barsTimer;
 	base::Timer _proximityTimer;
 	QRect _desktopArea;
+#else
+	base::Timer _titleTimer;
+	QRect _titleRect;
+	QString _scrollingTitle;
+	crl::time _titleStarted = 0;
+	PlayerText::MovingTitlePath _titlePath;
+	QRect _headerSpace;
 #endif
 	base::unique_qptr<Ui::PopupMenu> _menu;
 	std::shared_ptr<Data::DocumentMedia> _media;
@@ -384,8 +521,11 @@ private:
 	Spring _alpha;
 	Spring _level;
 	std::array<Spring, kBars> _audioLevels;
+	rpl::lifetime _songVisualizer;
 	Spring _coverScale;
 	crl::time _lastFrame = 0;
+	crl::time _inkTick = 0;
+	double _inkPhase = 0.;
 	bool _shown = false;
 	bool _wantExpanded = false;
 	Part _dragging = Part::None;
@@ -471,6 +611,17 @@ Island::Island(
 		if (_shown && isVisible()) {
 			startFrames();
 		}
+	}, lifetime());
+#else
+	_titleTimer.setCallback([this] {
+		if (!_shown || !isVisible() || expanded() >= .2) {
+			_titleTimer.cancel();
+			return;
+		}
+		update(_titleRect);
+	});
+	PowerSaving::Changes() | rpl::on_next([this] {
+		update(_titleRect);
 	}, lifetime());
 #endif
 	setMouseTracking(true);
@@ -578,22 +729,38 @@ int Island::compactWidth() const {
 #ifdef Q_OS_MAC
 	return std::max(S(kCompactMinWidth), _notchSize.width() + S(86));
 #else
-	// Mokagram: keep the chat header clear in narrow windows.
-	if (!isWindow() && _anchor->width() < S(600)) {
-		return S(kCompactHeight);
-	}
 	const auto font = style::font(S(13), style::FontFlag::Bold, 0);
 	const auto chrome = S(kCompactPadding + kCompactCover + 10)
 		+ S(10) + BarsWidth() + S(kCompactPadding + 4);
 	const auto wanted = chrome + font->width(_title);
 	return std::min(
 		std::clamp(wanted, S(kCompactMinWidth), S(kCompactMaxWidth)),
-		expandedWidth());
+		_headerSpace.width());
+#endif
+}
+
+bool Island::canExpandInPlace() const {
+#ifdef Q_OS_MAC
+	return true;
+#else
+	return _headerSpace.width() >= expandedWidth();
 #endif
 }
 
 double Island::expanded() const {
 	return std::clamp(_expanded.value(), 0., 1.);
+}
+
+void Island::showEvent(QShowEvent *e) {
+	if (!_songVisualizer) {
+		_songVisualizer = Media::Audio::SubscribeToSongVisualizer();
+	}
+	RpWidget::showEvent(e);
+}
+
+void Island::hideEvent(QHideEvent *e) {
+	_songVisualizer.destroy();
+	RpWidget::hideEvent(e);
 }
 
 void Island::appear() {
@@ -633,7 +800,8 @@ void Island::dismiss() {
 
 void Island::expand(bool expanded) {
 	_hoverTimer.cancel();
-	if (!_shown || _wantExpanded == expanded) {
+	if (!_shown || _wantExpanded == expanded
+		|| (expanded && !canExpandInPlace())) {
 		return;
 	}
 	_wantExpanded = expanded;
@@ -689,6 +857,14 @@ void Island::refreshState(const Media::Player::TrackState &state) {
 	}
 	const auto playing = Media::Player::ShowPauseIcon(state.state);
 	const auto playingChanged = !_playingKnown || _playing != playing;
+	// Advance only on playback notifications. Seeking never jumps the light.
+	const auto animateInk = playing && isVisible()
+		&& !anim::Disabled() && !PowerSaving::On(PowerSaving::kAnimations);
+	const auto now = crl::now();
+	if (animateInk && _inkTick && !playingChanged) {
+		_inkPhase += std::min<crl::time>(now - _inkTick, 150) * 0.001;
+	}
+	_inkTick = animateInk ? now : 0;
 	if (playingChanged) {
 		const auto animated = _playingKnown && isVisible();
 		_playingKnown = true;
@@ -705,7 +881,8 @@ void Island::refreshState(const Media::Player::TrackState &state) {
 	for (auto i = 0; i != kBars; ++i) {
 		_audioLevels[i].to(
 			_playing ? state.visualizerLevels[i] : 0.,
-			Motion{ 0.22, 0.9 });
+			// Mokagram: display smoothing complements the PCM envelope.
+			Motion{ 0.085, 0.92 });
 	}
 	startFrames();
 	if (playingChanged) {
@@ -755,6 +932,9 @@ void Island::updatePlayback() {
 			progress.bottom(), double(timeTop + font->height));
 		dirty += QRectF(f.x(), top, f.width(), bottom - top)
 			.toAlignedRect().adjusted(-2, -2, 2, 2);
+		if (_inkTick) {
+			dirty += volumeRect().toAlignedRect();
+		}
 	}
 	update(dirty);
 }
@@ -833,9 +1013,25 @@ void Island::relayout() {
 	_shapeTop = area.y() + (_notchSize.isEmpty() ? S(8) : 0);
 #else
 	const auto area = _anchor->geometry();
-	_shapeTop = area.y() + (st::topBarHeight - S(kCompactHeight)) / 2;
+	_headerSpace = FindIslandHeaderSpace(parentWidget(), area);
+	if (_headerSpace.width() < S(kCompactContentMinWidth)) {
+		hide();
+		return;
+	}
+	_shapeTop = _headerSpace.y()
+		+ (_headerSpace.height() - S(kCompactHeight)) / 2;
 #endif
 	_centerX = area.x() + area.width() / 2.;
+#ifndef Q_OS_MAC
+	if (_wantExpanded && !canExpandInPlace()) {
+		expand(false);
+	}
+	const auto half = (canExpandInPlace() ? expandedWidth() : compactWidth()) / 2.;
+	_centerX = std::clamp(
+		_centerX,
+		_headerSpace.x() + half,
+		_headerSpace.x() + _headerSpace.width() - half);
+#endif
 	const auto target = _wantExpanded ? expandedWidth() : compactWidth();
 	if (_shown && _width.target() != target) {
 		_width.to(target, kResize);
@@ -857,13 +1053,32 @@ void Island::relayout() {
 void Island::applyGeometry() {
 	// Keep the native tracking area stable while the shape expands or collapses.
 	const auto stableCanvas = isWindow() || _moving;
-	const auto shape = stableCanvas
+	auto shape = stableCanvas
 		? double(expandedWidth() + S(96))
 		: _width.value();
+#ifndef Q_OS_MAC
+	if (_headerSpace.isEmpty()) {
+		return;
+	}
+	const auto available = double(_headerSpace.width());
+	const auto limit = 2. * std::min(
+		_centerX - _headerSpace.x(),
+		_headerSpace.x() + available - _centerX);
+	if (_width.value() > limit) {
+		_width.jump(std::min(_width.target(), limit));
+	}
+	shape = std::min(stableCanvas ? shape : _width.value(), available);
+#endif
 	const auto height = stableCanvas
 		? double(S(kExpandedHeight + 24) + _notchSize.height())
 		: _height.value();
-	const auto left = _centerX - shape / 2.;
+	auto left = _centerX - shape / 2.;
+#ifndef Q_OS_MAC
+	left = std::clamp(
+		left,
+		double(_headerSpace.x()),
+		_headerSpace.x() + available - shape);
+#endif
 	const auto x = int(std::floor(left));
 	const auto right = int(std::ceil(left + shape));
 	_shapeLeft = _centerX - _width.value() / 2. - x;
@@ -892,13 +1107,21 @@ std::optional<IslandShot> Island::shot() {
 }
 
 QRectF Island::shapeRect() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	return IslandViewRect(RustIslandView::mokagram_island_view_shape(
+		IslandViewMetrics(),
+		{ _shapeLeft, 0., _width.value(), _height.value() },
+		isWindow(),
+		_notchSize.isEmpty() ? 0 : _notchSize.height(),
+		expanded()));
+#else
 	const auto extra = _notchSize.isEmpty() ? (isWindow() ? S(21) * expanded() : 0.)
 		: _notchSize.height() - S(kCompactHeight) * (1. - expanded());
 	return QRectF(_shapeLeft, 0., _width.value(), _height.value() + extra);
+#endif
 }
 
-QPainterPath Island::shapePath() const {
-	const auto rect = shapeRect();
+QPainterPath Island::shapePath(const QRectF &rect) const {
 	const auto radius = std::clamp(_radius.value(), 0., rect.height() / 2.);
 	auto path = QPainterPath();
 	if (_notchSize.isEmpty()) {
@@ -927,28 +1150,59 @@ QPainterPath Island::shapePath() const {
 	return path;
 }
 
+#ifndef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
 QRectF Island::frameRect(int width) const {
 	const auto left = std::round(_centerX - width / 2.) - _originX;
 	return QRectF(left, 0., width, S(kExpandedHeight));
 }
+#endif
 
 QRectF Island::compactFrame() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	return IslandViewRect(RustIslandView::mokagram_island_view_frame(
+		IslandViewMetrics(),
+		_centerX,
+		_originX,
+		compactWidth(),
+		_notchSize.isEmpty() ? 0 : _notchSize.height(),
+		true));
+#else
 	auto result = frameRect(compactWidth());
 	result.setHeight(_notchSize.isEmpty() ? S(kCompactHeight) : _notchSize.height());
 	return result;
+#endif
 }
 
 QRectF Island::fullFrame() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	return IslandViewRect(RustIslandView::mokagram_island_view_frame(
+		IslandViewMetrics(),
+		_centerX,
+		_originX,
+		expandedWidth(),
+		_notchSize.isEmpty() ? 0 : _notchSize.height(),
+		false));
+#else
 	auto result = frameRect(expandedWidth());
 	if (!_notchSize.isEmpty()) {
 		result.adjust(S(37), _notchSize.height() / 2. + S(1), -S(37), 0);
 	}
 	return result;
+#endif
 }
 
 QRectF Island::coverRect() const {
 	const auto c = compactFrame();
 	const auto f = fullFrame();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	return IslandViewRect(RustIslandView::mokagram_island_view_header_rect(
+		IslandViewMetrics(),
+		IslandViewRect(c),
+		IslandViewRect(f),
+		isWindow(),
+		expanded(),
+		RustIslandView::HeaderRect::Cover));
+#else
 	const auto small = isWindow() ? S(23) : S(kCompactCover);
 	const auto compact = QRectF(
 		c.x() + (isWindow() ? S(13) : S(kCompactPadding)),
@@ -961,11 +1215,21 @@ QRectF Island::coverRect() const {
 		S(kCover),
 		S(kCover));
 	return Lerp(compact, full, expanded());
+#endif
 }
 
 QRectF Island::barsRect() const {
 	const auto c = compactFrame();
 	const auto f = fullFrame();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	return IslandViewRect(RustIslandView::mokagram_island_view_header_rect(
+		IslandViewMetrics(),
+		IslandViewRect(c),
+		IslandViewRect(f),
+		isWindow(),
+		expanded(),
+		RustIslandView::HeaderRect::Bars));
+#else
 	const auto width = BarsWidth();
 	const auto height = isWindow() ? Lerp(S(18), S(23), expanded()) : S(16);
 	const auto compact = QRectF(
@@ -979,12 +1243,25 @@ QRectF Island::barsRect() const {
 		width,
 		height);
 	return Lerp(compact, full, expanded());
+#endif
+}
+
+int Island::progressTimeWidth() const {
+	const auto font = style::font(S(isWindow() ? 10 : 12), 0, 0);
+	return font->width(u"-00:00"_q) + S(8);
 }
 
 QRectF Island::progressRect() const {
 	const auto f = fullFrame();
-	const auto font = style::font(S(isWindow() ? 10 : 12), 0, 0);
-	const auto time = font->width(u"-00:00"_q) + S(8);
+	const auto time = progressTimeWidth();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	return IslandViewRect(RustIslandView::mokagram_island_view_track_rect(
+		IslandViewMetrics(),
+		IslandViewRect(f),
+		isWindow(),
+		RustIslandView::Track::Progress,
+		time));
+#else
 	const auto left = f.x() + S(kPadding) + time;
 	const auto right = f.x() + f.width() - S(kPadding) - time;
 	return QRectF(
@@ -992,10 +1269,19 @@ QRectF Island::progressRect() const {
 		f.y() + S(kProgressY) - (isWindow() ? S(7) / 2. : S(3)),
 		std::max(right - left, 0.),
 		S(isWindow() ? 7 : 6));
+#endif
 }
 
 QRectF Island::volumeRect() const {
 	const auto f = fullFrame();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	return IslandViewRect(RustIslandView::mokagram_island_view_track_rect(
+		IslandViewMetrics(),
+		IslandViewRect(f),
+		isWindow(),
+		RustIslandView::Track::Volume,
+		0));
+#else
 	const auto left = f.x() + S(kPadding + 20 + 10);
 	const auto right = center(Part::Filter).x()
 		- S(kSmall / 2 + kSmallGap + 20 + 10);
@@ -1004,10 +1290,18 @@ QRectF Island::volumeRect() const {
 		f.y() + S(kVolumeY) - S(3),
 		std::max(right - left, 0.),
 		S(6));
+#endif
 }
 
 QPointF Island::center(Part part) const {
 	const auto f = fullFrame();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	return IslandViewPoint(RustIslandView::mokagram_island_view_center(
+		IslandViewMetrics(),
+		IslandViewRect(f),
+		isWindow(),
+		part));
+#else
 	const auto middle = f.x() + f.width() / 2.;
 	const auto right = f.x() + f.width() - S(kPadding) - S(kSmall) / 2.;
 	const auto slot = S(kSmall + kSmallGap);
@@ -1035,12 +1329,29 @@ QPointF Island::center(Part part) const {
 	case Part::Queue: return { right, volume };
 	default: return { middle, transport };
 	}
+#endif
 }
 
 Island::Part Island::partAt(QPoint point) const {
 	const auto shape = shapeRect();
-	const auto path = shapePath();
-	if (!path.contains(QPointF(point))) {
+	const auto inside = shapePath(shape).contains(QPointF(point));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	return RustIslandView::mokagram_island_view_hit(
+		IslandViewMetrics(),
+		IslandViewRect(shape),
+		{ double(point.x()), double(point.y()) },
+		inside,
+		isWindow(),
+		expanded(),
+		{ this,
+			[](const void *context) {
+				return IslandViewRect(static_cast<const Island*>(context)->fullFrame());
+			},
+			[](const void *context) {
+				return static_cast<const Island*>(context)->progressTimeWidth();
+			} });
+#else
+	if (!inside) {
 		return Part::None;
 	} else if (expanded() < 0.6) {
 		return Part::Body;
@@ -1081,12 +1392,17 @@ Island::Part Island::partAt(QPoint point) const {
 		shape.width(),
 		S(kPadding + kCover + 8));
 	return info.contains(QPointF(point)) ? Part::Cover : Part::Body;
+#endif
 }
 
 double Island::RatioIn(const QRectF &rect, QPoint point) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	return RustIslandView::mokagram_island_view_ratio(IslandViewRect(rect), point.x());
+#else
 	return rect.width() > 0.
 		? std::clamp((point.x() - rect.x()) / rect.width(), 0., 1.)
 		: 0.;
+#endif
 }
 
 void Island::setVolume(double volume, bool finished) {
@@ -1142,12 +1458,68 @@ void Island::paintEvent(QPaintEvent *e) {
 	auto hq = PainterHighQualityEnabler(p);
 	p.setOpacity(alpha);
 	const auto shape = shapeRect();
-	const auto path = shapePath();
+	const auto path = shapePath(shape);
 	p.fillPath(path, QColor(0, 0, 0));
 	if (isWindow()) {
 		p.strokePath(path, QPen(QColor(255, 255, 255, 51), S(1)));
 	}
 	p.setClipPath(path);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	using namespace RustIslandView;
+	struct Scene {
+		Island *island;
+		QPainter &painter;
+		const QPaintEvent *event;
+	};
+	const auto context = Scene{ this, p, e };
+	mokagram_island_view_paint(
+		IslandViewMetrics(),
+		alpha,
+		shape.width(),
+		expanded(),
+#ifdef Q_OS_MAC
+		false,
+#else
+		true,
+#endif
+		{ &context, [](const void *opaque, Damage damage) {
+			const auto &scene = *static_cast<const Scene*>(opaque);
+			const auto island = scene.island;
+			if (damage == Damage::Cover) {
+				return !island->_coverScale.settled()
+					|| scene.event->region().intersects(
+						island->coverRect().toAlignedRect().adjusted(-2, -2, 2, 2));
+			}
+			return island->geometrySettled() && island->_coverScale.settled()
+				&& island->barsUpdateRect().contains(scene.event->region().boundingRect());
+		}, [](const void *opaque, PaintPass pass, double opacity) {
+			const auto &scene = *static_cast<const Scene*>(opaque);
+			const auto island = scene.island;
+			auto &p = scene.painter;
+			switch (pass) {
+			case PaintPass::Cover:
+				island->paintCover(p);
+				break;
+			case PaintPass::Bars:
+				p.setOpacity(opacity);
+				island->paintBars(p);
+				break;
+			case PaintPass::Heart:
+				island->paintHeart(p);
+				break;
+			case PaintPass::CompactTitle:
+#ifndef Q_OS_MAC
+				p.setOpacity(opacity);
+				island->paintCompactTitle(p);
+#endif
+				break;
+			case PaintPass::Expanded:
+				p.setOpacity(opacity);
+				island->paintExpanded(p);
+				break;
+			}
+		} });
+#else
 	if (!_coverScale.settled()
 		|| e->region().intersects(coverRect().toAlignedRect().adjusted(-2, -2, 2, 2))) {
 		paintCover(p);
@@ -1155,7 +1527,7 @@ void Island::paintEvent(QPaintEvent *e) {
 	// Mokagram: fade header details as the island shrinks to its cover.
 	const auto details = std::clamp(
 		(shape.width() - S(kCompactHeight))
-			/ double(S(kCompactMinWidth - kCompactHeight)),
+		/ double(S(kCompactContentMinWidth - kCompactHeight)),
 		0.,
 		1.);
 	p.setOpacity(alpha * details);
@@ -1167,16 +1539,19 @@ void Island::paintEvent(QPaintEvent *e) {
 	}
 	paintHeart(p);
 	const auto progress = expanded();
+#ifndef Q_OS_MAC
 	const auto compact = 1. - std::clamp(progress / 0.2, 0., 1.);
 	if (compact > 0.) {
 		p.setOpacity(alpha * details * compact);
 		paintCompactTitle(p);
 	}
+#endif
 	const auto content = std::clamp((progress - 0.2) / 0.6, 0., 1.);
 	if (content > 0.) {
 		p.setOpacity(alpha * content);
 		paintExpanded(p);
 	}
+#endif
 }
 
 void Island::paintCover(QPainter &p) {
@@ -1242,19 +1617,53 @@ void Island::paintCover(QPainter &p) {
 	p.restore();
 }
 
-void Island::paintBars(QPainter &p) {
-	const auto rect = barsRect();
+// Keep the title steady while the playback controls move.
+[[nodiscard]] QBrush TitleInk(QRectF rect) {
 	const auto accent = CurrentCoverAccent();
 	const auto color = accent.isValid() ? accent : QColor(Qt::white);
-	const auto bar = S(kBarWidth);
-	const auto gap = S(kBarGap);
+	const auto white = QColor(Qt::white);
+	auto gradient = QLinearGradient(rect.topLeft(), rect.bottomRight());
+	gradient.setColorAt(0., anim::color(color, white, .98));
+	gradient.setColorAt(.55, anim::color(color, white, .84));
+	gradient.setColorAt(1., anim::color(color, white, .67));
+	return QBrush(gradient);
+}
+
+[[nodiscard]] QBrush PlaybackInk(QRectF rect, QColor base, double phase) {
+	// Two independent waves move the highlight and shift the edge tones.
+	const auto sweep = std::sin(phase * 1.37);
+	const auto drift = std::sin(phase * .81 + .9);
+	const auto peak = .5 + .29 * sweep + .07 * drift;
+	const auto tone = [&](double shift, double light) {
+		const auto hue = base.hslHueF();
+		const auto tint = QColor::fromHslF(
+			(hue < 0.) ? 0. : std::fmod(1. + hue + shift, 1.),
+			base.hslSaturationF(),
+			light,
+			base.alphaF());
+		return tint;
+	};
+	auto gradient = QLinearGradient(rect.topLeft(), rect.bottomRight());
+	gradient.setColorAt(0., tone(-.065, .66 + .09 * drift));
+	gradient.setColorAt(peak - .13, tone(-.025, .78));
+	gradient.setColorAt(peak, tone(.015, .96));
+	gradient.setColorAt(peak + .13, tone(.045, .79));
+	gradient.setColorAt(1., tone(.085, .66 - .09 * drift));
+	return QBrush(gradient);
+}
+
+void Island::paintBars(QPainter &p) {
+	const auto rect = barsRect();
+	const auto bar = rect.width() * kBarWidth
+		/ (kBars * kBarWidth + (kBars - 1) * kBarGap);
+	const auto step = (rect.width() - bar) / (kBars - 1);
 	p.setPen(Qt::NoPen);
-	p.setBrush(color);
+	p.setBrush(PlaybackInk(rect, TrackColor(), _inkPhase + 1.2));
 	for (auto i = 0; i != kBars; ++i) {
 		const auto level = std::clamp(_audioLevels[i].value(), 0., 1.);
 		const auto value = Lerp(0.16, 1., level);
 		const auto height = std::max(rect.height() * value, double(bar));
-		const auto x = rect.x() + i * (bar + gap);
+		const auto x = rect.x() + i * step;
 		const auto y = rect.y() + (rect.height() - height) / 2.;
 		p.drawRoundedRect(QRectF(x, y, bar, height), bar / 2., bar / 2.);
 	}
@@ -1262,15 +1671,26 @@ void Island::paintBars(QPainter &p) {
 
 void Island::paintHeart(QPainter &p) {
 	const auto e = expanded();
+#ifndef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
 	if (e <= 0.) {
 		return;
 	}
+#endif
 	const auto c = compactFrame();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	const auto to = center(Part::Heart);
+	const auto at = IslandViewPoint(RustIslandView::mokagram_island_view_heart(
+		IslandViewMetrics(),
+		IslandViewRect(c),
+		{ to.x(), to.y() },
+		e));
+#else
 	const auto from = QPointF(
 		c.x() + c.width() - S(kCompactPadding + 4) - BarsWidth() / 2.,
 		c.y() + c.height() / 2.);
 	const auto to = center(Part::Heart);
 	const auto at = QPointF(Lerp(from.x(), to.x(), e), Lerp(from.y(), to.y(), e));
+#endif
 	const auto track = CurrentQueueTrack();
 	const auto liked = !track.id.isEmpty() && IsLiked(track.id);
 	const auto opacity = p.opacity();
@@ -1290,25 +1710,61 @@ void Island::paintHeart(QPainter &p) {
 	p.setOpacity(opacity);
 }
 
+#ifndef Q_OS_MAC
 void Island::paintCompactTitle(QPainter &p) {
-#ifdef Q_OS_MAC
-	return;
-#endif
 	const auto c = compactFrame();
 	const auto font = style::font(S(13), style::FontFlag::Bold, 0);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	const auto frame = IslandViewRect(c);
+	const auto rect = IslandViewRect(RustIslandView::mokagram_island_view_header_rect(
+		IslandViewMetrics(),
+		frame,
+		frame,
+		false,
+		0.,
+		RustIslandView::HeaderRect::Title));
+	const auto width = int(rect.width());
+#else
 	const auto left = c.x() + S(kCompactPadding + kCompactCover + 10);
 	const auto right = c.x() + c.width()
 		- S(kCompactPadding + 4) - BarsWidth() - S(10);
 	const auto width = int(std::max(right - left, 0.));
-	p.setPen(Qt::white);
+	const auto rect = QRectF(left, c.y(), width, S(kCompactHeight));
+#endif
 	p.setFont(font);
+	if (width > 0
+		&& font->width(_title) > width
+		&& !anim::Disabled()
+		&& !PowerSaving::On(PowerSaving::kAnimations)) {
+		// Both scrolling renderers sample pen().color(), which loses a
+		// gradient brush and can leave black glyphs on the black island.
+		p.setPen(anim::color(TrackColor(), QColor(Qt::white), .65));
+		_titleRect = rect.toAlignedRect();
+		if (!_titleTimer.isActive() || _scrollingTitle != _title) {
+			_scrollingTitle = _title;
+			_titleStarted = crl::now();
+			_titleTimer.callEach(16, Qt::PreciseTimer);
+		}
+		const auto elapsed = crl::now() - _titleStarted;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (PlayerText::DrawScrollingLabel(p, _titleRect, _title, elapsed)) {
+			return;
+		}
+#endif
+		PlayerText::PaintMovingTitle(
+			p, _titleRect, _title, font->f, elapsed, devicePixelRatioF(), _titlePath);
+		return;
+	}
+	_titleTimer.cancel();
+	p.setPen(QPen(TitleInk(rect), 1.));
 	p.drawText(
-		QRectF(left, c.y(), width, S(kCompactHeight)),
+		rect,
 		Qt::AlignLeft | Qt::AlignVCenter,
 		font->elided(_title, width));
 }
+#endif
 
-void Island::paintTrack(QPainter &p, const QRectF &rect, double ratio) {
+void Island::paintTrack(QPainter &p, const QRectF &rect, double ratio, Part part) {
 	const auto line = rect.height() / 2.;
 	p.setPen(Qt::NoPen);
 	const auto color = isWindow() ? QColor(255, 255, 255, 128) : TrackColor();
@@ -1316,11 +1772,14 @@ void Island::paintTrack(QPainter &p, const QRectF &rect, double ratio) {
 	track.setAlpha(isWindow() ? 38 : 64);
 	p.setBrush(track);
 	p.drawRoundedRect(rect, line, line);
-	p.setBrush(color);
-	p.drawRoundedRect(
-		QRectF(rect.x(), rect.y(), rect.width() * ratio, rect.height()),
-		line,
-		line);
+	const auto width = rect.width() * std::clamp(ratio, 0., 1.);
+	if (width <= 0.) {
+		return;
+	}
+	const auto fill = QRectF(rect.x(), rect.y(), width, rect.height());
+	const auto phase = (part == Part::Volume) ? 2.4 - _inkPhase : _inkPhase;
+	p.setBrush(PlaybackInk(fill, color, phase));
+	p.drawRoundedRect(fill, line, line);
 }
 
 void Island::paintPressed(QPainter &p, Part part, int radius) {
@@ -1395,7 +1854,7 @@ void Island::paintExpanded(QPainter &p) {
 	const auto timeFont = style::font(S(isWindow() ? 10 : 12), 0, 0);
 	const auto top = int(f.y() + S(kPadding) + (S(kCover)
 		- titleFont->height - S(2) - artistFont->height) / 2.);
-	p.setPen(Qt::white);
+	p.setPen(QPen(TitleInk(QRectF(left, top, width, titleFont->height)), 1.));
 	p.setFont(titleFont);
 	p.drawText(
 		QRect(left, top, width, titleFont->height),
@@ -1416,7 +1875,7 @@ void Island::paintExpanded(QPainter &p) {
 		? std::clamp(_position / double(_length), 0., 1.)
 		: 0.;
 	const auto played = crl::time(base::SafeRound(ratio * _length));
-	paintTrack(p, progress, ratio);
+	paintTrack(p, progress, ratio, Part::Progress);
 	p.setPen(kMuted);
 	p.setFont(timeFont);
 	const auto timeTop = int(progress.center().y()) - timeFont->height / 2;
@@ -1476,7 +1935,7 @@ void Island::paintExpanded(QPainter &p) {
 		QPointF(volume.x() + volume.width() + S(10 + 10), speaker.y()),
 		S(20));
 	p.setOpacity(opacity);
-	paintTrack(p, volume, std::clamp(settings.songVolume(), 0., 1.));
+	paintTrack(p, volume, settings.songVolume(), Part::Volume);
 	paintToggle(
 		p,
 		Part::Filter,
@@ -1505,7 +1964,7 @@ void Island::updateDesktopHover() {
 	// Transparent native canvas must not cover controls in the main window.
 	SetDesktopIslandMouseInput(this, _shown && !isHidden()
 		&& (_dragging != Part::None
-			|| shapePath().contains(mapFromGlobal(QCursor::pos()))));
+			|| shapePath(shapeRect()).contains(mapFromGlobal(QCursor::pos()))));
 	if (!_shown || isHidden()) {
 		return;
 	}
@@ -1582,8 +2041,12 @@ void Island::mouseMoveEvent(QMouseEvent *e) {
 	if (_dragging != Part::None) {
 		dragTo(e->pos());
 	}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	const auto clickable = RustIslandView::mokagram_island_view_clickable(part, _wantExpanded);
+#else
 	const auto clickable = (part != Part::None)
 		&& (part != Part::Body || !_wantExpanded);
+#endif
 	setCursor(clickable ? style::cur_pointer : style::cur_default);
 }
 
@@ -1592,16 +2055,27 @@ void Island::mousePressEvent(QMouseEvent *e) {
 		return;
 	}
 	_pressed = partAt(e->pos());
-	if (_pressed == Part::Progress && _length > 0) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	using namespace RustIslandView;
+	const auto route = mokagram_island_view_press(_pressed, _length > 0);
+	const auto seek = route == Press::Seek;
+	const auto volume = route == Press::Volume;
+	const auto highlight = route == Press::Highlight;
+#else
+	const auto seek = _pressed == Part::Progress && _length > 0;
+	const auto volume = _pressed == Part::Volume;
+	const auto highlight = _pressed != Part::Body
+		&& _pressed != Part::Cover
+		&& _pressed != Part::None;
+#endif
+	if (seek) {
 		_dragging = Part::Progress;
 		Media::Player::instance()->startSeeking(kType);
 		dragTo(e->pos());
-	} else if (_pressed == Part::Volume) {
+	} else if (volume) {
 		_dragging = Part::Volume;
 		dragTo(e->pos());
-	} else if (_pressed != Part::Body
-		&& _pressed != Part::Cover
-		&& _pressed != Part::None) {
+	} else if (highlight) {
 		animatePress(_pressed, true);
 	}
 	update();
@@ -1614,12 +2088,27 @@ void Island::mouseReleaseEvent(QMouseEvent *e) {
 	const auto pressed = std::exchange(_pressed, Part::None);
 	const auto dragging = std::exchange(_dragging, Part::None);
 	animatePress(pressed, false);
-	if (dragging == Part::Progress) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	using namespace RustIslandView;
+	const auto hovered = (dragging == Part::None && pressed != Part::None)
+		? partAt(e->pos())
+		: Part::None;
+	const auto route = mokagram_island_view_release(pressed, dragging, hovered);
+	const auto seek = route == Release::Seek;
+	const auto volume = route == Release::Volume;
+	const auto activatePress = route == Release::Activate;
+#else
+	const auto seek = dragging == Part::Progress;
+	const auto volume = dragging == Part::Volume;
+	const auto activatePress = !seek && !volume
+		&& pressed != Part::None && pressed == partAt(e->pos());
+#endif
+	if (seek) {
 		_seekProgress = RatioIn(progressRect(), e->pos());
 		Media::Player::instance()->finishSeeking(kType, _seekProgress);
-	} else if (dragging == Part::Volume) {
+	} else if (volume) {
 		setVolume(RatioIn(volumeRect(), e->pos()), true);
-	} else if (pressed != Part::None && pressed == partAt(e->pos())) {
+	} else if (activatePress) {
 		activate(pressed);
 	}
 	update();
@@ -1659,7 +2148,11 @@ void Island::activate(Part part) {
 	auto &settings = Core::App().settings();
 	switch (part) {
 	case Part::Body:
-		expand(true);
+		if (canExpandInPlace()) {
+			expand(true);
+		} else {
+			crl::on_main(this, [=] { ShowPlayerBox(_controller); });
+		}
 		break;
 	case Part::Cover:
 		expand(false);
@@ -1731,7 +2224,8 @@ void Island::activate(Part part) {
 
 void Island::wheelEvent(QWheelEvent *e) {
 	const auto delta = e->angleDelta().y();
-	if (!delta) {
+	if (!delta || partAt(e->position().toPoint()) == Part::None) {
+		e->ignore();
 		return;
 	}
 	const auto volume = Core::App().settings().songVolume();
@@ -1752,7 +2246,71 @@ void Island::contextMenuEvent(QContextMenuEvent *e) {
 	return result;
 }
 
+#ifndef Q_OS_MAC
+void RelayoutExistingIsland(QWidget *parent) {
+	auto &islands = Islands();
+	const auto i = islands.find(parent);
+	if (i != end(islands) && i->second) {
+		i->second->relayout();
+	}
+}
+#endif
+
 } // namespace
+
+void SetIslandHeaderSpace(not_null<Ui::RpWidget*> header, QRect space) {
+#ifndef Q_OS_MAC
+	auto parent = header->parentWidget();
+	while (parent && !dynamic_cast<MainWidget*>(parent)) {
+		parent = parent->parentWidget();
+	}
+	if (!parent) {
+		return;
+	}
+	const auto main = static_cast<MainWidget*>(parent);
+	auto spaces = static_cast<IslandHeaderSpaces*>(
+		main->property(kIslandHeaderSpaces).value<void*>());
+	if (!spaces) {
+		spaces = main->lifetime().make_state<IslandHeaderSpaces>();
+		main->setProperty(kIslandHeaderSpaces,
+			QVariant::fromValue(static_cast<void*>(spaces)));
+	}
+	std::erase_if(*spaces, [](const IslandHeaderSpace &entry) {
+		return entry.header.isNull();
+	});
+	const auto i = ranges::find_if(*spaces, [&](const IslandHeaderSpace &entry) {
+		return entry.header.data() == header.get();
+	});
+	if (i == spaces->end()) {
+		spaces->push_back({ QPointer<Ui::RpWidget>(header.get()), space });
+		header->shownValue() | rpl::on_next([weak = QPointer<MainWidget>(main)] {
+			if (weak) {
+				RelayoutExistingIsland(weak.data());
+			}
+		}, header->lifetime());
+	} else if (i->rect != space) {
+		i->rect = space;
+	}
+	RelayoutExistingIsland(main);
+#else
+	(void)header;
+	(void)space;
+#endif
+}
+
+QRect IslandHeaderOverlap(not_null<QWidget*> header) {
+#ifndef Q_OS_MAC
+	const auto &islands = Islands();
+	for (auto parent = header->parentWidget(); parent; parent = parent->parentWidget()) {
+		const auto i = islands.find(parent);
+		if (i != end(islands) && i->second && i->second->isVisible()) {
+			const auto origin = header->mapTo(parent, QPoint());
+			return i->second->geometry().translated(-origin).intersected(header->rect());
+		}
+	}
+#endif
+	return {};
+}
 
 std::optional<IslandShot> GrabIsland(not_null<QWidget*> parent) {
 	auto &islands = Islands();

@@ -24,6 +24,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QtEvents>
 
 namespace Ui {
+namespace {
+
+[[nodiscard]] int PinnedStripHeight() {
+	return style::ConvertScale(40);
+}
+
+} // namespace
 
 PinnedBar::PinnedBar(
 	not_null<QWidget*> parent,
@@ -176,7 +183,7 @@ void PinnedBar::setRightButton(object_ptr<Ui::RpWidget> button) {
 void PinnedBar::updateControlsGeometry(QRect wrapGeometry) {
 	_bar->widget()->resizeToWidth(wrapGeometry.width());
 	if (_right.button) {
-		_right.button->moveToRight(0, 0);
+		_right.button->moveToRight(0, (PinnedStripHeight() - _right.button->height()) / 2);
 	}
 }
 
@@ -203,6 +210,7 @@ void PinnedBar::createControls() {
 		_wrap.entity(),
 		st::defaultMessageBar,
 		_customEmojiPaused);
+	_bar->widget()->resize(_bar->widget()->width(), PinnedStripHeight());
 	if (_right.button) {
 		_right.button->raise();
 	}
@@ -307,7 +315,7 @@ int PinnedBar::height() const {
 	return !_forceHidden
 		? _wrap.height()
 		: _shouldBeShown
-		? st::historyReplyHeight
+		? PinnedStripHeight()
 		: 0;
 }
 

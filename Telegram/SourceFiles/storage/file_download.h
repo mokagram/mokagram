@@ -108,10 +108,7 @@ public:
 	bool setFileName(const QString &filename); // set filename for loaders to cache
 	void permitLoadFromCloud();
 	void increaseLoadSize(int64 size, bool autoLoading);
-	// Mokagram: картинку декодировать в фоне до сигнала о готовности.
-	void decodeImageInBackground() {
-		_decodeImageInBackground = true;
-	}
+	void decodeImageInBackground();
 
 	void start();
 	void cancel();
@@ -145,6 +142,8 @@ protected:
 	};
 
 	void readImage() const;
+	void decodeImageAndFinish();
+	void notifyFinished();
 
 	bool checkForOpen();
 	bool tryLoadLocal();
@@ -160,7 +159,6 @@ protected:
 	void cancel(FailureReason failed);
 
 	void notifyAboutProgress();
-	void notifyFinished();
 
 	bool writeResultPart(int64 offset, bytes::const_span buffer);
 	bool finalizeResult();
@@ -177,6 +175,8 @@ protected:
 	QString _filename;
 	QFile _file;
 	bool _fileIsOpen = false;
+	bool _decodeImageInBackground = false;
+	mutable bool _imageRead = false;
 
 	LoadToCacheSetting _toCache;
 	LoadFromCloudSetting _fromCloud;
@@ -191,8 +191,6 @@ protected:
 	base::binary_guard _localLoading;
 	mutable QByteArray _imageFormat;
 	mutable QImage _imageData;
-	bool _decodeImageInBackground = false;
-	base::binary_guard _imageDecoding;
 
 	rpl::lifetime _lifetime;
 	rpl::event_stream<rpl::empty_value, Error> _updates;

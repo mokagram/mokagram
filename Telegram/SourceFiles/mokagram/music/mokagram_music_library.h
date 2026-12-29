@@ -69,6 +69,25 @@ void RecordRecentAlbum(const Album &album);
 // Пропуск (мало прослушано) считается сильным сигналом «не нравится».
 void RecordListen(const Track &track, int listenedMs, bool finished);
 
+struct WrappedRank {
+	QString trackId;
+	QString name;
+	QString artist;
+	int plays = 0;
+};
+
+struct WrappedReport {
+	qint64 listenedMs = 0;
+	int days = 0;
+	int plays = 0;
+	int uniqueTracks = 0;
+	std::vector<WrappedRank> tracks;
+	std::vector<WrappedRank> artists;
+};
+
+// month == 0 selects the whole calendar year.
+[[nodiscard]] WrappedReport MusicWrapped(int year, int month);
+
 // Есть ли данные для рекомендаций (лайки или история).
 [[nodiscard]] bool HasTaste();
 

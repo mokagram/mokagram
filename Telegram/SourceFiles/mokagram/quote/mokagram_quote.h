@@ -13,6 +13,10 @@ namespace Window {
 class SessionController;
 } // namespace Window
 
+namespace Mokagram::History {
+struct Snapshot;
+} // namespace Mokagram::History
+
 namespace Mokagram::Quote {
 
 void RegisterSettings();
@@ -27,5 +31,9 @@ void RenderMessageShot(
 void ShowQuoteBox(
 	not_null<Window::SessionController*> controller,
 	std::vector<FullMsgId> ids);
+
+void ShowArchivedQuoteBox(
+	not_null<Window::SessionController*> controller,
+	const History::Snapshot &snapshot);
 
 } // namespace Mokagram::Quote

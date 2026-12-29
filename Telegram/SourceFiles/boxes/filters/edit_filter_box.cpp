@@ -22,11 +22,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "chat_helpers/tabbed_panel.h"
 #include "chat_helpers/tabbed_selector.h"
 #include "core/application.h"
-#include "core/core_settings.h"
 #include "core/ui_integration.h"
 #include "data/stickers/data_custom_emoji.h"
 #include "data/stickers/data_stickers.h"
-#include "data/data_channel.h"
 #include "data/data_chat_filters.h"
 #include "data/data_document.h"
 #include "data/data_peer.h"
@@ -44,7 +42,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/controls/emoji_button_factory.h"
 #include "ui/effects/animation_value_f.h"
 #include "ui/effects/animations.h"
-#include "ui/effects/panel_animation.h"
 #include "ui/layers/generic_box.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/buttons.h"
@@ -75,6 +72,21 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_window.h"
 
 namespace {
+
+[[nodiscard]] const style::InputField &FilterNameFieldStyle() {
+	if (Mokagram::Appearance::UseMaterial3()) {
+		return st::windowFilterNameInput;
+	}
+	static const auto classic = [] {
+		auto result = st::windowFilterNameInput;
+		result.textMargins.setLeft(0);
+		result.border = style::ConvertScale(1);
+		result.borderRadius = 0;
+		return result;
+	}();
+	return classic;
+}
+
 
 using namespace Settings;
 
@@ -669,7 +681,7 @@ void EditFilterBox(
 	const auto name = content->add(
 		object_ptr<Ui::InputField>(
 			box,
-			st::windowFilterNameInput,
+			FilterNameFieldStyle(),
 			Ui::InputField::Mode::SingleLine,
 			tr::lng_filters_new_name()),
 		st::windowFilterNameInputPadding);

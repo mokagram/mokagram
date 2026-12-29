@@ -1,3 +1,4 @@
+#!/bin/sh
 # commit-msg: подсказки по истории коммитов этого репозитория (en/ru).
 # Включается один раз: git config core.hooksPath .githooks
 #

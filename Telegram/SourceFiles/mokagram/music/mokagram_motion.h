@@ -40,6 +40,21 @@ namespace MotionProtocol {
 	const QByteArray &playlist);
 [[nodiscard]] QByteArray CanvasRequest(const QString &trackUri);
 [[nodiscard]] QUrl CanvasUrl(const QByteArray &protobuf, const QString &trackUri);
+class TrackMatcher final {
+public:
+	TrackMatcher(const QString &title, const QString &artist, qint64 duration);
+
+	[[nodiscard]] bool matches(
+		const QString &title,
+		const QString &artist,
+		qint64 duration) const;
+
+private:
+	QString _title;
+	QString _artist;
+	qint64 _duration = 0;
+};
+
 [[nodiscard]] bool MatchesTrack(
 	const QString &title,
 	const QString &artist,

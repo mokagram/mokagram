@@ -45,6 +45,11 @@ public:
 		std::unique_ptr<Loader> loader,
 		Storage::Cache::Database *cache = nullptr);
 
+	static void RemoveFromCache(
+		not_null<Storage::Cache::Database*> cache,
+		Storage::Cache::Key baseKey,
+		int64 size);
+
 	void setLoaderPriority(int priority);
 
 	// Any thread.
@@ -99,7 +104,8 @@ private:
 		auto values() const;
 
 	private:
-		std::array<uint32, Size> _storage = { uint32(-1) };
+		std::array<uint32, Size> _storage = {};
+		int _count = 0;
 
 	};
 
@@ -139,7 +145,8 @@ private:
 		// Get up to kLoadFromRemoteMax not loaded parts in from-till range.
 		StackIntVector<kLoadFromRemoteMax> offsetsFromLoader(
 			uint32 from,
-			uint32 till) const;
+			uint32 till,
+			PartsMap::const_iterator check) const;
 
 		PartsMap parts;
 		Flags flags;
@@ -206,6 +213,12 @@ private:
 
 	};
 
+	struct DownloaderBatch {
+		std::deque<uint32> requests;
+		std::deque<uint32> acks;
+		bool reset = false;
+	};
+
 	// 0 is for headerData, slice index = sliceNumber - 1.
 	// returns false if asked for a known-empty downloader slice cache.
 	void readFromCache(int sliceNumber);
@@ -227,11 +240,10 @@ private:
 	void processDownloaderRequests();
 	void checkCacheResultsForDownloader();
 	void pruneDownloaderCache(uint32 minimalOffset);
-	void pruneDoneDownloaderRequests();
+	void pruneDoneDownloaderRequests(const std::deque<uint32> &offsets);
 	void sendDownloaderRequests();
 	[[nodiscard]] bool downloaderWaitForCachedSlice(uint32 offset);
-	void enqueueDownloaderOffsets();
-	void checkForDownloaderChange(int checkItemsCount);
+	void enqueueDownloaderOffsets(std::deque<uint32> &&offsets);
 	void checkForDownloaderReadyOffsets();
 
 	void refreshLoaderPriority();
@@ -272,8 +284,7 @@ private:
 
 	// Communication from main thread to streaming thread.
 	// Streaming thread to main thread communicates using crl::on_main.
-	base::thread_safe_queue<uint32> _downloaderOffsetRequests;
-	base::thread_safe_queue<uint32> _downloaderOffsetAcks;
+	base::thread_safe_wrap<DownloaderBatch> _downloaderBatch;
 
 	rpl::lifetime _lifetime;
 

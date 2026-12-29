@@ -62,6 +62,7 @@ struct State final {
 	std::unique_ptr<Ui::ChatsFiltersTabsReorder> reorder;
 	bool ignoreRefresh = false;
 	bool ignoreActivation = false;
+	bool switchingWithKeyboard = false;
 };
 
 void ShowMenu(
@@ -172,17 +173,14 @@ void ShowFiltersListMenu(
 		const auto icon = (i == active)
 			? &st::mediaPlayerMenuCheck
 			: nullptr;
-		const auto action = Ui::Menu::CreateAction(
-			state->menu->menu(),
-			text,
-			callback);
 		auto item = base::make_unique_q<Ui::Menu::Action>(
 			state->menu->menu(),
 			state->menu->st().menu,
-			action,
+			text,
+			callback,
 			icon,
 			icon);
-		action->setEnabled(i < premiumFrom);
+		item->setEnabled(i < premiumFrom);
 		if (!title.text.empty()) {
 			const auto context = Core::TextContext({
 				.session = session,
@@ -356,19 +354,24 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 	});
 
 	const auto scrollToIndex = [=](int index, anim::type type) {
-		const auto to = index
-			? (slider->centerOfSection(index) - scroll->width() / 2)
-			: 0;
 		const auto bar = scroll->horizontalScrollBar();
+		const auto to = index
+			? std::clamp(
+				slider->centerOfSection(index) - scroll->width() / 2,
+				0,
+				bar->maximum())
+			: 0;
+		const auto from = bar->value();
 		state->animation.stop();
-		if (type == anim::type::instant) {
+		if (type == anim::type::instant || anim::Disabled() || from == to) {
 			bar->setValue(to);
 		} else {
 			state->animation.start(
 				[=](float64 v) { bar->setValue(v); },
-				bar->value(),
-				std::min(to, bar->maximum()),
-				st::defaultTabsSlider.duration);
+				from,
+				to,
+				slider->st().duration,
+				anim::easeOutCubic);
 		}
 	};
 
@@ -513,10 +516,12 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 				const auto &list = session->data().chatsFilters().list();
 				for (auto i = 0; i < list.size(); ++i) {
 					if (list[i].id() == id) {
-						state->ignoreActivation = true;
-						slider->setActiveSection(i);
-						state->ignoreActivation = false;
-						scrollToIndex(i, anim::type::normal);
+						// Mokagram: the originating slider already handled this selection.
+						if (slider->activeSection() != i) {
+							state->ignoreActivation = true;
+							slider->setActiveSection(i);
+							state->ignoreActivation = false;
+						}
 						break;
 					}
 				}
@@ -533,7 +538,9 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 			const auto &filter = filterByIndex(index);
 			if (was != index) {
 				state->lastFilterId = filter.id();
-				scrollToIndex(index, anim::type::normal);
+				scrollToIndex(index, state->switchingWithKeyboard
+					? anim::type::instant
+					: anim::type::normal);
 			}
 			if (!state->ignoreActivation) {
 				applyFilter(filter);
@@ -609,7 +616,9 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 			const auto back = (request.action == Qt::Key_Backtab);
 			const auto current = std::min(slider->activeSection(), limit - 1);
 			const auto next = (current + (back ? -1 : 1) + limit) % limit;
-			slider->setActiveSection(next);
+			state->switchingWithKeyboard = true;
+			slider->setActiveSectionFast(next);
+			state->switchingWithKeyboard = false;
 		}, wrap->lifetime());
 	}
 

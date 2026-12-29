@@ -10,5 +10,6 @@ namespace Mokagram::Lang {
 // Русский и украинский/белорусский интерфейс Telegram: текст как есть.
 // Остальные языки: английский перевод, а если его нет, русский.
 [[nodiscard]] const char *Tr(const char *russian);
+[[nodiscard]] QString EnglishLabel(const QString &label);
 
 } // namespace Mokagram::Lang

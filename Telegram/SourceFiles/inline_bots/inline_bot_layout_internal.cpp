@@ -24,7 +24,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "inline_bots/inline_bot_result.h"
 #include "lang/lang_keys.h"
 #include "lottie/lottie_single_player.h"
-#include "main/main_session.h"
 #include "media/audio/media_audio.h"
 #include "media/clip/media_clip_reader.h"
 #include "media/player/media_player_instance.h"
@@ -36,13 +35,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/painter.h"
 #include "ui/ui_utility.h"
 #include "main/main_session.h"
-#include "lang/lang_keys.h"
 #include "styles/style_chat_style.h"
 #include "styles/style_overview.h"
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
-#include "styles/style_chat_style.h"
-#include "styles/style_overview.h"
 
 namespace InlineBots {
 namespace Layout {
@@ -208,7 +204,10 @@ QRect Gif::innerContentRect() const {
 	return QRect(QPoint(), size);
 }
 
-void Gif::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Gif::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	const auto document = getShownDocument();
 	ensureDataMediaCreated(document);
 	const auto preview = Data::VideoPreviewState(_dataMedia.get());
@@ -558,7 +557,10 @@ QRect Sticker::innerContentRect() const {
 	return QRect(pos, size);
 }
 
-void Sticker::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Sticker::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	ensureDataMediaCreated(getShownDocument());
 
 	auto over = _a_over.value(_active ? 1. : 0.);
@@ -739,7 +741,10 @@ void Photo::initDimensions() {
 	_minh = st::inlineMediaHeight + st::inlineResultsSkip;
 }
 
-void Photo::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Photo::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	int32 height = st::inlineMediaHeight;
 	QSize frame = countFrameSize();
 
@@ -904,7 +909,10 @@ void Video::initDimensions() {
 	_minh += st::inlineRowMargin * 2 + st::inlineRowBorder;
 }
 
-void Video::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Video::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	int left = st::inlineThumbSize + st::inlineThumbSkip;
 	const auto rthumb = style::rtlrect(0, st::inlineRowMargin, st::inlineThumbSize, st::inlineThumbSize, _width);
 
@@ -1051,7 +1059,10 @@ void File::initDimensions() {
 	_minh += st::inlineRowMargin * 2 + st::inlineRowBorder;
 }
 
-void File::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void File::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	const auto left = st::inlineFileSize + st::inlineThumbSkip;
 
 	ensureDataMediaCreated();
@@ -1075,7 +1086,7 @@ void File::paint(Painter &p, const QRect &clip, const PaintContext *context) con
 			_documentMedia,
 			inner);
 	if (!coverDrawn) {
-		PainterHighQualityEnabler hq(p);
+		auto hq = PainterHighQualityEnabler(p);
 		if (isThumbAnimation()) {
 			const auto over = _animation->a_thumbOver.value(1.);
 			p.setBrush(
@@ -1129,7 +1140,7 @@ void File::paint(Painter &p, const QRect &clip, const PaintContext *context) con
 	}
 	if (drawStatusSize) {
 		p.setFont(st::normalFont);
-		p.drawTextLeft(left, descriptionTop, _width, _statusText);
+		Ui::DrawTextLeft(p, left, descriptionTop, _width, _statusText);
 	}
 
 	if (!context->lastRow) {
@@ -1289,13 +1300,16 @@ void Contact::initDimensions() {
 	_minh += st::inlineRowMargin * 2 + st::inlineRowBorder;
 }
 
-void Contact::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Contact::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	int32 left = st::defaultEmojiPan.headerLeft - st::inlineResultsLeft;
 
 	left = st::inlineFileSize + st::inlineThumbSkip;
 	prepareThumbnail(st::inlineFileSize, st::inlineFileSize);
 	QRect rthumb(style::rtlrect(0, st::inlineRowMargin, st::inlineFileSize, st::inlineFileSize, _width));
-	p.drawPixmapLeft(rthumb.topLeft(), _width, _thumb);
+	Ui::DrawPixmapLeft(p, rthumb.topLeft(), _width, _thumb);
 
 	int titleTop = st::inlineRowMargin + st::inlineRowFileNameTop;
 	int descriptionTop = st::inlineRowMargin + st::inlineRowFileDescriptionTop;
@@ -1479,7 +1493,7 @@ void Thumbnail::prepareThumbnail(QSize size, QSize frame) const {
 }
 
 void Thumbnail::paint(
-		Painter &p,
+		QPainter &p,
 		const QRect &clip,
 		const PaintContext *context) const {
 	const auto height = st::inlineMediaHeight;
@@ -1576,7 +1590,10 @@ int Article::resizeGetHeight(int width) {
 	return _height;
 }
 
-void Article::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Article::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	const auto left = textLeft();
 	if (_withThumb) {
 		prepareThumbnail(st::inlineThumbSize, st::inlineThumbSize);
@@ -1624,7 +1641,13 @@ void Article::paint(Painter &p, const QRect &clip, const PaintContext *context) 
 		int32 descriptionHeight = std::min(
 			_description.countHeight(_width - left),
 			st::normalFont->height * descriptionLines);
-		p.drawTextLeft(left, st::inlineRowMargin + titleHeight + descriptionHeight, _width, _urlText, _urlWidth);
+		Ui::DrawTextLeft(
+			p,
+			left,
+			st::inlineRowMargin + titleHeight + descriptionHeight,
+			_width,
+			_urlText,
+			_urlWidth);
 	}
 
 	if (!context->lastRow) {
@@ -1833,7 +1856,10 @@ void Game::setPosition(int32 position) {
 	}
 }
 
-void Game::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Game::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	int32 left = st::defaultEmojiPan.headerLeft - st::inlineResultsLeft;
 
 	left = st::inlineThumbSize + st::inlineThumbSkip;

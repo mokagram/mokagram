@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/boxes/choose_date_time.h"
 
+#include "mokagram/appearance/mokagram_appearance.h"
+
 #include "base/event_filter.h"
 #include "base/unixtime.h"
 #include "lang/lang_keys.h"
@@ -31,6 +33,21 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Ui {
 namespace {
+
+[[nodiscard]] const style::InputField &ScheduleTimeFieldStyle() {
+	if (Mokagram::Appearance::UseMaterial3()) {
+		return st::scheduleTimeField;
+	}
+	static const auto classic = [] {
+		auto result = st::scheduleTimeField;
+		result.textMargins = st::scheduleDateField.textMargins;
+		result.borderActive = 0;
+		result.borderRadius = 0;
+		return result;
+	}();
+	return classic;
+}
+
 
 constexpr auto kMinimalSchedule = TimeId(10);
 
@@ -148,7 +165,7 @@ QImage RepeatButton::prepareRippleMask() const {
 ChooseDateTimeStyleArgs::ChooseDateTimeStyleArgs()
 : labelStyle(&st::boxLabel)
 , dateFieldStyle(&st::scheduleDateField)
-, timeFieldStyle(&st::scheduleTimeField)
+, timeFieldStyle(&ScheduleTimeFieldStyle())
 , separatorStyle(&st::scheduleTimeSeparator)
 , atStyle(&st::scheduleAtLabel)
 , calendarStyle(&st::defaultCalendarColors) {
@@ -256,12 +273,15 @@ ChooseDateTimeBoxDescriptor ChooseDateTimeBox(
 		*lastTime = time;
 	}, state->time->lifetime());
 
+	const auto timeWidth = Mokagram::Appearance::UseMaterial3()
+		? st::scheduleTimeWidth
+		: style::ConvertScale(72);
 	state->at->widthValue() | rpl::on_next([=](int width) {
 		const auto full = st::scheduleDateWidth
 			+ st::scheduleAtSkip
 			+ width
 			+ st::scheduleAtSkip
-			+ st::scheduleTimeWidth;
+			+ timeWidth;
 		content->setNaturalWidth(full);
 		state->width = full;
 	}, state->at->lifetime());
@@ -272,7 +292,7 @@ ChooseDateTimeBoxDescriptor ChooseDateTimeBox(
 			- state->at->width()
 			- 2 * st::scheduleAtSkip
 			- st::scheduleDateWidth
-			- st::scheduleTimeWidth;
+			- timeWidth;
 		const auto left = paddings / 2;
 		state->day->resizeToWidth(st::scheduleDateWidth);
 		state->day->moveToLeft(left, st::scheduleDateTop, width);
@@ -280,9 +300,9 @@ ChooseDateTimeBoxDescriptor ChooseDateTimeBox(
 			left + st::scheduleDateWidth + st::scheduleAtSkip,
 			st::scheduleAtTop,
 			width);
-		state->time->resizeToWidth(st::scheduleTimeWidth);
+		state->time->resizeToWidth(timeWidth);
 		state->time->moveToLeft(
-			width - left - st::scheduleTimeWidth,
+			width - left - timeWidth,
 			st::scheduleDateTop,
 			width);
 	}, content->lifetime());

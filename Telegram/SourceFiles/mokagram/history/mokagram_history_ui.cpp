@@ -5,6 +5,7 @@
 // Mokagram: экраны истории (удалённые, правки, список чатов) и редактор фильтров.
 #include "mokagram/history/mokagram_history.h"
 #include "mokagram/lang/mokagram_lang.h"
+#include "mokagram/quote/mokagram_quote.h"
 #include <map>
 #include <set>
 #include "ui/boxes/confirm_box.h"
@@ -26,6 +27,8 @@
 #include "data/data_chat.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "history/history_item_helpers.h"
+#include "history/view/history_view_context_menu.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/text/text_entity.h"
 #include "window/window_peer_menu.h"
@@ -696,6 +699,17 @@ void HistoryBox(
 				}
 				if (deleted) {
 					const auto original = FullMsgId(PeerId(row.peer), MsgId(row.id));
+					const auto peer = session->data().peerLoaded(original.peer);
+					if (peer && peer->allowsForwarding()) {
+						const auto screenshot = Ui::CreateChild<Ui::RoundButton>(
+							card.get(),
+							rpl::single(U(Mokagram::Lang::Tr("Скриншот сообщений"))),
+							st::dialogsPickCancel);
+						AddButtonsRow(card, { screenshot });
+						screenshot->setClickedCallback([=] {
+							Quote::ShowArchivedQuoteBox(controller, row);
+						});
+					}
 					if (!query.isEmpty() && FindGhost(session, original)) {
 						const auto jump = Ui::CreateChild<Ui::RoundButton>(
 							card.get(),
@@ -1118,6 +1132,28 @@ void FillGhostMenu(
 		}
 		QGuiApplication::clipboard()->setText(all.join('\n'));
 	}, &st::menuIconCopy);
+	const auto canScreenshot = [](not_null<HistoryItem*> item) {
+		return !item->isService()
+			&& !IsAnchoredEphemeral(item)
+			&& !HistoryView::ItemHasTtl(item)
+			&& item->history()->peer->allowsForwarding()
+			&& !item->forbidsForward()
+			&& !item->forbidsSaving();
+	};
+	if (ranges::all_of(items, canScreenshot)) {
+		menu->addAction(U(Mokagram::Lang::Tr("Скриншот сообщений")) + suffix, [=] {
+			auto ids = std::vector<FullMsgId>();
+			ids.reserve(entries.size());
+			for (const auto &entry : entries) {
+				const auto item = session->data().message(entry.id);
+				if (!item || !IsGhost(item) || !canScreenshot(item)) {
+					return;
+				}
+				ids.push_back(entry.id);
+			}
+			Quote::ShowQuoteBox(controller, std::move(ids));
+		}, &st::menuIconCopy);
+	}
 	menu->addAction(QString::fromUtf8(Mokagram::Lang::Tr("Убрать из истории")) + suffix, [=] {
 		for (const auto &entry : entries) {
 			if (const auto strong = session->data().message(entry.id)) {

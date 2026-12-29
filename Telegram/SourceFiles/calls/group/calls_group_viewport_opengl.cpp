@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "calls/group/calls_group_viewport_opengl.h"
+#include "media/view/media_view_appearance.h"
 
 #include "calls/group/calls_group_members_row.h"
 #include "calls/group/calls_group_viewport_tile.h"
@@ -795,7 +796,7 @@ void Viewport::RendererGL::paintTile(
 		"frameBg",
 		fullscreen ? QColor(0, 0, 0) : *clearColor());
 	const auto radius = _owner->videoStream()
-		? st::storiesRadius
+		? Media::View::StoryRadius()
 		: st::roundRadiusLarge;
 	program->setUniformValue("radiusOutline", QVector2D(
 		GLfloat(radius * _factor * (fullscreen ? 0. : 1.)),
@@ -1149,7 +1150,7 @@ void Viewport::RendererGL::ensureButtonsImage() {
 	image.fill(Qt::transparent);
 	image.setDevicePixelRatio(_ifactor);
 	{
-		auto p = Painter(&image);
+		auto p = QPainter(&image);
 		auto hq = PainterHighQualityEnabler(p);
 
 		_pinOn = QRect(QPoint(), pinOnSize * _ifactor);
@@ -1315,7 +1316,7 @@ void Viewport::RendererGL::validateDatas() {
 		paintToImage.fill(Qt::transparent);
 	}
 	{
-		auto p = Painter(&paintToImage);
+		auto p = QPainter(&paintToImage);
 		p.setPen(st::groupCallVideoTextFg);
 		if (!image.isNull()) {
 			p.setCompositionMode(QPainter::CompositionMode_Source);

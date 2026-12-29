@@ -109,6 +109,10 @@ private:
 	void activateCallback();
 	virtual const style::TextStyle &getLabelStyle() const = 0;
 	virtual int getAnimationDuration() const = 0;
+	// Mokagram: opt in to a visual-only transition without delaying activation.
+	virtual anim::transition independentSelectionTransition() const {
+		return nullptr;
+	}
 
 	int getIndexFromPosition(QPoint pos);
 	void setSelectedSection(int index);

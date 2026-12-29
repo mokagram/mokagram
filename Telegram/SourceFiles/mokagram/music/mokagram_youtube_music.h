@@ -7,6 +7,7 @@
 
 #include <QtCore/QString>
 
+#include <memory>
 #include <vector>
 
 namespace Mokagram::Music {
@@ -48,5 +49,16 @@ void LoadYouTubeMusicRecommendations(
 void DownloadYouTubeMusic(
 	const Track &track,
 	Fn<void(const QString &path, const QString &error)> done);
+
+// Returns the official video ID, or an empty string when no match was found.
+void FindYouTubeMusicVideo(const Track &track, Fn<void(QString)> done);
+
+// The file is temporary and lives as long as a caller holds the returned path.
+using YouTubeMusicVideo = std::shared_ptr<const QString>;
+inline constexpr auto kYouTubeMusicVideoMaxHeight = 1080;
+[[nodiscard]] Fn<void()> DownloadYouTubeMusicVideo(
+	const QString &videoId,
+	int maxHeight,
+	Fn<void(YouTubeMusicVideo)> done);
 
 } // namespace Mokagram::Music

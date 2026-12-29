@@ -30,7 +30,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/storage_account.h"
 #include "mokagram/ghost/mokagram_ghost.h"
 #include "ui/layers/show.h"
-#include "ui/text/text_utilities.h"
 
 namespace Data {
 namespace {

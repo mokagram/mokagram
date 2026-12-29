@@ -118,6 +118,7 @@ public:
 	[[nodiscard]] Data::Forum *openedForum() const;
 
 	void jumpToTop(bool belowPinned = false);
+	void checkActivation();
 	void raiseWithTooltip();
 
 	[[nodiscard]] QPixmap grabNonNarrowScrollFrame();
@@ -266,7 +267,7 @@ private:
 	void updateStoriesTitleShown();
 	void updateJumpToDateVisibility(bool fast = false);
 	void updateSearchFromVisibility(bool fast = false);
-	void updateControlsGeometry();
+	void updateControlsGeometry(bool childListAnimating = false);
 	void refreshTopBars();
 	void showSearchInTopBar(anim::type animated);
 	void checkUpdateStatus();
@@ -477,7 +478,7 @@ private:
 	rpl::variable<PeerId> _childListPeerId;
 	bool _childListPostponed = false;
 	std::unique_ptr<Ui::RpWidget> _hideChildListCanvas;
-	std::unique_ptr<Ui::RpWidget> _chatsFilterSlideCanvas;
+	base::unique_qptr<Ui::RpWidget> _chatsFilterSlideCanvas;
 
 };
 

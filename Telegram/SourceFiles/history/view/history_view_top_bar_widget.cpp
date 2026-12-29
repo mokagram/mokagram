@@ -5,6 +5,7 @@ the official desktop application for the Telegram messaging service.
 For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
+#include "window/window_slide_animation.h"
 #include "history/view/history_view_top_bar_widget.h"
 #include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/peek/mokagram_peek.h"
@@ -49,12 +50,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "mainwidget.h"
+#include "mokagram/music/mokagram_island.h"
 #include "mainwindow.h"
 #include "mtproto/mtproto_config.h"
 #include "storage/storage_media_prepare.h"
 #include "storage/storage_shared_media.h"
 #include "support/support_helper.h"
-#include "ui/boxes/confirm_box.h"
 #include "ui/boxes/report_box_graphics.h" // Ui::ReportReason
 #include "ui/controls/button_context_menu.h"
 #include "ui/controls/userpic_button.h"
@@ -236,8 +237,12 @@ TopBarWidget::TopBarWidget(
 		| UpdateFlag::EmojiStatus
 		| UpdateFlag::Name
 		| UpdateFlag::BarSettings
+		| UpdateFlag::SpamMark
 	) | rpl::on_next([=](const Data::PeerUpdate &update) {
-		if ((update.flags & (UpdateFlag::Name | UpdateFlag::BarSettings))
+		if ((update.flags
+				& (UpdateFlag::Name
+					| UpdateFlag::BarSettings
+					| UpdateFlag::SpamMark))
 			&& (update.peer == titleNamePeer())) {
 			TopBarWidget::update();
 		}
@@ -487,6 +492,11 @@ void TopBarWidget::showCallMenu() {
 }
 
 void TopBarWidget::toggleInfoSection() {
+	// Mokagram: keep chat profiles modal while the music panel is docked.
+	if (_controller->content()->musicSection()) {
+		infoClicked();
+		return;
+	}
 	// Mokagram: return to chat info when it shares the right column.
 	if (_controller->content()->tiktokColumnShown()) {
 		const auto restoreInfo = _controller->columns().thirdSectionInfoEnabled();
@@ -555,7 +565,7 @@ void TopBarWidget::paintEvent(QPaintEvent *e) {
 		return;
 	}
 	updateConnectingState();
-	Painter p(this);
+	auto p = QPainter(this);
 
 	const auto selectedButtonsTop = countSelectedButtonsTop(
 		_selectedShown.value(showSelectedActions() ? 1. : 0.));
@@ -616,7 +626,7 @@ void TopBarWidget::paintEvent(QPaintEvent *e) {
 	}
 }
 
-void TopBarWidget::paintTopBar(Painter &p) {
+void TopBarWidget::paintTopBar(QPainter &p) {
 	if (!_activeChat.key || _narrowRatio == 1.) {
 		return;
 	}
@@ -628,17 +638,30 @@ void TopBarWidget::paintTopBar(Painter &p) {
 		- _rightTaken
 		- nameleft
 		- st::topBarNameRightPadding;
+	const auto island = Mokagram::Music::IslandHeaderOverlap(this);
+	const auto restoreClip = gsl::finally([&] {
+		if (!island.isEmpty()) {
+			p.restore();
+		}
+	});
+	if (!island.isEmpty()) {
+		p.save();
+		const auto edge = rtl() ? width() - island.right() - 1 : island.left();
+		namewidth = std::clamp(edge - nameleft - style::ConvertScale(6), 0, std::max(namewidth, 0));
+		p.setClipRect(myrtlrect(0, 0, nameleft + namewidth, height()), Qt::IntersectClip);
+	}
 	auto statuswidth = namewidth;
 
 	if (_chooseForReportReason) {
 		const auto text = _chooseForReportReason->optionText;
 		p.setPen(st::dialogsNameFg);
 		p.setFont(st::semiboldFont);
-		p.drawTextLeft(nameleft, nametop, width(), text);
+		Ui::DrawTextLeft(p, nameleft, nametop, width(), text);
 
 		p.setFont(st::dialogsTextFont);
 		p.setPen(st::historyStatusFg);
-		p.drawTextLeft(
+		Ui::DrawTextLeft(
+			p,
 			nameleft,
 			statustop,
 			width(),
@@ -672,7 +695,12 @@ void TopBarWidget::paintTopBar(Painter &p) {
 				st::historyStatusFgTyping,
 				now)) {
 			p.setPen(st::historyStatusFg);
-			p.drawTextLeft(nameleft, statustop, width(), _customTitleText);
+			Ui::DrawTextLeft(
+				p,
+				nameleft,
+				statustop,
+				width(),
+				_customTitleText);
 		}
 	} else if (folder
 		|| (peer
@@ -708,7 +736,8 @@ void TopBarWidget::paintTopBar(Painter &p) {
 			p.setOpacity(opacity);
 			p.setPen(st::dialogsNameFg);
 			p.setFont(st::historySavedFont);
-			p.drawTextLeft(
+			Ui::DrawTextLeft(
+				p,
 				nameleft,
 				(height() - st::historySavedFont->height) / 2,
 				width(),
@@ -718,7 +747,8 @@ void TopBarWidget::paintTopBar(Painter &p) {
 	} else if (_activeChat.section == Section::Replies) {
 		p.setPen(st::dialogsNameFg);
 		p.setFont(st::semiboldFont);
-		p.drawTextLeft(
+		Ui::DrawTextLeft(
+			p,
 			nameleft,
 			nametop,
 			width(),
@@ -757,6 +787,7 @@ void TopBarWidget::paintTopBar(Painter &p) {
 			nameleft += skip + st::dialogsChatTypeSkip;
 			namewidth -= skip + st::dialogsChatTypeSkip;
 		}
+		const auto history = _activeChat.key.history();
 		const auto badgeWidth = _titleBadge.drawGetWidth(p, {
 			.peer = namePeer,
 			.rectForName = QRect(
@@ -776,6 +807,9 @@ void TopBarWidget::paintTopBar(Painter &p) {
 			.bothVerifyAndStatus = true,
 			.paused = _controller->isGifPausedAtLeastFor(
 				Window::GifPauseReason::Any),
+			.spam = (history
+				&& (history->peer == namePeer)
+				&& namePeer->isSpamMarked()),
 		});
 		namewidth -= badgeWidth;
 
@@ -817,7 +851,7 @@ PeerData *TopBarWidget::titleNamePeer() const {
 }
 
 bool TopBarWidget::paintSendAction(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int availableWidth,
@@ -849,7 +883,7 @@ bool TopBarWidget::paintSendAction(
 }
 
 bool TopBarWidget::paintConnectingState(
-		Painter &p,
+		QPainter &p,
 		int left,
 		int top,
 		int outerWidth) {
@@ -867,12 +901,17 @@ bool TopBarWidget::paintConnectingState(
 		+ st::topBarConnectingAnimation.size.width()
 		+ st::topBarConnectingSkip;
 	p.setPen(st::historyStatusFg);
-	p.drawTextLeft(left, top, outerWidth, tr::lng_status_connecting(tr::now));
+	Ui::DrawTextLeft(
+		p,
+		left,
+		top,
+		outerWidth,
+		tr::lng_status_connecting(tr::now));
 	return true;
 }
 
 void TopBarWidget::paintStatus(
-		Painter &p,
+		QPainter &p,
 		int left,
 		int top,
 		int availableWidth,
@@ -881,7 +920,7 @@ void TopBarWidget::paintStatus(
 	const auto section = _activeChat.section;
 	if (section == Section::Replies || section == Section::SavedSublist) {
 		p.setPen(st::historyStatusFg);
-		p.drawTextLeft(left, top, outerWidth, _customTitleText);
+		Ui::DrawTextLeft(p, left, top, outerWidth, _customTitleText);
 	} else {
 		p.setPen(_titlePeerTextOnline
 			? st::historyStatusFgActive
@@ -1270,6 +1309,7 @@ void TopBarWidget::updateInfoButtonVisibility() {
 
 void TopBarWidget::updateControlsGeometry() {
 	if (!_activeChat.key) {
+		Mokagram::Music::SetIslandHeaderSpace(this, {});
 		return;
 	}
 	const auto hasSelected = showSelectedActions();
@@ -1317,7 +1357,9 @@ void TopBarWidget::updateControlsGeometry() {
 
 	_delete->moveToLeft(buttonsLeft, selectedButtonsTop);
 	{
-		const auto large = st::topBarActionButtonLargeRadius;
+		const auto large = Mokagram::Appearance::UseMaterial3()
+			? st::topBarActionButtonLargeRadius
+			: style::ConvertScale(8);
 		const auto &buttonSt = st::defaultActiveButton;
 		const auto small = buttonSt.radius
 			? buttonSt.radius
@@ -1434,6 +1476,7 @@ void TopBarWidget::updateControlsGeometry() {
 	_tiktok->setVisible(!hasSelected
 		&& !_searchMode
 		&& !_chooseForReportReason
+		&& _activeChat.section != Section::ChatsList // Mokagram: keep TikTok in the chat bar.
 		&& _activeChat.key.peer()
 		&& _controller->canShowThirdSection());
 	if (!_tiktok->isHidden()) {
@@ -1455,6 +1498,18 @@ void TopBarWidget::updateControlsGeometry() {
 		_rightTaken += button->width();
 	}
 
+	// Mokagram: reserve the title and the buttons before placing the island.
+	const auto right = width() - _rightTaken - style::ConvertScale(8);
+	const auto titleWidth = std::clamp(
+		right - _leftTaken - style::ConvertScale(88),
+		style::ConvertScale(48),
+		style::ConvertScale(132));
+	const auto left = _leftTaken + titleWidth;
+	const auto available = right - left;
+	Mokagram::Music::SetIslandHeaderSpace(this,
+		(hasSelected || _searchField || _chooseForReportReason || available <= 0)
+			? QRect()
+			: myrtlrect(left, 0, available, height()));
 	updateMembersShowArea();
 }
 
@@ -1544,7 +1599,7 @@ void TopBarWidget::updateControlsVisibility() {
 		auto empty = true;
 		const auto callback = [&](const Ui::Menu::MenuCallback::Args&) {
 			empty = false;
-			return (QAction*)nullptr;
+			return (Ui::Menu::ItemBase*)nullptr;
 		};
 		Window::FillDialogsEntryMenu(
 			_controller,
@@ -1760,12 +1815,13 @@ bool TopBarWidget::toggleSearch(bool shown, anim::type animated) {
 	_searchModeChanges.fire_copy(shown);
 	_searchQuery = shown ? _searchField->getLastText() : QString();
 	if (animated == anim::type::normal) {
+		// Mokagram: reverse in place when the action is interrupted.
 		_searchShown.start(
 			[=] { slideAnimationCallback(); },
-			shown ? 0. : 1.,
+			_searchShown.value(shown ? 0. : 1.),
 			shown ? 1. : 0.,
 			st::slideWrapDuration,
-			anim::easeOutCirc);
+			Window::SlideAnimation::transition());
 	} else {
 		_searchShown.stop();
 		slideAnimationCallback();
@@ -1928,12 +1984,13 @@ void TopBarWidget::searchSetText(const QString &query, int cursorPosition) {
 }
 
 void TopBarWidget::toggleSelectedControls(bool shown) {
+	// Mokagram: reverse in place when the action is interrupted.
 	_selectedShown.start(
 		[this] { slideAnimationCallback(); },
-		shown ? 0. : 1.,
+		_selectedShown.value(shown ? 0. : 1.),
 		shown ? 1. : 0.,
 		st::slideWrapDuration,
-		anim::easeOutCirc);
+		Window::SlideAnimation::transition());
 }
 
 void TopBarWidget::setGeometryWithNarrowRatio(

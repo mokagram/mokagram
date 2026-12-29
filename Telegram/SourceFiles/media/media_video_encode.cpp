@@ -1196,7 +1196,11 @@ public:
 		crl::time position);
 	[[nodiscard]] bool finish(not_null<AVFormatContext*> output);
 
+	// Mokagram: avoid exporting a silent video when the soundtrack failed.
+	[[nodiscard]] bool audible() const { return _audible; }
+
 private:
+	bool _audible = false;
 	CodecPointer _encoder;
 	FramePointer _frame;
 	std::vector<std::unique_ptr<MusicMixer>> _music;
@@ -1299,6 +1303,14 @@ bool SilentAudioWriter::writeUntil(
 			if (!music->mixInto(_frame.get(), _pts)) {
 				return false;
 			}
+		}
+		// Mokagram: check mixed samples, not just the presence of an AAC stream.
+		for (auto ch = 0; !_audible && !_music.empty()
+				&& ch < _frame->ch_layout.nb_channels; ++ch) {
+			const auto samples = reinterpret_cast<const float*>(_frame->extended_data[ch]);
+			_audible = std::any_of(samples, samples + size, [](float value) {
+				return std::abs(value) > 0.0001f;
+			});
 		}
 		_frame->pts = _pts;
 		if (!EncodeAndWrite(_encoder.get(), _stream, output, _frame.get())) {
@@ -1406,7 +1418,10 @@ private:
 		StillSource &&still,
 		std::vector<Layer> &&overlay,
 		int bitrate,
-		Fn<bool(float64)> progress) {
+		Fn<bool(float64)> progress,
+		// Mokagram: optional per-frame painter for music stories.
+		Fn<void(QPainter&, crl::time)> draw = nullptr,
+		crl::time sceneDuration = 0) {
 	if (still.base.isNull() || still.duration <= 0) {
 		return {};
 	}
@@ -1504,12 +1519,24 @@ private:
 		{
 			auto p = QPainter(&canvas);
 			p.setRenderHint(QPainter::SmoothPixmapTransform);
-			p.drawImage(0, 0, base);
+			// Mokagram: render at the encoded timestamp, independent of UI playback.
+			if (draw) {
+				p.save();
+				draw(p, position);
+				p.restore();
+			} else {
+				p.drawImage(0, 0, base);
+			}
 			for (auto index = 0; index != int(overlay.size()); ++index) {
+				// Mokagram: each story has its own mascot and local clock.
+				if (sceneDuration > 0 && position / sceneDuration != index) {
+					continue;
+				}
 				if (const auto &player = players[index]) {
 					const auto &entity = std::get<AnimatedEntity>(
 						overlay[index]);
-					const auto frame = player->frameAt(position);
+					const auto frame = player->frameAt(
+						sceneDuration > 0 ? position % sceneDuration : position);
 					const auto &cutout = entity.cutout;
 					if (frame.isNull() && !cutout) {
 						continue;
@@ -1591,7 +1618,8 @@ private:
 		const auto until = crl::time(
 			base::SafeRound(framesCount * 1000. / fps));
 		if (!music->writeUntil(output.get(), until)
-			|| !music->finish(output.get())) {
+			|| !music->finish(output.get())
+			|| (draw && !music->audible())) {
 			return {};
 		}
 	}
@@ -2883,6 +2911,18 @@ Result Run(Job &&job, Fn<bool(float64)> progress) {
 			job.bitrate,
 			std::move(progress));
 	});
+}
+
+// Mokagram: use the existing MP4 muxer, AAC mixer and animated sticker decoder.
+Result RunAnimated(
+		StillSource &&source,
+		std::vector<Layer> &&overlay,
+		Fn<void(QPainter&, crl::time)> draw,
+		Fn<bool(float64)> progress,
+		crl::time sceneDuration) {
+	if (!draw || source.music.empty()) return {};
+	return EncodeStill(std::move(source), std::move(overlay), 0,
+		std::move(progress), std::move(draw), sceneDuration);
 }
 
 Result RunWebmSticker(

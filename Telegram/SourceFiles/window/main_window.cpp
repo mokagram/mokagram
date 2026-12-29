@@ -28,7 +28,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_account.h" // Account::sessionValue.
 #include "main/main_domain.h"
 #include "main/main_session.h"
-#include "main/main_session_settings.h"
 #include "mainwidget.h" // session->content()->windowShown().
 #include "platform/platform_specific.h"
 #include "platform/platform_window_title.h"
@@ -229,12 +228,16 @@ QIcon CreateSupportIcon(Main::Session *session) {
 
 QIcon CreateIcon(Main::Session *session, bool returnNullIfDefault) {
 	const auto supportIcon = CreateSupportIcon(session);
-	if (!supportIcon.isNull() || returnNullIfDefault) {
+	if (!supportIcon.isNull()) {
 		return supportIcon;
 	}
 
+	// Mokagram: restore the selected Dock icon before falling back to macOS.
 	if (const auto custom = Mokagram::Misc::CustomAppIcon(); !custom.isNull()) {
 		return custom;
+	}
+	if (returnNullIfDefault) {
+		return QIcon();
 	}
 
 	const auto officialIcon = QIcon(
@@ -528,6 +531,7 @@ bool MainWindow::hideNoQuit() {
 	if (workMode == Mode::TrayOnly || workMode == Mode::WindowAndTray) {
 		if (minimizeToTray()) {
 			if (const auto controller = sessionController()) {
+				controller->closeNews();
 				controller->clearSectionStack();
 			}
 			return true;
@@ -547,6 +551,7 @@ bool MainWindow::hideNoQuit() {
 	controller().updateIsActiveBlur();
 	updateGlobalMenu();
 	if (const auto controller = sessionController()) {
+		controller->closeNews();
 		controller->clearSectionStack();
 	}
 	return true;
@@ -569,6 +574,9 @@ void MainWindow::updateIsActive() {
 	const auto isActive = computeIsActive();
 	if (_isActive != isActive) {
 		_isActive = isActive;
+		if (const auto controller = sessionController()) {
+			controller->notifyGifPauseLevelChanged();
+		}
 	}
 }
 
@@ -1001,15 +1009,14 @@ void MainWindow::updateTitle() {
 		? TitleFromSeparateSharedMedia(settings, session->windowId())
 		: QString();
 	if (!separateSharedMediaTitle.isEmpty()) {
-		setTitle(separateSharedMediaTitle + suffix);
+		setDialogTitle(separateSharedMediaTitle + suffix, nullptr);
 		return;
 	}
-	const auto key = (session && !settings.hideChatName)
-		? session->activeChatCurrent()
-		: Dialogs::Key();
+	const auto key = session ? session->activeChatCurrent() : Dialogs::Key();
 	const auto thread = key ? key.thread() : nullptr;
-	if (!thread) {
-		setTitle((user.isEmpty() ? u"Telegram"_q : user) + added + suffix);
+	if (!thread || settings.hideChatName) {
+		const auto title = user.isEmpty() ? u"Telegram"_q : user;
+		setDialogTitle(title + added + suffix, thread);
 		return;
 	}
 	const auto history = thread->owningHistory();
@@ -1029,7 +1036,11 @@ void MainWindow::updateTitle() {
 		: !added.isEmpty()
 		? u" \u2013"_q
 		: QString();
-	setTitle(primary + middle + added + suffix);
+	setDialogTitle(primary + middle + added + suffix, thread);
+}
+
+void MainWindow::setDialogTitle(const QString &text, Data::Thread *) {
+	setTitle(text);
 }
 
 QRect MainWindow::computeDesktopRect() const {

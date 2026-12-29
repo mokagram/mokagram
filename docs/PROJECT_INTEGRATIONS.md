@@ -74,10 +74,6 @@
 - `Telegram/SourceFiles/mainwindow.cpp`: `mokagram_effects.h`:9
 - `Telegram/SourceFiles/window/section_widget.cpp`: `mokagram_effects.h`:9
 
-## feed
-
-- `Telegram/SourceFiles/window/window_main_menu.cpp`: `mokagram_feed.h`:22
-
 ## forward
 
 - `Telegram/SourceFiles/apiwrap.cpp`: `mokagram_copy_forward.h`:9

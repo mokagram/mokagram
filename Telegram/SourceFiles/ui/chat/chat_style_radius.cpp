@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/chat/chat_style_radius.h"
 
 #include "base/options.h"
+#include "mokagram/appearance/mokagram_appearance.h"
 #include "ui/chat/message_bubble.h"
 
 #include "styles/style_chat.h"
@@ -27,13 +28,15 @@ base::options::toggle UseSmallMsgBubbleRadius({
 const char kOptionUseSmallMsgBubbleRadius[] = "use-small-msg-bubble-radius";
 
 int BubbleRadiusSmall() {
-	return st::bubbleRadiusSmall;
+	return Mokagram::Appearance::UseMaterial3()
+		? style::ConvertScale(8)
+		: st::bubbleRadiusSmall;
 }
 
 int BubbleRadiusLarge() {
 	static const auto result = [] {
 		if (UseSmallMsgBubbleRadius.value()) {
-			return st::bubbleRadiusSmall;
+			return BubbleRadiusSmall();
 		} else {
 			return st::bubbleRadiusLarge;
 		}

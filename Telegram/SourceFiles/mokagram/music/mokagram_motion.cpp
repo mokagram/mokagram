@@ -11,6 +11,7 @@
 
 #include <crl/crl.h>
 #include <crl/crl_queue.h>
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <map>
@@ -47,6 +48,10 @@ namespace {
 constexpr auto kMaxVideo = qint64(24 * 1024 * 1024);
 constexpr auto kMaxText = qint64(6 * 1024 * 1024);
 constexpr auto kRedirect = "http://127.0.0.1:8899/mokagram";
+
+[[nodiscard]] bool HasMp4FileTypeBox(const QByteArray &bytes) {
+	return bytes.size() >= 8 && !std::memcmp(bytes.constData() + 4, "ftyp", 4);
+}
 
 struct Session {
 	quint64 generation = 0;
@@ -97,23 +102,56 @@ bool &MotionCacheNeedsTrim() {
 }
 
 void TrimCache(const QString &protectPath) {
+	constexpr auto kCacheBytes = qint64(256 * 1024 * 1024);
 	const auto dir = QDir(CacheDir());
-	const auto files = dir.entryInfoList({ u"*.mp4"_q }, QDir::Files, QDir::Time);
-	auto retained = qint64(0);
-	const auto protectedFile = [&](const QFileInfo &file) {
-		return file.absoluteFilePath() == protectPath
-			|| PendingMotionFiles().contains(file.absoluteFilePath());
+	const auto names = QStringList{ u"*.mp4"_q };
+	const auto files = dir.entryInfoList(names, QDir::Files, QDir::Unsorted);
+	const auto isProtected = [&](const QString &path) {
+		return path == protectPath || PendingMotionFiles().contains(path);
 	};
+	auto total = qint64(0);
+	auto retained = qint64(0);
 	for (const auto &file : files) {
-		if (protectedFile(file)) retained += file.size();
+		const auto size = file.size();
+		total += size;
+		if (isProtected(file.absoluteFilePath())) retained += size;
 	}
-	MotionCacheNeedsTrim() = retained > 256 * 1024 * 1024;
+	MotionCacheNeedsTrim() = retained > kCacheBytes;
+	if (total <= kCacheBytes) {
+		return;
+	}
+
+	struct Candidate {
+		QString path;
+		QString name;
+		QDateTime modified;
+		qint64 size = 0;
+	};
+	auto candidates = std::vector<Candidate>();
 	for (const auto &file : files) {
-		if (protectedFile(file)) continue;
-		retained += file.size();
-		if (retained > 256 * 1024 * 1024) {
-			QFile::remove(file.absoluteFilePath());
+		auto path = file.absoluteFilePath();
+		if (isProtected(path)) continue;
+		auto modified = file.lastModified();
+		if (!modified.isValid()) {
+			// Leave unusual timestamps to the same Qt ordering as before.
+			for (const auto &entry : dir.entryInfoList(names, QDir::Files, QDir::Time)) {
+				const auto sortedPath = entry.absoluteFilePath();
+				if (isProtected(sortedPath)) continue;
+				retained += entry.size();
+				if (retained > kCacheBytes) QFile::remove(sortedPath);
+			}
+			return;
 		}
+		candidates.push_back({
+			std::move(path), file.fileName(), std::move(modified), file.size() });
+	}
+	// QDir::Time orders newest first and breaks ties by case-sensitive name.
+	std::sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) {
+		return a.modified == b.modified ? a.name < b.name : a.modified > b.modified;
+	});
+	for (const auto &file : candidates) {
+		retained += file.size;
+		if (retained > kCacheBytes) QFile::remove(file.path);
 	}
 }
 
@@ -146,6 +184,14 @@ void Request(
 	const auto reply = body.isEmpty()
 		? Network().get(request)
 		: Network().post(request, body);
+	// The finished handler reads the entire response. Stop buffering as soon as
+	// the bytes delivered by Qt exceed the same limit used by that handler.
+	reply->setReadBufferSize(limit + 1);
+	QObject::connect(reply, &QNetworkReply::readyRead, reply, [=] {
+		if (!reply->isFinished() && reply->bytesAvailable() > limit) {
+			reply->abort();
+		}
+	});
 	QObject::connect(context, &QObject::destroyed, reply, [=] {
 		QObject::disconnect(reply, nullptr, context, nullptr);
 		reply->abort();
@@ -419,9 +465,10 @@ private:
 			const auto songs = QJsonDocument::fromJson(bytes).object()
 				.value(u"results"_q).toObject().value(u"songs"_q).toObject()
 				.value(u"data"_q).toArray();
+			const auto matcher = MotionProtocol::TrackMatcher(_title, _artist, _duration);
 			for (const auto &song : songs) {
 				const auto attributes = song.toObject().value(u"attributes"_q).toObject();
-				if (!MotionProtocol::MatchesTrack(_title, _artist, _duration,
+				if (!matcher.matches(
 					attributes.value(u"name"_q).toString(),
 					attributes.value(u"artistName"_q).toString(),
 					attributes.value(u"durationInMillis"_q).toInteger())) continue;
@@ -507,6 +554,12 @@ private:
 			return;
 		}
 		const auto part = _parts[_part];
+		const auto remaining = kMaxVideo - _video.size();
+		if (remaining <= 0 || part.length > remaining) {
+			_video.clear();
+			nextAppleAlbum();
+			return;
+		}
 		const auto range = part.length > 0 ? "bytes=" + QByteArray::number(part.offset)
 			+ '-' + QByteArray::number(part.offset + part.length - 1) : QByteArray();
 		Request(_requests.get(), part.url, [=](QByteArray bytes, int status) {
@@ -517,10 +570,17 @@ private:
 				nextAppleAlbum();
 				return;
 			}
+			const auto hasHeader = _video.size() >= 8;
 			_video.append(bytes);
+			// Don't fetch the remaining parts of a file that save() would reject.
+			if (!hasHeader && _video.size() >= 8 && !HasMp4FileTypeBox(_video)) {
+				_video.clear();
+				nextAppleAlbum();
+				return;
+			}
 			++_part;
 			downloadPart();
-		}, {}, {}, {}, range, kMaxVideo - _video.size());
+		}, {}, {}, {}, range, part.length > 0 ? part.length : remaining);
 	}
 
 	void save(const QString &source, QByteArray bytes, Fn<void(QString)> done) {
@@ -531,7 +591,7 @@ private:
 			if (cancelled->load(std::memory_order_relaxed)) return;
 			auto result = QString();
 			if (bytes.size() >= 12 && bytes.size() <= kMaxVideo
-				&& !std::memcmp(bytes.constData() + 4, "ftyp", 4)) {
+				&& HasMp4FileTypeBox(bytes)) {
 				QDir().mkpath(QFileInfo(target).absolutePath());
 				auto file = QSaveFile(target);
 				if (file.open(QIODevice::WriteOnly)
@@ -581,13 +641,14 @@ private:
 				if (status == 401) Tokens().spotifyExpires = 0;
 				const auto tracks = QJsonDocument::fromJson(bytes).object()
 					.value(u"tracks"_q).toObject().value(u"items"_q).toArray();
+				const auto matcher = MotionProtocol::TrackMatcher(_title, _artist, _duration);
 				for (const auto &value : tracks) {
 					const auto track = value.toObject();
 					auto artists = QStringList();
 					for (const auto &artist : track.value(u"artists"_q).toArray()) {
 						artists.push_back(artist.toObject().value(u"name"_q).toString());
 					}
-					if (!MotionProtocol::MatchesTrack(_title, _artist, _duration,
+					if (!matcher.matches(
 						track.value(u"name"_q).toString(), artists.join(' '),
 						track.value(u"duration_ms"_q).toInteger())) continue;
 					const auto uri = track.value(u"uri"_q).toString();

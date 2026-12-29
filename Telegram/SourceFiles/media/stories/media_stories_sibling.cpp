@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/stories/media_stories_sibling.h"
+#include "media/view/media_view_appearance.h"
 
 #include "base/weak_ptr.h"
 #include "data/data_document.h"
@@ -21,8 +22,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/stories/media_stories_view.h"
 #include "media/streaming/media_streaming_instance.h"
 #include "media/streaming/media_streaming_player.h"
+#include "platform/platform_specific.h"
 #include "ui/painter.h"
 
+#include "styles/style_basic.h"
 #include "styles/style_media_view.h"
 
 namespace Media::Stories {
@@ -44,6 +47,14 @@ constexpr auto kSiblingScaleOver = 0.05;
 	return (i != end(source.ids) && i->id == suggestedId)
 		? suggestedId
 		: source.toOpen().id;
+}
+
+[[nodiscard]] bool HidesPreview(not_null<PeerData*> peer, FullStoryId id) {
+	if (!Platform::ScreenshotProtectionSupported()) {
+		return false;
+	}
+	const auto maybeStory = peer->owner().stories().lookup(id);
+	return !maybeStory || (*maybeStory)->forbidsForward();
 }
 
 } // namespace
@@ -317,11 +328,15 @@ bool Sibling::shows(
 SiblingView Sibling::view(const SiblingLayout &layout, float64 over) {
 	const auto name = nameImage(layout);
 	return {
-		.image = _good.isNull() ? _blurred : _good,
+		.image = (HidesPreview(_peer, _id)
+			? Image::BlankMedia()->original()
+			: _good.isNull()
+			? _blurred
+			: _good),
 		.layout = {
 			.geometry = layout.geometry,
 			.fade = kSiblingFade * (1 - over) + kSiblingFadeOver * over,
-			.radius = st::storiesRadius,
+			.radius = Media::View::StoryRadius(),
 		},
 		.userpic = userpicImage(layout),
 		.userpicPosition = layout.userpic.topLeft(),
@@ -393,7 +408,7 @@ QImage Sibling::nameImage(const SiblingLayout &layout) {
 			}
 			_nameImage.setDevicePixelRatio(ratio);
 			_nameImage.fill(Qt::transparent);
-			auto p = Painter(&_nameImage);
+			auto p = QPainter(&_nameImage);
 			auto hq = PainterHighQualityEnabler(p);
 			p.setFont(_nameStyle->font);
 			p.setPen(Qt::white);

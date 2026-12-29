@@ -13,6 +13,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtCore/QtEndian>
 
+#include <cstring>
+
 namespace Media {
 namespace Streaming {
 namespace {
@@ -143,14 +145,23 @@ bytes::const_span ParseCachedMap(
 }
 
 ParsedCacheEntry ParseCacheEntry(
-		bytes::const_span data,
+		QByteArray data,
 		int sliceNumber,
 		int64 size) {
 	auto result = ParsedCacheEntry();
-	const auto remaining = ParseCachedMap(
-		result.parts,
-		data,
-		MaxSliceSize(sliceNumber, size));
+	const auto maxSize = MaxSliceSize(sliceNumber, size);
+	const auto length = data.size();
+	// Mokagram: a single contiguous part can own the cache result directly.
+	const auto sharePart = length > 0
+		&& length <= kPartSize
+		&& length <= maxSize
+		&& IsContiguousSerialization(int(length), maxSize);
+	const auto remaining = sharePart
+		? bytes::const_span()
+		: ParseCachedMap(result.parts, bytes::make_span(data), maxSize);
+	if (sharePart) {
+		result.parts.try_emplace(uint32(0), std::move(data));
+	}
 	if (!sliceNumber && ComputeIsGoodHeader(size, result.parts)) {
 		result.included = PartsMap();
 		ParseCachedMap(*result.included, remaining, MaxSliceSize(1, size));
@@ -199,27 +210,17 @@ void CopyLoaded(
 
 template <int Size>
 bool Reader::StackIntVector<Size>::add(uint32 value) {
-	using namespace rpl::mappers;
-
-	const auto i = ranges::find_if(_storage, _1 == uint32(-1));
-	if (i == end(_storage)) {
+	// Mokagram: append in constant time without scanning for a sentinel.
+	if (_count == Size) {
 		return false;
 	}
-	*i = value;
-	const auto next = i + 1;
-	if (next != end(_storage)) {
-		*next = -1;
-	}
+	_storage[_count++] = value;
 	return true;
 }
 
 template <int Size>
 auto Reader::StackIntVector<Size>::values() const {
-	using namespace rpl::mappers;
-
-	return ranges::views::all(
-		_storage
-	) | ranges::views::take_while(_1 != uint32(-1));
+	return ranges::make_subrange(_storage.begin(), _storage.begin() + _count);
 }
 
 struct Reader::CacheHelper {
@@ -288,7 +289,8 @@ auto Reader::Slice::prepareFill(
 	if (after == begin(parts)) {
 		result.offsetsFromLoader = offsetsFromLoader(
 			fromOffset,
-			preloadTillOffset);
+			preloadTillOffset,
+			after);
 		return result;
 	}
 
@@ -305,7 +307,12 @@ auto Reader::Slice::prepareFill(
 	if (haveTill < till) {
 		result.offsetsFromLoader = offsetsFromLoader(
 			haveTill,
-			preloadTillOffset);
+			preloadTillOffset,
+			ranges::lower_bound(
+				parts,
+				haveTill,
+				ranges::less(),
+				&PartsMap::value_type::first));
 		return result;
 	}
 	result.ready = true;
@@ -313,20 +320,18 @@ auto Reader::Slice::prepareFill(
 	result.finish = finish;
 	result.offsetsFromLoader = offsetsFromLoader(
 		tillPart * kPartSize,
-		preloadTillOffset);
+		preloadTillOffset,
+		finish);
 	return result;
 }
 
-auto Reader::Slice::offsetsFromLoader(uint32 from, uint32 till) const
+auto Reader::Slice::offsetsFromLoader(
+		uint32 from,
+		uint32 till,
+		PartsMap::const_iterator check) const
 -> StackIntVector<Reader::kLoadFromRemoteMax> {
+	// Mokagram: use the caller's known lower iterator instead of searching again.
 	auto result = StackIntVector<kLoadFromRemoteMax>();
-
-	const auto after = ranges::upper_bound(
-		parts,
-		from,
-		ranges::less(),
-		&PartsMap::value_type::first);
-	auto check = (after == begin(parts)) ? after : (after - 1);
 	const auto end = parts.end();
 	for (auto offset = from; offset != till; offset += kPartSize) {
 		while (check != end && check->first < offset) {
@@ -705,15 +710,16 @@ bool Reader::Slices::readCacheForDownloaderRequired(uint32 offset) {
 }
 
 void Reader::Slices::markSliceUsed(int sliceIndex) {
+	// Mokagram: sequential reads usually remain in the newest slice.
+	if (!_usedSlices.empty() && _usedSlices.back() == sliceIndex) {
+		return;
+	}
 	const auto i = ranges::find(_usedSlices, sliceIndex);
 	const auto end = _usedSlices.end();
 	if (i == end) {
 		_usedSlices.push_back(sliceIndex);
 	} else {
-		const auto next = i + 1;
-		if (next != end) {
-			std::rotate(i, next, end);
-		}
+		std::rotate(i, i + 1, end);
 	}
 }
 
@@ -781,10 +787,14 @@ Reader::SerializedSlice Reader::Slices::serializeAndUnloadSlice(
 		: FindNotLoadedStart(slice.parts, 0);
 	const auto continuous = (continuousTill > slice.parts.back().first);
 	if (continuous) {
-		// All data is continuous.
-		result.data.reserve(count * kPartSize);
-		for (const auto &[offset, part] : slice.parts) {
-			result.data.append(part);
+		// Mokagram: a single part can share its existing storage.
+		if (count == 1) {
+			result.data = slice.parts.begin()->second;
+		} else {
+			result.data.reserve(continuousTill);
+			for (const auto &[offset, part] : slice.parts) {
+				result.data.append(part);
+			}
 		}
 	} else {
 		result.data = serializeComplexSlice(slice);
@@ -950,7 +960,9 @@ void Reader::loadForDownloader(
 		_attachedDownloader = downloader;
 		_loader->attachDownloader(downloader);
 	}
-	_downloaderOffsetRequests.emplace(uint32(offset));
+	_downloaderBatch.with([&](DownloaderBatch &value) {
+		value.requests.push_back(uint32(offset));
+	});
 	// Will be processed in continueDownloaderFromMainThread()
 	// from StreamedFileDownloader::requestParts().
 }
@@ -958,7 +970,9 @@ void Reader::loadForDownloader(
 void Reader::doneForDownloader(int64 offset) {
 	Expects(offset >= 0 && offset <= std::numeric_limits<uint32>::max());
 
-	_downloaderOffsetAcks.emplace(offset);
+	_downloaderBatch.with([&](DownloaderBatch &value) {
+		value.acks.push_back(uint32(offset));
+	});
 	// Will be processed in continueDownloaderFromMainThread()
 	// from StreamedFileDownloader::requestParts().
 }
@@ -966,44 +980,24 @@ void Reader::doneForDownloader(int64 offset) {
 void Reader::cancelForDownloader(
 		not_null<Storage::StreamedFileDownloader*> downloader) {
 	if (_attachedDownloader == downloader) {
-		_downloaderOffsetRequests.take();
+		_downloaderBatch.with([](DownloaderBatch &value) {
+			value = DownloaderBatch{ .reset = true };
+		});
 		_attachedDownloader = nullptr;
 		_loader->clearAttachedDownloader();
 	}
 }
 
-void Reader::enqueueDownloaderOffsets() {
-	auto offsets = _downloaderOffsetRequests.take();
+void Reader::enqueueDownloaderOffsets(std::deque<uint32> &&offsets) {
 	if (!empty(offsets)) {
 		if (!empty(_offsetsForDownloader)) {
 			_offsetsForDownloader.insert(
 				end(_offsetsForDownloader),
 				std::make_move_iterator(begin(offsets)),
 				std::make_move_iterator(end(offsets)));
-			checkForDownloaderChange(offsets.size() + 1);
 		} else {
 			_offsetsForDownloader = std::move(offsets);
-			checkForDownloaderChange(offsets.size());
 		}
-	}
-}
-
-void Reader::checkForDownloaderChange(int checkItemsCount) {
-	Expects(checkItemsCount <= _offsetsForDownloader.size());
-
-	// If a requested offset is less-or-equal of some previously requested
-	// offset, it means that the downloader was changed, ignore old offsets.
-	const auto end = _offsetsForDownloader.end();
-	const auto changed = std::adjacent_find(
-		end - checkItemsCount,
-		end,
-		[](uint32 first, uint32 second) { return (second <= first); });
-	if (changed != end) {
-		_offsetsForDownloader.erase(
-			begin(_offsetsForDownloader),
-			changed + 1);
-		_downloaderReadCache.clear();
-		_downloaderOffsetAcks.take();
 	}
 }
 
@@ -1043,9 +1037,17 @@ void Reader::checkForDownloaderReadyOffsets() {
 
 void Reader::processDownloaderRequests() {
 	processCacheResults();
-	enqueueDownloaderOffsets();
+	auto batch = _downloaderBatch.with([](DownloaderBatch &value) {
+		return base::take(value);
+	});
+	if (batch.reset) {
+		_offsetsForDownloader.clear();
+		_downloaderOffsetsRequested.clear();
+		_downloaderReadCache.clear();
+	}
+	enqueueDownloaderOffsets(std::move(batch.requests));
 	checkForDownloaderReadyOffsets();
-	pruneDoneDownloaderRequests();
+	pruneDoneDownloaderRequests(batch.acks);
 	if (!empty(_offsetsForDownloader)) {
 		pruneDownloaderCache(_offsetsForDownloader.front());
 		sendDownloaderRequests();
@@ -1062,8 +1064,9 @@ void Reader::pruneDownloaderCache(uint32 minimalOffset) {
 	_downloaderReadCache.erase(_downloaderReadCache.begin(), removeTill);
 }
 
-void Reader::pruneDoneDownloaderRequests() {
-	for (const auto done : _downloaderOffsetAcks.take()) {
+void Reader::pruneDoneDownloaderRequests(
+		const std::deque<uint32> &offsets) {
+	for (const auto done : offsets) {
 		_downloaderOffsetsRequested.remove(done);
 		const auto i = ranges::find(_offsetsForDownloader, done);
 		if (i != end(_offsetsForDownloader)) {
@@ -1138,6 +1141,16 @@ bool Reader::isRemoteLoader() const {
 	return _loader->baseCacheKey().valid();
 }
 
+void Reader::RemoveFromCache(
+		not_null<Storage::Cache::Database*> cache,
+		Storage::Cache::Key baseKey,
+		int64 size) {
+	const auto count = SlicesCount(uint32(std::max(size, int64())));
+	for (auto number = 0; number <= count; ++number) {
+		cache->remove({ baseKey.high, baseKey.low + number });
+	}
+}
+
 std::shared_ptr<Reader::CacheHelper> Reader::InitCacheHelper(
 		Storage::Cache::Key baseKey) {
 	if (!baseKey) {
@@ -1168,7 +1181,7 @@ void Reader::readFromCache(int sliceNumber) {
 			sizes = std::move(sizes)
 		]() mutable{
 			auto entry = ParseCacheEntry(
-				bytes::make_span(result),
+				std::move(result),
 				sliceNumber,
 				size);
 			if (const auto strong = cache.lock()) {
@@ -1191,6 +1204,8 @@ void Reader::readFromCache(int sliceNumber) {
 	};
 	auto keys = std::vector<Storage::Cache::Key>();
 	const auto count = _slices.requestSliceSizesCount();
+	// Mokagram: the cache already provided the exact number of keys.
+	keys.reserve(count);
 	for (auto i = 0; i != count; ++i) {
 		keys.push_back(_cacheHelper->key(i + 1));
 	}
@@ -1423,21 +1438,27 @@ Reader::~Reader() {
 
 QByteArray SerializeComplexPartsMap(
 		const base::flat_map<uint32, QByteArray> &parts) {
-	auto result = QByteArray();
+	// Mokagram: allocate the exact record once, then fill it in order.
 	const auto count = parts.size();
 	const auto intSize = sizeof(int32);
-	result.reserve(count * kPartSize + 2 * intSize * (count + 1));
-	const auto appendInt = [&](int value) {
-		auto serialized = int32(value);
-		result.append(
-			reinterpret_cast<const char*>(&serialized),
-			intSize);
-	};
-	appendInt(count);
+	auto size = qsizetype(intSize) * (1 + 2 * count);
 	for (const auto &[offset, part] : parts) {
-		appendInt(offset);
-		appendInt(part.size());
-		result.append(part);
+		size += part.size();
+	}
+	auto result = QByteArray(size, Qt::Uninitialized);
+	auto out = result.data();
+	const auto writeInt = [&](int32 value) {
+		std::memcpy(out, &value, intSize);
+		out += intSize;
+	};
+	writeInt(count);
+	for (const auto &[offset, part] : parts) {
+		writeInt(int32(offset));
+		writeInt(int32(part.size()));
+		if (!part.isEmpty()) {
+			std::memcpy(out, part.constData(), part.size());
+			out += part.size();
+		}
 	}
 	return result;
 }

@@ -13,17 +13,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "apiwrap.h"
 #include "lang/lang_keys.h"
 #include "api/api_user_privacy.h"
-#include "apiwrap.h"
 #include "boxes/edit_privacy_box.h"
-#include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "settings/sections/settings_privacy_security.h"
 #include "ui/vertical_list.h"
 #include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/plugins/mokagram_plugin_install.h"
 #include "mokagram/ui/mokagram_box_parts.h"
+#include "settings/settings_common.h"
+#include "settings/settings_common_session.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
+#include "ui/widgets/labels.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/wrap/padding_wrap.h"
@@ -32,6 +33,26 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "styles/style_settings.h"
 #include "styles/style_window.h"
+
+namespace Settings {
+
+PreviewRow AbstractSectionFactory::buildPreview(
+		not_null<Ui::VerticalLayout*> container,
+		not_null<Window::SessionController*> controller,
+		const QString &controlId,
+		Fn<void(Type)> showOther) const {
+	const auto &registry = Builder::SearchRegistry::Instance();
+	const auto builder = registry.builder(this);
+	return builder
+		? builder->buildPreview(
+			container,
+			controller,
+			controlId,
+			std::move(showOther))
+		: PreviewRow();
+}
+
+} // namespace Settings
 
 namespace Settings::Builder {
 
@@ -260,6 +281,53 @@ struct CornerKey {
 } // namespace
 namespace {
 
+not_null<Ui::SettingsButton*> AddPreviewAction(
+		not_null<Ui::VerticalLayout*> container,
+		const HighlightEntry &entry) {
+	const auto original = entry.previewButton.data();
+	const auto button = AddButtonWithIcon(
+		container,
+		rpl::single(entry.previewActionTitle),
+		st::settingsButtonNoIcon,
+		{});
+	button->setClickedCallback(crl::guard(original, [=] {
+		original->clicked(Qt::NoModifier, Qt::LeftButton);
+	}));
+	QObject::connect(
+		original,
+		&QObject::destroyed,
+		button.get(),
+		&QObject::deleteLater);
+	return button;
+}
+
+void AddPreviewValue(
+		not_null<Ui::SettingsButton*> button,
+		rpl::producer<QString> value) {
+	const auto &st = button->st();
+	const auto height = st.rightLabel.style.font->height;
+	auto padding = st.padding;
+	padding.setBottom(padding.bottom() + height);
+	button->setPaddingOverride(padding);
+	const auto label = Ui::CreateChild<Ui::FlatLabel>(
+		button.get(),
+		st.rightLabel);
+	label->setAttribute(Qt::WA_TransparentForMouseEvents);
+	rpl::combine(
+		button->sizeValue(),
+		std::move(value)
+	) | rpl::on_next([=, &st](QSize size, const QString &text) {
+		label->setText(text);
+		const auto width = size.width()
+			- st.padding.left()
+			- st.padding.right();
+		label->resizeToWidth(std::max(width, 1));
+		label->moveToLeft(
+			st.padding.left(),
+			size.height() - padding.bottom());
+	}, label->lifetime());
+}
+
 [[nodiscard]] QString ResolveTitle(rpl::producer<QString> title) {
 	auto result = QString();
 	auto lifetime = rpl::lifetime();
@@ -276,46 +344,115 @@ namespace {
 BuildHelper::BuildHelper(
 	SectionMeta &&meta,
 	FnMut<void(SectionBuilder&)> method)
-: build([=](
-		not_null<Ui::VerticalLayout*> container,
-		not_null<Window::SessionController*> controller,
-		Fn<void(Type)> showOther,
-		rpl::producer<> showFinished) {
-	auto &lifetime = container->lifetime();
-	const auto highlights = lifetime.make_state<HighlightRegistry>();
-	const auto isPaused = Window::PausedIn(
-		controller,
-		Window::GifPauseReason::Layer);
-	auto builder = SectionBuilder(WidgetContext{
-		.container = static_cast<Ui::VerticalLayout*>(
-			container->add(object_ptr<Ui::OverrideMargins>(
-				container,
-				object_ptr<Ui::VerticalLayout>(container)))->entity()),
-		.controller = controller,
-		.showOther = std::move(showOther),
-		.isPaused = isPaused,
-		.highlights = highlights,
-	});
-	_method(builder);
-
-	std::move(showFinished) | rpl::on_next([=] {
-		for (const auto &[id, entry] : *highlights) {
-			if (entry.widget) {
-				controller->checkHighlightControl(
-					id,
-					entry.widget,
-					base::duplicate(entry.args));
-			}
-		}
-	}, lifetime);
-})
+: build(Build([this](SectionBuilder &builder) { _method(builder); }))
 , _meta(std::move(meta))
 , _method(std::move(method)) {
 	Expects(_method != nullptr);
 
-	SearchRegistry::Instance().add(
-		&_meta,
-		[=](not_null<::Main::Session*> session) { return index(session); });
+	SearchRegistry::Instance().add(&_meta, this);
+}
+
+PreviewRow BuildHelper::buildPreview(
+		not_null<Ui::VerticalLayout*> container,
+		not_null<Window::SessionController*> controller,
+		const QString &controlId,
+		Fn<void(Type)> showOther) const {
+	if (controlId.isEmpty()
+		|| !ranges::contains(
+			index(&controller->session()),
+			controlId,
+			&SearchEntry::id)) {
+		return {};
+	}
+	return BuildPreview(
+		container,
+		controller,
+		controlId,
+		title(),
+		std::move(showOther),
+		[=](SectionBuilder &builder) { _method(builder); });
+}
+
+PreviewRow BuildHelper::BuildPreview(
+		not_null<Ui::VerticalLayout*> container,
+		not_null<Window::SessionController*> controller,
+		const QString &controlId,
+		QString sectionTitle,
+		Fn<void(Type)> showOther,
+		FnMut<void(SectionBuilder&)> method) {
+	auto &lifetime = container->lifetime();
+	const auto highlights = lifetime.make_state<HighlightRegistry>(controlId);
+	auto content = object_ptr<Ui::VerticalLayout>(container);
+	auto wrapper = object_ptr<Ui::OverrideMargins>(
+		container,
+		std::move(content));
+	const auto inner = container->add(std::move(wrapper))->entity();
+	auto context = WidgetContext{
+		.container = static_cast<Ui::VerticalLayout*>(inner),
+		.controller = controller,
+		.showOther = std::move(showOther),
+		.isPaused = Window::PausedIn(
+			controller,
+			Window::GifPauseReason::Layer),
+		.highlights = highlights,
+	};
+	auto builder = SectionBuilder(std::move(context));
+	method(builder);
+	for (const auto &[id, entry] : *highlights) {
+		const auto widget = dynamic_cast<Ui::RpWidget*>(entry.widget.data());
+		if (widget
+			&& widget->isVisibleTo(container)
+			&& !dynamic_cast<Ui::FlatLabel*>(widget)) {
+			return {
+				(entry.previewButton
+					? AddPreviewAction(container, entry).get()
+					: widget),
+				(entry.previewTitle.isEmpty()
+					? sectionTitle
+					: entry.previewTitle),
+			};
+		}
+	}
+	return {};
+}
+
+SectionBuildMethod BuildHelper::Build(Fn<void(SectionBuilder&)> method) {
+	return [method = std::move(method)](
+		not_null<Ui::VerticalLayout*> container,
+		not_null<Window::SessionController*> controller,
+		Fn<void(Type)> showOther,
+		rpl::producer<> showFinished) {
+		auto &lifetime = container->lifetime();
+		const auto highlights = lifetime.make_state<HighlightRegistry>();
+		const auto isPaused = Window::PausedIn(
+			controller,
+			Window::GifPauseReason::Layer);
+		const auto inner = container->add(
+			object_ptr<Ui::OverrideMargins>(
+				container,
+				object_ptr<Ui::VerticalLayout>(container)));
+		auto context = WidgetContext{
+			.container = static_cast<Ui::VerticalLayout*>(inner->entity()),
+			.controller = controller,
+			.showOther = std::move(showOther),
+			.isPaused = isPaused,
+			.highlights = highlights,
+			.showFinished = rpl::duplicate(showFinished),
+		};
+		auto builder = SectionBuilder(std::move(context));
+		method(builder);
+
+		std::move(showFinished) | rpl::on_next([=] {
+			for (const auto &[id, entry] : *highlights) {
+				if (entry.widget) {
+					controller->checkHighlightControl(
+						id,
+						entry.widget,
+						base::duplicate(entry.args));
+				}
+			}
+		}, lifetime);
+	};
 }
 
 SearchRegistry &SearchRegistry::Instance() {
@@ -325,9 +462,16 @@ SearchRegistry &SearchRegistry::Instance() {
 
 void SearchRegistry::add(
 		not_null<const SectionMeta*> meta,
-		SearchEntriesIndexer indexer) {
+		not_null<const BuildHelper*> builder) {
 	_sections[meta->id] = meta;
-	_indexers.push_back({ meta->id, std::move(indexer) });
+	_builders[meta->id.get()] = builder;
+	_indexers.push_back(builder);
+}
+
+const BuildHelper *SearchRegistry::builder(
+		const AbstractSectionFactory *section) const {
+	const auto it = _builders.find(section);
+	return (it != _builders.end()) ? it->second : nullptr;
 }
 
 std::vector<SearchEntry> SearchRegistry::collectAll(
@@ -342,8 +486,8 @@ std::vector<SearchEntry> SearchRegistry::collectAll(
 			});
 		}
 	}
-	for (const auto &entry : _indexers) {
-		auto entries = entry.indexer(session);
+	for (const auto &builder : _indexers) {
+		auto entries = builder->index(session);
 		result.insert(result.end(), entries.begin(), entries.end());
 	}
 	return result;
@@ -368,6 +512,10 @@ QString SearchRegistry::sectionPath(Type sectionId, bool parentsOnly) const {
 		parts.pop_back();
 	}
 	return parts.join(u" > "_q);
+}
+
+QString BuildHelper::title() const {
+	return (*_meta.title)(tr::now);
 }
 
 std::vector<SearchEntry> BuildHelper::index(
@@ -463,6 +611,9 @@ Ui::VerticalLayout *SectionBuilder::scope(
 	auto result = (Ui::VerticalLayout*)nullptr;
 	v::match(_context, [&](WidgetContext &wctx) {
 		const auto outer = wctx.container;
+		const auto title = wctx.highlights
+			? wctx.highlights->subsectionTitle
+			: QString();
 		const auto toggled = (shown || hook);
 		const auto wrap = toggled
 			? outer->add(
@@ -483,6 +634,9 @@ Ui::VerticalLayout *SectionBuilder::scope(
 			hook(wrap);
 		}
 		wctx.container = outer;
+		if (wctx.highlights) {
+			wctx.highlights->subsectionTitle = title;
+		}
 		result = inner;
 	}, [&](const SearchContext &sctx) {
 		method();
@@ -496,18 +650,19 @@ Ui::RpWidget *SectionBuilder::add(
 	auto result = (Ui::RpWidget*)nullptr;
 	add([&](const BuildContext &ctx) {
 		v::match(ctx, [&](const WidgetContext &wctx) {
-			if (auto w = widget ? widget(wctx) : WidgetToAdd()) {
-				result = w.widget.data();
-				wctx.container->add(std::move(w.widget), w.margin, w.align);
+			auto w = widget ? widget(wctx) : WidgetToAdd();
+			if (!w) {
+				return;
+			}
+			result = w.widget.data();
+			wctx.container->add(std::move(w.widget), w.margin, w.align);
 
-				if (auto entry = search ? search() : SearchEntry()) {
-					if (wctx.highlights) {
-						wctx.highlights->push_back({
-							std::move(entry.id),
-							{ result, std::move(w.highlight) },
-						});
-					}
-				}
+			auto entry = search ? search() : SearchEntry();
+			if (entry && wctx.highlights) {
+				wctx.highlights->push_back({
+					std::move(entry.id),
+					{ result, std::move(w.highlight) },
+				});
 			}
 		}, [&](const SearchContext &sctx) {
 			if (auto entry = search ? search() : SearchEntry()) {
@@ -548,8 +703,16 @@ Ui::RpWidget *SectionBuilder::addControl(ControlArgs &&args) {
 Ui::SettingsButton *SectionBuilder::addButton(ButtonArgs &&args) {
 	EnsureGroup(_context);
 	const auto &st = args.st ? *args.st : st::settingsButton;
+	const auto context = std::get_if<WidgetContext>(&_context);
+	const auto preview = context
+		&& !args.id.isEmpty()
+		&& context->previewControlId() == args.id;
 	auto iconForSearch = IconDescriptor{ args.icon.icon };
-	const auto navigates = bool(args.onClick) && !args.label && !args.toggled && args.id != u"main/faq"_q;
+	const auto navigates = args.showChevron
+		&& args.onClick
+		&& !args.label
+		&& !args.toggled
+		&& args.id != u"main/faq"_q;
 	const auto factory = [&](not_null<Ui::VerticalLayout*> container) {
 		auto button = CreateButtonWithIcon(
 			args.container ? args.container : container.get(),
@@ -559,7 +722,9 @@ Ui::SettingsButton *SectionBuilder::addButton(ButtonArgs &&args) {
 		if (button && args.onClick) {
 			button->addClickHandler(std::move(args.onClick));
 		}
-		if (args.label) {
+		if (args.label && preview) {
+			AddPreviewValue(button.data(), std::move(args.label));
+		} else if (args.label) {
 			CreateRightLabel(
 				button.data(),
 				std::move(args.label),
@@ -627,6 +792,9 @@ Ui::SettingsButton *SectionBuilder::addSectionButton(SectionArgs &&args) {
 
 void SectionBuilder::addDivider() {
 	v::match(_context, [&](WidgetContext &ctx) {
+		if (ctx.highlights) {
+			ctx.highlights->subsectionTitle.clear();
+		}
 		if (!Mokagram::Appearance::UseMaterial3()) {
 			Ui::AddDivider(ctx.container);
 			return;
@@ -704,6 +872,12 @@ Ui::SettingsButton *SectionBuilder::addPremiumButton(PremiumButtonArgs &&args) {
 }
 
 Ui::SettingsButton *SectionBuilder::addPrivacyButton(PrivacyButtonArgs &&args) {
+	const auto context = std::get_if<WidgetContext>(&_context);
+	if (context
+		&& !context->previewControlId().isEmpty()
+		&& context->previewControlId() != args.id) {
+		return nullptr;
+	}
 	const auto controller = this->controller();
 	const auto session = this->session();
 
@@ -711,7 +885,9 @@ Ui::SettingsButton *SectionBuilder::addPrivacyButton(PrivacyButtonArgs &&args) {
 		.id = args.id,
 		.title = rpl::duplicate(args.title),
 		.st = &st::settingsButtonNoIcon,
-		.label = PrivacyButtonLabel(session, args.key),
+		.label = context
+			? PrivacyButtonLabel(session, args.key)
+			: nullptr,
 		.keywords = args.keywords,
 	});
 	if (button) {
@@ -775,7 +951,12 @@ void SectionBuilder::addSubsectionTitle(SubsectionTitleArgs &&args) {
 		}
 		const auto title = MakeOuterTitle(outer, rpl::duplicate(args.title));
 		ctx.container = BeginGroup(outer);
-		if (!args.id.isEmpty() && ctx.highlights) {
+		if (!ctx.previewControlId().isEmpty()) {
+			ctx.highlights->subsectionTitle = title->accessibilityName();
+		}
+		if (!args.id.isEmpty()
+			&& ctx.highlights
+			&& ctx.previewControlId().isEmpty()) {
 			ctx.highlights->push_back({
 				args.id,
 				{ title.get(), SubsectionTitleHighlight() },
@@ -788,22 +969,14 @@ void SectionBuilder::addSubsectionTitle(SubsectionTitleArgs &&args) {
 				.title = ResolveTitle(std::move(args.title)),
 				.keywords = std::move(args.keywords),
 				.section = ctx.sectionId,
+				.icon = std::move(args.icon),
 			});
 		}
 	});
 }
 
 void SectionBuilder::addSubsectionTitle(rpl::producer<QString> text) {
-	v::match(_context, [&](WidgetContext &ctx) {
-		auto outer = ctx.container;
-		HideEmptyGroup(outer);
-		if (const auto parent = GroupOuter(outer)) {
-			outer = parent;
-		}
-		MakeOuterTitle(outer, std::move(text));
-		ctx.container = BeginGroup(outer);
-	}, [](const SearchContext &) {
-	});
+	addSubsectionTitle({ .title = std::move(text) });
 }
 
 Ui::VerticalLayout *SectionBuilder::container() const {
@@ -812,6 +985,13 @@ Ui::VerticalLayout *SectionBuilder::container() const {
 	}, [](const SearchContext &) -> Ui::VerticalLayout* {
 		return nullptr;
 	});
+}
+
+bool SectionBuilder::needsControlData(QStringView id) const {
+	const auto ctx = std::get_if<WidgetContext>(&_context);
+	return ctx
+		&& (ctx->previewControlId().isEmpty()
+			|| ctx->previewControlId() == id);
 }
 
 Window::SessionController *SectionBuilder::controller() const {
@@ -838,6 +1018,12 @@ Fn<void(Type)> SectionBuilder::showOther() const {
 	});
 }
 
+rpl::producer<> SectionBuilder::showFinishes() const {
+	return v::match(_context, [](const WidgetContext &ctx) {
+		return rpl::duplicate(ctx.showFinished);
+	}, [](const SearchContext &) { return rpl::producer<>(); });
+}
+
 HighlightRegistry *SectionBuilder::highlights() const {
 	return v::match(_context, [](const WidgetContext &ctx) {
 		return ctx.highlights;
@@ -845,22 +1031,6 @@ HighlightRegistry *SectionBuilder::highlights() const {
 		return nullptr;
 	});
 }
-
-void SectionBuilder::registerHighlight(
-		QString id,
-		QWidget *widget,
-		HighlightArgs &&args) {
-	v::match(_context, [&](const WidgetContext &ctx) {
-		if (ctx.highlights && widget) {
-			ctx.highlights->push_back({
-				std::move(id),
-				{ widget, std::move(args) },
-			});
-		}
-	}, [](const SearchContext &) {
-	});
-}
-
 
 not_null<Ui::VerticalLayout*> MokaCard(
 		not_null<Ui::VerticalLayout*> outer,

@@ -136,6 +136,10 @@ struct BubbleWithGaps {
 	QRectF rect,
 	float64 radius,
 	float64 smoothing = 0.6);
+[[nodiscard]] BubbleRounding BubbleRoundingForPiece(
+	BubbleRounding rounding,
+	bool fromTop,
+	bool tillBottom);
 
 void PaintBubble(QPainter &p, const SimpleBubble &args);
 void PaintBubble(QPainter &p, const ComplexBubble &args);

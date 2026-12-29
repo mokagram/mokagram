@@ -23,7 +23,7 @@
 #include "media/media_audio_waveform.h"
 
 extern "C" {
-#include "tinyasr.h"
+#include "mokagram_tinyasr.h"
 }
 
 #include <QtCore/QDir>
@@ -303,10 +303,10 @@ void Recognize(
 	if (pcm.empty() || cancelled()) {
 		return;
 	}
-	const auto create = music ? &tinyasr_music_new : &tinyasr_file_new;
-	const auto file = std::unique_ptr<tinyasr_file, decltype(&tinyasr_file_free)>(
+	const auto create = music ? &moka_tinyasr_music_new : &moka_tinyasr_file_new;
+	const auto file = std::unique_ptr<tinyasr_file, decltype(&moka_tinyasr_file_free)>(
 		create(models, pcm.data(), pcm.size(), languages, 4),
-		&tinyasr_file_free);
+		&moka_tinyasr_file_free);
 	std::vector<float>().swap(pcm);
 	if (!file || cancelled()) {
 		return;
@@ -324,12 +324,12 @@ void Recognize(
 	}
 	while (!cancelled()) {
 		const auto piece = parallel
-			? tinyasr_music_next_parallel(file.get(), workers, &RunSongWindows, &*parallel)
-			: tinyasr_file_next(file.get());
+			? moka_tinyasr_music_next_parallel(file.get(), workers, &RunSongWindows, &*parallel)
+			: moka_tinyasr_file_next(file.get());
 		if (!piece || cancelled()) {
 			break;
 		}
-		consume(piece, music ? tinyasr_file_progress(file.get()) : 0.f);
+		consume(piece, music ? moka_tinyasr_file_progress(file.get()) : 0.f);
 	}
 }
 
@@ -439,7 +439,7 @@ public:
 		if (_thread.joinable()) {
 			_thread.join();
 		}
-		tinyasr_free(_models.load());
+		moka_tinyasr_free(_models.load());
 	}
 
 	bool init() {
@@ -468,7 +468,7 @@ public:
 		const auto asrBytes = asrFile.readAll();
 		const auto vadBytes = vadFile.readAll();
 		char error[512] = {};
-		const auto models = tinyasr_load(
+		const auto models = moka_tinyasr_load(
 			reinterpret_cast<const uint8_t*>(asrBytes.constData()), asrBytes.size(),
 			reinterpret_cast<const uint8_t*>(vadBytes.constData()), vadBytes.size(),
 			error, sizeof(error));

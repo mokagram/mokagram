@@ -6,9 +6,9 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/media/info_media_inner_widget.h"
+#include "info/profile/info_profile_style.h"
 
 #include <rpl/flatten_latest.h>
-#include "boxes/abstract_box.h"
 #include "data/data_forum_topic.h"
 #include "data/data_peer.h"
 #include "info/media/info_media_buttons.h"
@@ -16,14 +16,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/media/info_media_list_widget.h"
 #include "info/profile/info_profile_icon.h"
 #include "info/info_controller.h"
-#include "lang/lang_keys.h"
 #include "ui/widgets/box_content_divider.h"
 #include "ui/widgets/buttons.h"
-#include "ui/widgets/discrete_sliders.h"
-#include "ui/widgets/shadow.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
-#include "ui/search_field_controller.h"
 
 #include "styles/style_info.h"
 
@@ -101,7 +97,7 @@ void InnerWidget::createTypeButtons() {
 		object_ptr<Profile::FloatingIcon>(
 			result,
 			icon,
-			st::infoSharedMediaButtonIconPosition)->show();
+			Info::Profile::ProfileRowIconPosition())->show();
 	};
 
 	addMediaButton(Type::Photo, st::infoIconMediaPhoto);

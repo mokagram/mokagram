@@ -116,6 +116,7 @@ public:
 		const AudioMsgId &audioId,
 		std::optional<PlaylistContext> context = {});
 	[[nodiscard]] TrackState getState(AudioMsgId::Type type) const;
+	[[nodiscard]] bool isPlaying(AudioMsgId::Type type) const;
 
 	[[nodiscard]] PlaylistContext playlistContext(
 		AudioMsgId::Type type) const {
@@ -124,6 +125,10 @@ public:
 		}
 		return {};
 	}
+
+	// Mokagram: use the same song identity when switching to a local clip.
+	bool switchSongVideo(const AudioMsgId &id, std::shared_ptr<const QString> path);
+	[[nodiscard]] Streaming::Instance *songVideo(const AudioMsgId &id) const;
 
 	[[nodiscard]] Streaming::Instance *roundVideoStreamed(
 		HistoryItem *item) const;
@@ -244,7 +249,10 @@ private:
 	void setupShortcuts();
 	void playStreamed(
 		const AudioMsgId &audioId,
-		std::shared_ptr<Streaming::Document> shared);
+		std::shared_ptr<Streaming::Document> shared,
+		crl::time position = -1,
+		bool paused = false,
+		std::shared_ptr<const QString> songVideo = {});
 	Streaming::PlaybackOptions streamingOptions(
 		const AudioMsgId &audioId,
 		crl::time position = -1);

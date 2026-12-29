@@ -20,15 +20,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "main/main_account.h"
 #include "main/main_app_config.h"
+#include "mokagram/appearance/mokagram_appearance.h"
 #include "platform/platform_webauthn.h"
 #include "qr/qr_generate.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/effects/radial_animation.h"
-#include "ui/image/image_prepare.h"
-#include "ui/text/text_utilities.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
-#include "ui/wrap/fade_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/painter.h"
 
@@ -157,7 +155,9 @@ namespace {
 			(result->height() - size.height()) / 2,
 			size.width(),
 			size.height());
-		const auto radius = st::introQrBackgroundRadius;
+		const auto radius = Mokagram::Appearance::UseMaterial3()
+			? st::introQrBackgroundRadius
+			: style::ConvertScale(8);
 		const auto skip = st::introQrBackgroundSkip;
 		auto hq = PainterHighQualityEnabler(p);
 		p.setPen(Qt::NoPen);

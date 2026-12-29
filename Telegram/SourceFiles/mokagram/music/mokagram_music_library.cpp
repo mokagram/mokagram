@@ -6,6 +6,10 @@
 #include "mokagram/lang/mokagram_lang.h"
 #include "mokagram/music/mokagram_youtube_music.h"
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+#include "mokagram/music/rust_recommendation_rank.h"
+#endif
+
 #include "base/random.h"
 #include "rpl/event_stream.h"
 
@@ -41,11 +45,13 @@ constexpr auto kShownLimit = 500;
 constexpr auto kForYouWaitMs = 2500;
 constexpr auto kSaveDelayMs = 250;
 constexpr qint64 kEarlySkipMs = 30 * 1000;
+#ifndef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
 constexpr qint64 kFinishedCooldown = 30 * 86400;
 constexpr qint64 kPartialCooldown = 14 * 86400;
 constexpr qint64 kSkippedCooldown = 365 * 86400;
 constexpr qint64 kShownCooldown = 5 * 86400;
 constexpr auto kMinDurationMs = 75 * 1000;
+#endif
 constexpr auto kMaxDurationMs = 11 * 60 * 1000;
 constexpr double kHalfLifeDays = 60.;
 
@@ -80,6 +86,7 @@ struct Shown {
 
 // Only value data crosses to the writer; event streams and timers stay on UI.
 struct LibraryData {
+	QJsonObject wrapped;
 	std::vector<Liked> liked;      // новые сверху
 	std::vector<QString> remoteLikes; // всё, что сейчас лайкнуто в аккаунте SoundCloud
 	std::vector<Listen> history;   // старые сверху
@@ -219,6 +226,7 @@ struct Library : LibraryData {
 	root.insert("remoteLikes", QJsonArray::fromStringList(
 		QStringList(lib.remoteLikes.begin(), lib.remoteLikes.end())));
 	root.insert("history", history);
+	root.insert("wrapped", lib.wrapped);
 	root.insert("boosted", boosted);
 	root.insert("blocked", blocked);
 	root.insert("shown", shown);
@@ -375,6 +383,53 @@ void Save() {
 	}
 }
 
+void CountWrapped(
+		QJsonObject &months,
+		const Listen &listen,
+		const QString &title,
+		const QString &artist) {
+	if (listen.id.isEmpty() || listen.at <= 0 || listen.listenedMs <= 0
+		|| (!listen.finished && listen.listenedMs < kEarlySkipMs)) {
+		return;
+	}
+	const auto date = QDateTime::fromSecsSinceEpoch(listen.at).date();
+	const auto key = date.toString(u"yyyy-MM"_q);
+	auto month = months.value(key).toObject();
+	auto tracks = month.value("tracks").toObject();
+	auto entry = tracks.value(listen.id).toObject();
+	if (!title.isEmpty()) entry.insert("title", title);
+	if (!artist.isEmpty()) entry.insert("artist", artist);
+	entry.insert("plays", entry.value("plays").toInt() + 1);
+	tracks.insert(listen.id, entry);
+	month.insert("tracks", tracks);
+	month.insert("ms", month.value("ms").toInteger() + listen.listenedMs);
+	month.insert("days", month.value("days").toInt() | (1 << (date.day() - 1)));
+	months.insert(key, month);
+}
+
+void LoadWrapped(LibraryData &lib, const QJsonObject &root) {
+	if (root.contains("wrapped")) {
+		lib.wrapped = root.value("wrapped").toObject();
+		return;
+	}
+	// Old listens have only a normalized key. Prefer original display names.
+	auto known = std::map<QString, const Track*>();
+	for (const auto &item : lib.recent) {
+		if (!item.isAlbum) known.emplace(item.track.id, &item.track);
+	}
+	for (const auto &item : lib.liked) known.emplace(item.track.id, &item.track);
+	for (const auto &list : lib.playlists) {
+		for (const auto &track : list.tracks) known.emplace(track.id, &track);
+	}
+	for (const auto &listen : lib.history) {
+		const auto i = known.find(listen.id);
+		const auto track = (i == known.end()) ? nullptr : i->second;
+		CountWrapped(lib.wrapped, listen,
+			track ? track->title : listen.key.section('|', 0, 0),
+			track ? track->artist : listen.key.section('|', 1, 1));
+	}
+}
+
 Library &Lib() {
 	static auto library = Library();
 	if (!library.loaded) {
@@ -453,6 +508,7 @@ Library &Lib() {
 				h.key = o.value("k").toString();
 				library.history.push_back(std::move(h));
 			}
+			LoadWrapped(library, root);
 			for (const auto &v : root.value("boosted").toArray()) {
 				const auto o = v.toObject();
 				auto track = FromJson(o);
@@ -770,6 +826,7 @@ void Remember(
 	return base::RandomIndex(10000) / 10000.;
 }
 
+#ifndef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
 // Насколько трек подходит к тому, что играет в этой сессии: 0..1.
 [[nodiscard]] double SessionMatch(const Profile &p, const Track &t) {
 	auto maxGenre = 0., maxTag = 0.;
@@ -815,10 +872,10 @@ void Remember(
 	}
 	return result;
 }
+#endif
 
-[[nodiscard]] bool IsBlockedArtist(const Track &t) {
+[[nodiscard]] bool IsBlockedArtist(const Track &t, const QString &origin) {
 	const auto name = NormalizePart(t.artist);
-	const auto origin = Origin(t);
 	for (const auto &b : Lib().blocked) {
 		if (!b.artistId.isEmpty() && b.artistId == t.artistId) {
 			return true;
@@ -829,6 +886,10 @@ void Remember(
 		}
 	}
 	return false;
+}
+
+[[nodiscard]] bool IsBlockedArtist(const Track &t) {
+	return IsBlockedArtist(t, Origin(t));
 }
 
 void MarkShown(const std::vector<Track> &tracks) {
@@ -896,6 +957,63 @@ void Gather(
 		? u"o:"_q + Origin(t)
 		: u"a:"_q + t.artistId;
 }
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+namespace Rank = RustRecommendation;
+
+class RankingIds {
+public:
+	[[nodiscard]] std::size_t get(const QString &value) {
+		return value.isEmpty()
+			? 0
+			: _ids.try_emplace(value, size()).first->second;
+	}
+
+	[[nodiscard]] std::size_t size() const {
+		return _ids.size() + 1;
+	}
+
+private:
+	std::map<QString, std::size_t> _ids;
+};
+
+[[nodiscard]] Rank::Popularity RankingPopularity(const Track &t) {
+	return {
+		.playbackLog = std::log10(t.playbackCount + 1.),
+		.playbackCount = t.playbackCount,
+		.likesCount = t.likesCount,
+		.createdAt = t.createdAt,
+	};
+}
+
+[[nodiscard]] double RankingTagAffinity(const Profile &p, const Track &t) {
+	auto affinity = 0.;
+	for (const auto &tag : t.tags) {
+		affinity += std::tanh(Get(p.tag, tag));
+	}
+	return affinity;
+}
+
+[[nodiscard]] bool RankingExcluded(
+		const std::set<QString> &excluded,
+		const std::vector<QString> &keys) {
+	return std::any_of(keys.begin(), keys.end(), [&](const QString &key) {
+		return excluded.contains(key);
+	});
+}
+
+[[nodiscard]] std::vector<Track> RankingTracks(
+		const std::vector<const Track*> &tracks,
+		const std::size_t *picks,
+		std::size_t count) {
+	auto result = std::vector<Track>();
+	result.reserve(count);
+	for (auto i = std::size_t(0); i != count; ++i) {
+		result.push_back(*tracks[picks[i]]);
+	}
+	return result;
+}
+#endif // MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
 
 // Название без служебных слов: «Bo Chax (prod. by X)» для поиска почти бесполезно,
 // а «бо чакс» и «bo chax» находят одно и то же.
@@ -991,36 +1109,140 @@ void Gather(
 
 // Сила совпадения слова с треком, 0..1: жанр весит больше тегов, теги больше
 // названия. Типографика и словоформы не мешают: сравниваем ключи.
-[[nodiscard]] double WordMatch(const QString &word, const Track &t) {
-	const auto key = NormalizePart(word);
-	if (key.size() < 3) {
+[[nodiscard]] QStringList SemanticKeys(const QStringList &words) {
+	auto result = QStringList();
+	result.reserve(words.size());
+	for (const auto &word : words) {
+		auto key = NormalizePart(word);
+		if (key.size() >= 3) {
+			result.push_back(std::move(key));
+		}
+	}
+	return result;
+}
+
+[[nodiscard]] double SemanticScore(const QStringList &keys, const Track &track) {
+	if (keys.isEmpty()) {
 		return 0.;
 	}
-	const auto close = [&](const QString &text) {
-		const auto other = NormalizePart(text);
+	const auto close = [](const QString &key, const QString &other) {
 		if (other.size() < 3) {
 			return false;
 		}
 		if (other == key) {
 			return true;
 		}
-		const auto shorter = std::min(other.size(), key.size());
-		return shorter >= 4
+		return std::min(other.size(), key.size()) >= 4
 			&& (other.startsWith(key) || key.startsWith(other));
 	};
-	if (close(t.genre)) {
-		return 1.;
-	}
-	for (const auto &tag : t.tags) {
-		if (close(tag)) {
-			return 0.9;
+	const auto genre = NormalizePart(track.genre);
+	auto tags = QStringList();
+	auto title = std::optional<QString>();
+	auto score = 0.;
+	for (const auto &key : keys) {
+		if (close(key, genre)) {
+			score += 1.;
+			continue;
+		}
+		auto matchedTag = false;
+		for (auto i = qsizetype(0); i != track.tags.size(); ++i) {
+			if (i == tags.size()) {
+				tags.push_back(NormalizePart(track.tags[i]));
+			}
+			if (close(key, tags[i])) {
+				matchedTag = true;
+				break;
+			}
+		}
+		if (matchedTag) {
+			score += 0.9;
+			continue;
+		}
+		if (!title) {
+			title = NormalizePart(track.title);
+		}
+		if (close(key, *title)) {
+			score += 0.7;
 		}
 	}
-	if (close(t.title)) {
-		return 0.7;
-	}
-	return 0.;
+	return score;
 }
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+[[nodiscard]] std::vector<Track> RankSimilar(
+		const Collector &collector,
+		const Profile &profile,
+		const Track &seed,
+		const QString &seedOrigin,
+		const QStringList &semanticKeys,
+		const std::set<QString> &excluded,
+		qint64 now,
+		int count) {
+	auto originIds = RankingIds();
+	auto genreIds = RankingIds();
+	auto candidates = std::vector<Rank::SimilarCandidate>();
+	auto tracks = std::vector<const Track*>();
+	candidates.reserve(collector.candidates.size());
+	tracks.reserve(collector.candidates.size());
+	for (const auto &[id, c] : collector.candidates) {
+		const auto &t = c.track;
+		const auto eligibility = Rank::Eligibility{
+			.durationMs = t.durationMs,
+			.excluded = RankingExcluded(excluded, KeysFor(t)),
+			.blocked = IsBlockedArtist(t),
+		};
+		if (!Rank::mokagram_recommendation_eligible(
+				&eligibility, now, profile.likesLong)) {
+			continue;
+		}
+		const auto semantic = SemanticScore(semanticKeys, t);
+		const auto origin = OriginKey(t);
+		const auto hasArtist = !t.artistId.isEmpty();
+		candidates.push_back({
+			.origin = originIds.get(origin),
+			.genre = genreIds.get(t.genre),
+			.popularity = RankingPopularity(t),
+			.seedHits = c.seedHits,
+			.semantic = semantic,
+			.tagAffinity = RankingTagAffinity(profile, t),
+			.artistTanh = hasArtist
+				? std::tanh(Get(profile.artist, t.artistId))
+				: 0.,
+			.hasArtist = hasArtist,
+			.sameGenre = !t.genre.isEmpty() && t.genre == seed.genre,
+			.sameOrigin = origin == seedOrigin,
+		});
+		tracks.push_back(&t);
+	}
+	const auto size = candidates.size();
+	if (!size) {
+		return {};
+	}
+	const auto scored = std::make_unique_for_overwrite<Rank::Scored[]>(size);
+	Rank::mokagram_recommendation_score_similar(
+		candidates.data(), size, now, scored.get(), Random01);
+	// Preserve the platform's existing ordering of equal scores.
+	std::sort(scored.get(), scored.get() + size, [](const auto &a, const auto &b) {
+		return a.value > b.value;
+	});
+	const auto wanted = std::size_t(std::max(count, 6));
+	auto origins = std::vector<std::size_t>(originIds.size());
+	auto genres = std::vector<std::size_t>(genreIds.size());
+	const auto picks = std::make_unique_for_overwrite<std::size_t[]>(
+		std::min(wanted, size));
+	const auto picked = Rank::mokagram_recommendation_pick_similar(
+		candidates.data(),
+		size,
+		scored.get(),
+		wanted,
+		origins.data(),
+		origins.size(),
+		genres.data(),
+		genres.size(),
+		picks.get());
+	return RankingTracks(tracks, picks.get(), picked);
+}
+#endif // MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
 
 struct SimilarContext {
 	Track seed;
@@ -1068,6 +1290,11 @@ void BuildSimilarImpl(SimilarContext context, Fn<void(std::vector<Track>, QStrin
 
 	const auto collector = std::make_shared<Collector>();
 	collector->finish = [=](const Collector &collector) {
+		const auto semanticKeys = SemanticKeys(ctx->tasteWords);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		auto result = RankSimilar(
+			collector, *profile, seed, seedOrigin, semanticKeys, excluded, now, ctx->count);
+#else
 		auto scored = std::vector<std::pair<Track, double>>();
 		for (const auto &[id, c] : collector.candidates) {
 			const auto &t = c.track;
@@ -1086,11 +1313,7 @@ void BuildSimilarImpl(SimilarContext context, Fn<void(std::vector<Track>, QStrin
 				continue;
 			}
 			// Семантика: слова жанра и настроения из названия и тегов сида.
-			auto semantic = 0.;
-			for (const auto &word : ctx->tasteWords) {
-				semantic += WordMatch(word, t);
-			}
-			semantic = std::min(1., semantic / 1.5);
+			const auto semantic = std::min(1., SemanticScore(semanticKeys, t) / 1.5);
 			// Сходство по SoundCloud (похожие следом за сидом) и по словам.
 			auto value = 1.4 * std::min(1., c.seedHits / 1.5);
 			value += 1.5 * semantic;
@@ -1143,6 +1366,7 @@ void BuildSimilarImpl(SimilarContext context, Fn<void(std::vector<Track>, QStrin
 			++genres[track.genre];
 			result.push_back(track);
 		}
+#endif
 		if (collector.candidates.empty()) {
 			done({}, QString::fromUtf8(Mokagram::Lang::Tr(
 				"Не нашлось похожего по звучанию. Попробуйте позже.")));
@@ -1202,6 +1426,151 @@ void BuildSimilarImpl(SimilarContext context, Fn<void(std::vector<Track>, QStrin
 		});
 	}
 }
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+[[nodiscard]] std::int64_t LatestRankingTimestamp(
+		const std::map<QString, qint64> &history,
+		const std::vector<QString> &keys) {
+	auto latest = Rank::kNoTimestamp;
+	for (const auto &key : keys) {
+		if (const auto i = history.find(key); i != history.end()) {
+			latest = std::max(latest, std::int64_t(i->second));
+		}
+	}
+	return latest;
+}
+
+[[nodiscard]] double MaxRankingAffinity(const std::map<QString, double> &values) {
+	auto max = 0.;
+	for (const auto &[key, value] : values) {
+		max = std::max(max, value);
+	}
+	return max;
+}
+
+[[nodiscard]] std::vector<Track> RankPersonal(
+		const Collector &collector,
+		const Profile &profile,
+		const Track &current,
+		const std::set<QString> &excluded,
+		const std::set<QString> &avoidArtists,
+		const std::map<QString, qint64> &shownAt,
+		qint64 now,
+		int count) {
+	if (count <= 0 || collector.candidates.empty()) {
+		return {};
+	}
+	auto keyIds = RankingIds();
+	auto originIds = RankingIds();
+	auto genreIds = RankingIds();
+	auto tagIds = RankingIds();
+	auto tags = std::vector<std::size_t>();
+	const auto transition = [&](const Track &t) {
+		const auto offset = tags.size();
+		for (const auto &tag : t.tags) {
+			tags.push_back(tagIds.get(tag));
+		}
+		return Rank::TransitionTrack{
+			.genre = genreIds.get(t.genre),
+			.tagOffset = offset,
+			.tagCount = tags.size() - offset,
+			.durationMs = t.durationMs,
+			.hasId = !t.id.isEmpty(),
+		};
+	};
+	const auto maxGenre = MaxRankingAffinity(profile.sessionGenre);
+	const auto maxTag = MaxRankingAffinity(profile.sessionTag);
+	const auto currentFeatures = current.id.isEmpty()
+		? Rank::TransitionTrack{}
+		: transition(current);
+	auto candidates = std::vector<Rank::Candidate>();
+	auto tracks = std::vector<const Track*>();
+	candidates.reserve(collector.candidates.size());
+	tracks.reserve(collector.candidates.size());
+	for (const auto &[id, c] : collector.candidates) {
+		const auto &t = c.track;
+		const auto keys = KeysFor(t);
+		const auto origin = Origin(t);
+		const auto eligibility = Rank::Eligibility{
+			.finishedAt = LatestRankingTimestamp(profile.finishedKeys, keys),
+			.partialAt = LatestRankingTimestamp(profile.partialKeys, keys),
+			.skippedAt = LatestRankingTimestamp(profile.skippedKeys, keys),
+			.durationMs = t.durationMs,
+			.excluded = RankingExcluded(excluded, keys),
+			.blocked = IsBlockedArtist(t, origin),
+			.avoidedArtist = (!t.artistId.isEmpty() && avoidArtists.contains(t.artistId))
+				|| avoidArtists.contains(origin),
+		};
+		if (!Rank::mokagram_recommendation_eligible(
+				&eligibility, now, profile.likesLong)) {
+			continue;
+		}
+		const auto artistAffinity = Get(profile.artist, t.artistId);
+		auto sessionTags = 0.;
+		if (maxTag > 0.) {
+			for (const auto &tag : t.tags) {
+				sessionTags += Get(profile.sessionTag, tag) / maxTag;
+			}
+		}
+		auto candidate = Rank::Candidate{
+			.track = transition(t),
+			.origin = originIds.get(origin),
+			.keys = {},
+			.popularity = RankingPopularity(t),
+			.shownAt = LatestRankingTimestamp(shownAt, keys),
+			.seedHits = c.seedHits,
+			.artistAffinity = artistAffinity,
+			.artistTanh = std::tanh(artistAffinity),
+			.genreTanh = std::tanh(Get(profile.genre, t.genre)),
+			.tagAffinity = RankingTagAffinity(profile, t),
+			.sessionGenre = maxGenre > 0. ? Get(profile.sessionGenre, t.genre) / maxGenre : 0.,
+			.sessionTags = sessionTags,
+			.cyrillic = profile.cyrillicShare >= 0. && HasCyrillic(t),
+		};
+		for (auto i = std::size_t(0); i != keys.size(); ++i) {
+			candidate.keys[i] = keyIds.get(keys[i]);
+		}
+		candidates.push_back(candidate);
+		tracks.push_back(&t);
+	}
+	const auto size = candidates.size();
+	if (!size) {
+		return {};
+	}
+	const auto wanted = std::size_t(count);
+	const auto active = std::make_unique_for_overwrite<Rank::ActiveScore[]>(size);
+	auto keys = std::vector<std::uint8_t>(keyIds.size());
+	auto origins = std::vector<std::size_t>(originIds.size());
+	auto genres = std::vector<std::size_t>(genreIds.size());
+	const auto options = Rank::PickOptions{
+		.now = now,
+		.cyrillicShare = profile.cyrillicShare,
+		.wanted = wanted,
+	};
+	const auto scratch = Rank::PickScratch{
+		.active = active.get(),
+		.selectedKeys = keys.data(),
+		.keyCount = keys.size(),
+		.originCounts = origins.data(),
+		.originCount = origins.size(),
+		.genreCounts = genres.data(),
+		.genreCount = genres.size(),
+	};
+	const auto picks = std::make_unique_for_overwrite<std::size_t[]>(
+		std::min(wanted, size));
+	const auto picked = Rank::mokagram_recommendation_pick(
+		candidates.data(),
+		size,
+		&currentFeatures,
+		tags.data(),
+		tags.size(),
+		&options,
+		&scratch,
+		picks.get(),
+		Random01);
+	return RankingTracks(tracks, picks.get(), picked);
+}
+#endif // MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
 
 void BuildImpl(
 		StreamContext context,
@@ -1298,6 +1667,10 @@ void BuildImpl(
 		for (const auto &sh : lib.shown) {
 			Remember(shownAt, sh.id, sh.key, sh.at);
 		}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+		auto result = RankPersonal(
+			collector, *profile, ctx->current, excluded, avoidArtists, shownAt, now, count);
+#else
 		const auto within = [&](const std::map<QString, qint64> &map, const std::vector<QString> &keys, qint64 span) {
 			for (const auto &k : keys) {
 				const auto i = map.find(k);
@@ -1429,6 +1802,7 @@ void BuildImpl(
 			unknown += picked.known ? 0 : 1;
 			result.push_back(std::move(picked.track));
 		}
+#endif
 		// Немного знакомого: пара любимых треков внутри подборки (не в потоке).
 		if (!stream && lib.liked.size() >= 5 && result.size() > 6) {
 			for (const auto position : { 8 }) {
@@ -1540,11 +1914,6 @@ bool IsLiked(const QString &trackId) {
 }
 
 bool SetLiked(const Track &track, bool liked) {
-	if (liked && (!track.videoId.isEmpty()
-		|| track.id.startsWith(u"yt:"_q)
-		|| (track.unavailable && HasYouTubeMusicMetadata(track)))) {
-		return false;
-	}
 	auto &lib = Lib();
 	const auto i = std::find_if(lib.liked.begin(), lib.liked.end(), [&](const Liked &l) {
 		return l.track.id == track.id;
@@ -1642,16 +2011,21 @@ int MergeRemoteLikes(const std::vector<Track> &remote, bool complete) {
 		changed = true;
 	}
 	auto remoteSet = std::set<QString>(remoteIds.begin(), remoteIds.end());
+	// Index only the existing rows, keeping the first match as before.
+	auto existing = std::map<QString, Liked*>();
+	if (!remote.empty()) {
+		for (auto &item : lib.liked) {
+			existing.try_emplace(item.track.id, &item);
+		}
+	}
 	auto imported = 0;
 	auto fresh = std::vector<Liked>();
 	for (const auto &track : remote) {
 		if (track.id.isEmpty() || IsTelegramId(track.id)) {
 			continue;
 		}
-		const auto i = std::find_if(lib.liked.begin(), lib.liked.end(), [&](const Liked &l) {
-			return l.track.id == track.id;
-		});
-		if (i == lib.liked.end()) {
+		const auto i = existing.find(track.id);
+		if (i == existing.end()) {
 			auto copy = track;
 			copy.transcodingUrl.clear();
 			copy.authorization.clear();
@@ -1663,14 +2037,14 @@ int MergeRemoteLikes(const std::vector<Track> &remote, bool complete) {
 				QDateTime::currentSecsSinceEpoch(),
 				true });
 			++imported;
-		} else if (!i->remote) {
+		} else if (!i->second->remote) {
 			// Свежие метаданные из аккаунта, позиция в списке остаётся.
-			auto fresh = *i;
+			auto fresh = *i->second;
 			fresh.track = track;
 			fresh.track.transcodingUrl.clear();
 			fresh.track.authorization.clear();
 			fresh.remote = true;
-			*i = std::move(fresh);
+			*i->second = std::move(fresh);
 			changed = true;
 		}
 	}
@@ -1678,16 +2052,11 @@ int MergeRemoteLikes(const std::vector<Track> &remote, bool complete) {
 		lib.liked.insert(lib.liked.begin(), fresh.begin(), fresh.end());
 	}
 	// Лайк сняли в аккаунте — убираем его и из локального списка.
-	auto removed = 0;
+	auto removed = std::size_t(0);
 	if (complete) {
-		for (auto i = lib.liked.begin(); i != lib.liked.end();) {
-			if (i->remote && !remoteSet.contains(i->track.id)) {
-				i = lib.liked.erase(i);
-				++removed;
-			} else {
-				++i;
-			}
-		}
+		removed = std::erase_if(lib.liked, [&](const Liked &item) {
+			return item.remote && !remoteSet.contains(item.track.id);
+		});
 	}
 	// Порядок лайков из аккаунта: раскладываем их по тем же местам списка
 	// в порядке remoteIds (чинит и уже перевёрнутый список).
@@ -1800,10 +2169,23 @@ void AddPlaylistTracks(const QString &id, const std::vector<Track> &tracks) {
 	for (auto &playlist : lib.playlists) {
 		if (playlist.id != id) continue;
 		auto changed = false;
+		// Keep the single-track path allocation-free and index the existing
+		// IDs once when importing a batch.
+		auto ids = std::set<QString>();
+		if (tracks.size() > 1) {
+			for (const auto &track : playlist.tracks) {
+				ids.insert(track.id);
+			}
+		}
 		for (const auto &track : tracks) {
 			if (track.id.isEmpty() || IsTelegramId(track.id)
 				|| (track.unavailable && !HasYouTubeMusicMetadata(track))) continue;
-			if (std::any_of(playlist.tracks.begin(), playlist.tracks.end(), [&](const Track &t) { return t.id == track.id; })) continue;
+			const auto duplicate = (tracks.size() > 1)
+				? !ids.insert(track.id).second
+				: std::any_of(playlist.tracks.begin(), playlist.tracks.end(), [&](const Track &t) {
+					return t.id == track.id;
+				});
+			if (duplicate) continue;
 			auto copy = track;
 			copy.transcodingUrl.clear();
 			copy.authorization.clear();
@@ -1849,43 +2231,50 @@ void MergeRemotePlaylists(
 		}
 		return true;
 	};
+	auto existing = std::map<QString, std::size_t>();
+	if (!remote.empty()) {
+		for (auto i = std::size_t(0); i != lib.playlists.size(); ++i) {
+			if (lib.playlists[i].remote) {
+				existing.try_emplace(lib.playlists[i].sourceId, i);
+			}
+		}
+	}
 	for (const auto &incoming : remote) {
-		if (incoming.id.isEmpty() || incoming.name.trimmed().isEmpty()) continue;
-		remoteIds.insert(incoming.id);
+		const auto name = incoming.name.trimmed();
+		if (incoming.id.isEmpty() || name.isEmpty()) continue;
+		if (complete) remoteIds.insert(incoming.id);
+		const auto found = existing.find(incoming.id);
+		if (found != existing.end()) {
+			const auto &current = lib.playlists[found->second];
+			if (current.name == name && sameTracks(current.tracks, incoming.tracks)) {
+				continue;
+			}
+		}
 		auto tracks = incoming.tracks;
 		for (auto &track : tracks) {
 			track.transcodingUrl.clear();
 			track.authorization.clear();
 		}
-		auto found = std::find_if(lib.playlists.begin(), lib.playlists.end(),
-			[&](const Playlist &playlist) {
-				return playlist.remote && playlist.sourceId == incoming.id;
+		if (found == existing.end()) {
+			existing.emplace(incoming.id, lib.playlists.size());
+			lib.playlists.push_back(Playlist{
+				.id = u"soundcloud:"_q + incoming.id,
+				.name = name,
+				.tracks = std::move(tracks),
+				.remote = true,
+				.sourceId = incoming.id,
 			});
-		if (found == lib.playlists.end()) {
-			Playlist playlist;
-			playlist.id = u"soundcloud:"_q + incoming.id;
-			playlist.name = incoming.name.trimmed();
-			playlist.tracks = std::move(tracks);
-			playlist.remote = true;
-			playlist.sourceId = incoming.id;
-			lib.playlists.push_back(std::move(playlist));
-			changed = true;
-		} else if (found->name != incoming.name.trimmed()
-			|| !sameTracks(found->tracks, tracks)) {
-			found->name = incoming.name.trimmed();
-			found->tracks = std::move(tracks);
-			changed = true;
+		} else {
+			auto &current = lib.playlists[found->second];
+			current.name = name;
+			current.tracks = std::move(tracks);
 		}
+		changed = true;
 	}
-	if (complete) {
-		for (auto i = lib.playlists.begin(); i != lib.playlists.end();) {
-			if (i->remote && !remoteIds.contains(i->sourceId)) {
-				i = lib.playlists.erase(i);
-				changed = true;
-			} else {
-				++i;
-			}
-		}
+	if (complete && std::erase_if(lib.playlists, [&](const Playlist &playlist) {
+			return playlist.remote && !remoteIds.contains(playlist.sourceId);
+		})) {
+		changed = true;
 	}
 	if (changed) {
 		Save();
@@ -1950,6 +2339,55 @@ rpl::producer<> RecentChanged() {
 	return Lib().recentChanged.events();
 }
 
+WrappedReport MusicWrapped(int year, int month) {
+	auto result = WrappedReport();
+	auto tracks = std::map<QString, WrappedRank>();
+	const auto &months = Lib().wrapped;
+	for (auto m = 1; m <= 12; ++m) {
+		if (month && month != m) continue;
+		const auto key = QDate(year, m, 1).toString(u"yyyy-MM"_q);
+		const auto data = months.value(key).toObject();
+		result.listenedMs += data.value("ms").toInteger();
+		result.days += qPopulationCount(uint(data.value("days").toInt()));
+		const auto entries = data.value("tracks").toObject();
+		for (auto i = entries.begin(); i != entries.end(); ++i) {
+			const auto entry = i.value().toObject();
+			auto &rank = tracks[i.key()];
+			rank.trackId = i.key();
+			rank.name = entry.value("title").toString();
+			rank.artist = entry.value("artist").toString();
+			rank.plays += entry.value("plays").toInt();
+		}
+	}
+	auto artists = std::map<QString, WrappedRank>();
+	for (const auto &[id, track] : tracks) {
+		result.plays += track.plays;
+		if (!track.name.isEmpty()) result.tracks.push_back(track);
+		const auto name = track.artist.simplified();
+		if (name.isEmpty()) continue;
+		auto &artist = artists[name.toCaseFolded()];
+		artist.name = name;
+		// Keep a representative track to resolve the profile on its own service.
+		if (artist.trackId.isEmpty() || tracks.at(artist.trackId).plays < track.plays) {
+			artist.trackId = id;
+		}
+		artist.plays += track.plays;
+	}
+	result.uniqueTracks = int(tracks.size());
+	for (const auto &[key, artist] : artists) result.artists.push_back(artist);
+	const auto top = [](std::vector<WrappedRank> &ranks) {
+		const auto count = std::min(int(ranks.size()), 5);
+		std::partial_sort(ranks.begin(), ranks.begin() + count, ranks.end(),
+			[](const WrappedRank &a, const WrappedRank &b) {
+				return (a.plays != b.plays) ? a.plays > b.plays : a.name < b.name;
+			});
+		ranks.resize(count);
+	};
+	top(result.tracks);
+	top(result.artists);
+	return result;
+}
+
 void RecordListen(const Track &track, int listenedMs, bool finished) {
 	if (track.id.isEmpty() || track.durationMs <= 0) {
 		return;
@@ -1965,6 +2403,11 @@ void RecordListen(const Track &track, int listenedMs, bool finished) {
 	h.finished = finished;
 	h.at = QDateTime::currentSecsSinceEpoch();
 	h.key = NormKey(track);
+	CountWrapped(lib.wrapped, h, track.title, track.artist);
+	const auto oldest = QString::number(QDate::currentDate().year() - 1);
+	while (!lib.wrapped.isEmpty() && lib.wrapped.constBegin().key() < oldest) {
+		lib.wrapped.erase(lib.wrapped.begin());
+	}
 	lib.history.push_back(std::move(h));
 	if (int(lib.history.size()) > kHistoryLimit) {
 		lib.history.erase(

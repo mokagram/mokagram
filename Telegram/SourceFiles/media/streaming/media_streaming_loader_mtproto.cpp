@@ -12,6 +12,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "storage/cache/storage_cache_types.h"
 #include "storage/streamed_file_downloader.h"
 
+#include <algorithm>
+
 namespace Media {
 namespace Streaming {
 namespace {
@@ -45,14 +47,19 @@ int64 LoaderMtproto::size() const {
 void LoaderMtproto::load(int64 offset) {
 	crl::on_main(this, [=] {
 		if (_downloader) {
+			const auto weak = base::make_weak(this);
 			auto bytes = _downloader->readLoadedPart(offset);
-			if (!bytes.isEmpty()) {
+			if (!weak) {
+				// A failed read-back can destroy the reader owning this loader.
+				return;
+			} else if (!bytes.isEmpty()) {
 				cancelForOffset(offset);
 				_parts.fire({ offset, std::move(bytes) });
 				return;
 			}
 		}
 		if (haveSentRequestForOffset(offset)) {
+			_sentPriorities[offset] = _requested.priority();
 			return;
 		} else if (_requested.add(offset)) {
 			addToQueueWithPriority();
@@ -72,6 +79,7 @@ void LoaderMtproto::stop() {
 	crl::on_main(this, [=] {
 		cancelAllRequests();
 		_requested.clear();
+		_sentPriorities.clear();
 		removeFromQueue();
 	});
 }
@@ -91,10 +99,13 @@ void LoaderMtproto::cancel(int64 offset) {
 }
 
 void LoaderMtproto::cancelForOffset(int64 offset) {
+	_sentPriorities.remove(offset);
 	if (haveSentRequestForOffset(offset)) {
 		cancelRequestForOffset(offset);
 		if (!_requested.empty()) {
 			addToQueueWithPriority();
+		} else {
+			api().session().downloader().checkSendNextAfterSuccess(dcId());
 		}
 	} else {
 		_requested.remove(offset);
@@ -133,17 +144,20 @@ bool LoaderMtproto::readyToRequest() const {
 }
 
 int64 LoaderMtproto::takeNextRequestOffset() {
-	const auto offset = _requested.take();
-	Assert(offset.has_value());
+	const auto entry = _requested.take();
+	Assert(entry.has_value());
+
+	const auto offset = entry->value;
+	_sentPriorities[offset] = entry->priority;
 
 	const auto time = crl::now();
 	if (!_firstRequestStart) {
 		_firstRequestStart = time;
 	}
-	_stats.push_back({ .start = crl::now(), .offset = *offset });
+	_stats.push_back({ .start = crl::now(), .offset = offset });
 
-	Ensures(offset.has_value());
-	return *offset;
+	Ensures(entry.has_value());
+	return offset;
 }
 
 bool LoaderMtproto::feedPart(int64 offset, const QByteArray &bytes) {
@@ -160,11 +174,22 @@ bool LoaderMtproto::feedPart(int64 offset, const QByteArray &bytes) {
 			break;
 		}
 	}
+	_sentPriorities.remove(offset);
 	_parts.fire({ offset, bytes });
 	return true;
 }
 
+void LoaderMtproto::requeueOffset(int64 offset) {
+	const auto priority = _sentPriorities.take(offset);
+	_requested.add(offset, priority.value_or(_requested.priority()));
+}
+
 void LoaderMtproto::cancelOnFail() {
+	_sentPriorities.erase(
+		ranges::remove_if(_sentPriorities, [&](const auto &entry) {
+			return !haveSentRequestForOffset(entry.first);
+		}),
+		end(_sentPriorities));
 	_parts.fire({ LoadedPart::kFailedOffset });
 }
 
@@ -179,17 +204,15 @@ rpl::producer<SpeedEstimate> LoaderMtproto::speedEstimate() const {
 void LoaderMtproto::checkStats() {
 	const auto time = crl::now();
 	const auto from = time - kInitialStatsWait;
-	{ // Erase all stats entries that are too old.
-		for (auto i = begin(_stats); i != end(_stats);) {
-			if (i->start >= from) {
-				break;
-			} else if (i->end && i->end < from) {
-				i = _stats.erase(i);
-			} else {
-				++i;
-			}
-		}
-	}
+	// Mokagram: compact the expired prefix in one pass instead of
+	// shifting the remaining samples for every expired request.
+	const auto recent = std::find_if(begin(_stats), end(_stats), [=](const auto &entry) {
+		return entry.start >= from;
+	});
+	const auto kept = std::remove_if(begin(_stats), recent, [=](const auto &entry) {
+		return entry.end && entry.end < from;
+	});
+	_stats.erase(kept, recent);
 	if (_stats.empty()) {
 		return;
 	}

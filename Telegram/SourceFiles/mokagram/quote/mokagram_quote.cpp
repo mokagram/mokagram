@@ -8,7 +8,9 @@
 #include "mokagram/lang/mokagram_lang.h"
 
 #include "base/call_delayed.h"
+#include "base/timer.h"
 #include "core/application.h"
+#include "core/file_utilities.h"
 #include "window/window_controller.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
@@ -16,7 +18,11 @@
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_components.h"
+#include "history/view/history_view_context_menu.h"
 #include "history/view/history_view_element.h"
+#include "history/view/media/history_view_html_widget.h"
+#include "mainwindow.h"
+#include "tgw/tgw_runtime.h"
 #include "dialogs/ui/dialogs_video_userpic.h"
 #include "ui/chat/chat_theme.h"
 #include "ui/text/custom_emoji_instance.h"
@@ -25,14 +31,18 @@
 #include "ui/style/style_core_scale.h"
 #include "data/data_forum.h"
 #include "main/main_session.h"
+#include "mokagram/appearance/mokagram_appearance.h"
+#include "mokagram/history/mokagram_history.h"
+#include "mokagram/plugins/mokagram_plugin_install.h"
 #include "mokagram/settings/mokagram_settings.h"
+#include "mokagram/ui/mokagram_box_parts.h"
 #include "ui/layers/generic_box.h"
 #include "ui/painter.h"
 #include "ui/rp_widget.h"
 #include "ui/widgets/buttons.h"
-#include "ui/widgets/checkbox.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/labels.h"
+#include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/vertical_list.h"
 #include "ui/chat/chat_style.h"
@@ -51,6 +61,7 @@
 #include <QtGui/QLinearGradient>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QPainterPath>
 #include <QtGui/QTextLayout>
 #include <QtGui/QTextOption>
 
@@ -389,18 +400,40 @@ struct MaskRect {
 			add(x - r, -1);
 		}
 	}
-	for (auto x = 0; x != w; ++x) {
-		auto a = 0, rr = 0, g = 0, b = 0;
-		const auto add = [&](int y, int sign) {
-			const auto c = reinterpret_cast<const QRgb*>(tmp.constScanLine(std::clamp(y, 0, h - 1)))[x];
-			a += sign * qAlpha(c); rr += sign * qRed(c);
-			g += sign * qGreen(c); b += sign * qBlue(c);
-		};
-		for (auto y = -r; y <= r; ++y) add(y, 1);
-		for (auto y = 0; y != h; ++y) {
-			reinterpret_cast<QRgb*>(out.scanLine(y))[x] = qRgba(rr / n, g / n, b / n, a / n);
-			add(y + r + 1, 1);
-			add(y - r, -1);
+	struct ChannelSums {
+		int red = 0;
+		int green = 0;
+		int blue = 0;
+		int alpha = 0;
+	};
+	// Храним вертикальные суммы по столбцам и читаем изображение строками.
+	auto sums = std::vector<ChannelSums>(w);
+	const auto lineAt = [&](int y) {
+		return reinterpret_cast<const QRgb*>(
+			tmp.constScanLine(std::clamp(y, 0, h - 1)));
+	};
+	for (auto y = -r; y <= r; ++y) {
+		const auto line = lineAt(y);
+		for (auto x = 0; x != w; ++x) {
+			auto &sum = sums[x];
+			const auto pixel = line[x];
+			sum.red += qRed(pixel);
+			sum.green += qGreen(pixel);
+			sum.blue += qBlue(pixel);
+			sum.alpha += qAlpha(pixel);
+		}
+	}
+	for (auto y = 0; y != h; ++y) {
+		const auto entering = lineAt(y + r + 1);
+		const auto leaving = lineAt(y - r);
+		const auto line = reinterpret_cast<QRgb*>(out.scanLine(y));
+		for (auto x = 0; x != w; ++x) {
+			auto &sum = sums[x];
+			line[x] = qRgba(sum.red / n, sum.green / n, sum.blue / n, sum.alpha / n);
+			sum.red += qRed(entering[x]) - qRed(leaving[x]);
+			sum.green += qGreen(entering[x]) - qGreen(leaving[x]);
+			sum.blue += qBlue(entering[x]) - qBlue(leaving[x]);
+			sum.alpha += qAlpha(entering[x]) - qAlpha(leaving[x]);
 		}
 	}
 	return out;
@@ -464,7 +497,7 @@ void SmoothEdges(QImage &image, int radius) {
 }
 
 [[nodiscard]] QImage ApplyMasks(QImage content, const std::vector<MaskRect> &masks) {
-	if (content.isNull()) {
+	if (content.isNull() || masks.empty()) {
 		return content;
 	}
 	// Рисуем в пикселях, поэтому масштаб экрана на время снимаем.
@@ -591,7 +624,12 @@ struct Composed {
 
 class Pills final : public Ui::RpWidget {
 public:
-	Pills(QWidget *parent, QStringList names, int current, Fn<void(int)> changed);
+	Pills(
+		QWidget *parent,
+		QStringList names,
+		int current,
+		const style::RoundButton &st,
+		Fn<void(int)> changed);
 
 private:
 	int resizeGetHeight(int newWidth) override;
@@ -609,20 +647,26 @@ public:
 	: RpWidget(parent)
 	, _current(current)
 	, _changed(std::move(changed)) {
-		resize(int(Gradients().size() + 1) * 40, 32);
-	}
-
-	void refreshCustom() {
-		update();
 	}
 
 protected:
+	int resizeGetHeight(int newWidth) override {
+		const auto columns = std::max(newWidth / style::ConvertScale(40), 1);
+		return (int(Gradients().size()) / columns + 1)
+			* style::ConvertScale(36);
+	}
+
 	void paintEvent(QPaintEvent *e) override {
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
+		const auto s = [](int v) { return style::ConvertScale(v); };
+		const auto columns = std::max(width() / s(40), 1);
 		const auto count = int(Gradients().size());
 		for (auto i = 0; i != count + 1; ++i) {
-			const auto r = QRectF(i * 40 + 4, 4, 24, 24);
+			const auto r = QRectF(
+				i % columns * s(40) + s(4),
+				i / columns * s(36) + s(4),
+				s(24), s(24));
 			const auto index = (i < count) ? i : kCustomBg;
 			auto a = QColor();
 			auto b = QColor();
@@ -635,20 +679,28 @@ protected:
 			p.drawEllipse(r);
 			if (i == count) {
 				// Свой цвет: значок карандаша заменяем плюсом.
-				p.setPen(QPen(Qt::white, 1.6, Qt::SolidLine, Qt::RoundCap));
+				p.setPen(QPen(Qt::white, s(2), Qt::SolidLine, Qt::RoundCap));
 				const auto c = r.center();
-				p.drawLine(QPointF(c.x() - 5, c.y()), QPointF(c.x() + 5, c.y()));
-				p.drawLine(QPointF(c.x(), c.y() - 5), QPointF(c.x(), c.y() + 5));
+				const auto arm = s(5);
+				p.drawLine(c - QPointF(arm, 0), c + QPointF(arm, 0));
+				p.drawLine(c - QPointF(0, arm), c + QPointF(0, arm));
 			}
 			if (index == _current) {
-				p.setPen(QPen(st::windowFg, 2));
+				p.setPen(QPen(st::windowFg, s(2)));
 				p.setBrush(Qt::NoBrush);
-				p.drawEllipse(r.adjusted(-3, -3, 3, 3));
+				const auto gap = s(3);
+				p.drawEllipse(r.adjusted(-gap, -gap, gap, gap));
 			}
 		}
 	}
 	void mousePressEvent(QMouseEvent *e) override {
-		const auto i = e->pos().x() / 40;
+		const auto cell = style::ConvertScale(40);
+		const auto columns = std::max(width() / cell, 1);
+		const auto column = e->pos().x() / cell;
+		if (e->button() != Qt::LeftButton || column >= columns) {
+			return;
+		}
+		const auto i = e->pos().y() / style::ConvertScale(36) * columns + column;
 		const auto count = int(Gradients().size());
 		if (i >= 0 && i <= count) {
 			_current = (i < count) ? i : kCustomBg;
@@ -680,7 +732,7 @@ protected:
 		}
 	}
 	void mousePressEvent(QMouseEvent *e) override {
-		if (pressed) {
+		if (e->button() == Qt::LeftButton && pressed) {
 			pressed(e->position());
 		}
 	}
@@ -690,7 +742,7 @@ protected:
 		}
 	}
 	void mouseReleaseEvent(QMouseEvent *e) override {
-		if (released) {
+		if (e->button() == Qt::LeftButton && released) {
 			released(e->position());
 		}
 	}
@@ -701,6 +753,7 @@ Pills::Pills(
 	QWidget *parent,
 	QStringList names,
 	int current,
+	const style::RoundButton &st,
 	Fn<void(int)> changed)
 : RpWidget(parent)
 , _current(current)
@@ -709,8 +762,7 @@ Pills::Pills(
 		const auto button = Ui::CreateChild<Ui::RoundButton>(
 			this,
 			rpl::single(names[i]),
-			st::defaultBoxButton);
-		button->setFullRadius(true);
+			st);
 		button->setClickedCallback([=] {
 			setCurrent(i);
 			_changed(i);
@@ -837,17 +889,34 @@ void RegisterSettings() {
 }
 
 
+using WidgetSnapshots = base::flat_map<FullMsgId, QImage>;
+
 // Схема отрисовки: отдельные Element со своим делегатом, рендер вне
 // окна.
-class ShotDelegate final : public HistoryView::DefaultElementDelegate {
+class ShotDelegate final
+	: public HistoryView::DefaultElementDelegate
+	, public HistoryView::WidgetSnapshotDelegate {
 public:
-	ShotDelegate(not_null<const Ui::ChatStyle*> st, not_null<History*> history)
+	ShotDelegate(
+		not_null<const Ui::ChatStyle*> st,
+		not_null<::History*> history,
+		not_null<QWidget*> window,
+		WidgetSnapshots &widgetSnapshots)
 	: _pathGradient(HistoryView::MakePathShiftGradient(st, [] {}))
-	, _history(history) {
+	, _history(history)
+	, _window(window)
+	, _widgetSnapshots(widgetSnapshots) {
 	}
 
 	bool elementAnimationsPaused() override {
 		return true;
+	}
+	QImage widgetSnapshot(not_null<HistoryItem*> item) override {
+		auto &snapshot = _widgetSnapshots[item->fullId()];
+		if (snapshot.isNull()) {
+			snapshot = Tgw::Runtime::Snapshot(item, _window);
+		}
+		return snapshot;
 	}
 	not_null<Ui::PathShiftGradient*> elementPathShiftGradient() override {
 		return _pathGradient.get();
@@ -875,20 +944,30 @@ public:
 
 private:
 	const std::unique_ptr<Ui::PathShiftGradient> _pathGradient;
-	const not_null<History*> _history;
+	const not_null<::History*> _history;
+	const not_null<QWidget*> _window;
+	WidgetSnapshots &_widgetSnapshots;
 
 };
 
 struct Shot {
+	Shot(
+		not_null<Window::SessionController*> controller,
+		std::vector<not_null<HistoryItem*>> items)
+	: controller(controller)
+	, items(std::move(items)) {
+	}
+
 	not_null<Window::SessionController*> controller;
 	std::vector<not_null<HistoryItem*>> items;
+	std::unique_ptr<HistoryItem, HistoryItem::Destroyer> archivePreview;
+	WidgetSnapshots widgetSnapshots;
 	std::unique_ptr<ShotDelegate> delegate;
 	std::vector<std::unique_ptr<HistoryView::Element>> views;
+	rpl::lifetime lifetime;
 };
 
-// На время снимка поднимаем style::DevicePixelRatio: эмодзи, углы и
-// аватарки строятся сразу в большом разрешении. Создание Element тоже
-// должно идти под этим же значением.
+// Создаём и рисуем Element с одним масштабом кадров эмодзи.
 struct EmojiScale {
 	explicit EmojiScale(int scale) : old(Ui::CustomEmoji::ShotScale()) {
 		Ui::CustomEmoji::ShotScale() = std::max(1, scale);
@@ -899,22 +978,15 @@ struct EmojiScale {
 	int old = 1;
 };
 
-struct RatioScope {
-	explicit RatioScope(int ratio) : old(style::DevicePixelRatio()) {
-		style::SetDevicePixelRatio(std::max(ratio, old));
-	}
-	~RatioScope() {
-		style::SetDevicePixelRatio(old);
-	}
-	int old = 1;
-};
-
 [[nodiscard]] std::shared_ptr<Shot> MakeShot(
 		not_null<Window::SessionController*> controller,
-		const std::vector<FullMsgId> &ids) {
+		const std::vector<FullMsgId> &ids,
+		int ratio) {
+	const auto scale = EmojiScale(ratio);
+	const auto owner = &controller->session().data();
 	auto items = std::vector<not_null<HistoryItem*>>();
 	for (const auto &id : ids) {
-		if (const auto item = controller->session().data().message(id)) {
+		if (const auto item = owner->message(id)) {
 			items.push_back(item);
 		}
 	}
@@ -925,11 +997,13 @@ struct RatioScope {
 	if (items.empty()) {
 		return nullptr;
 	}
-	auto result = std::make_shared<Shot>(Shot{ controller, items });
+	auto result = std::make_shared<Shot>(controller, std::move(items));
 	result->delegate = std::make_unique<ShotDelegate>(
 		controller->chatStyle(),
-		items.front()->history());
-	for (const auto item : items) {
+		result->items.front()->history(),
+		controller->widget()->window(),
+		result->widgetSnapshots);
+	for (const auto item : result->items) {
 		result->views.push_back(item->createView(result->delegate.get()));
 	}
 	const auto &v = result->views;
@@ -948,12 +1022,32 @@ struct RatioScope {
 	}
 	v.front()->setAttachToPrevious(false);
 	v.back()->setAttachToNext(false);
+	// Сохраняем представления между проходами, чтобы загрузка эмодзи
+	// продолжалась. Удаляем их до уничтожения сообщений.
+	const auto shot = result.get();
+	const auto clear = [=] {
+		shot->views.clear();
+		shot->items.clear();
+	};
+	owner->itemRemoved() | rpl::on_next([=](not_null<const HistoryItem*> item) {
+		if (ranges::find(shot->items, item.get(), [](auto entry) {
+				return entry.get();
+			}) != end(shot->items)) {
+			clear();
+		}
+	}, shot->lifetime);
+	owner->sessionDataAboutToBeCleared(
+	) | rpl::on_next([=] {
+		clear();
+		shot->archivePreview.reset();
+	}, shot->lifetime);
 	return result;
 }
 
-// Рисуем с поднятым style::DevicePixelRatio: эмодзи, углы и аватарки
-// строятся сразу в большом разрешении.
 [[nodiscard]] QImage RenderShot(Shot &shot, int ratio) {
+	if (shot.views.empty()) {
+		return {};
+	}
 	// style::DevicePixelRatio не трогаем: размеры эмодзи в Telegram жёстко
 	// привязаны к нему. Чёткость даёт масштаб самой картинки.
 	const auto dpr = double(std::max(ratio, style::DevicePixelRatio()));
@@ -968,7 +1062,7 @@ struct RatioScope {
 	auto image = QImage(QSize(int(width * dpr), int(height * dpr)), QImage::Format_ARGB32_Premultiplied);
 	image.setDevicePixelRatio(dpr);
 	image.fill(Qt::transparent);
-	Painter p(&image);
+	QPainter p(&image);
 	p.setRenderHint(QPainter::Antialiasing);
 	p.setRenderHint(QPainter::SmoothPixmapTransform);
 	p.setRenderHint(QPainter::TextAntialiasing);
@@ -1021,27 +1115,15 @@ void RenderMessageShot(
 		bool ramka,
 		Fn<void(QImage)> done) {
 	const auto ratio = 2 + std::clamp(S::Int(u"quote.quality"_q), 0, 2);
-	{
-		const auto scale = EmojiScale(ratio);
-		const auto shot = MakeShot(controller, ids);
-		if (!shot || shot->items.size() != ids.size()) {
-			done(QImage());
-			return;
-		}
-		// Start the same media and emoji loads as the screenshot dialog.
-		(void)RenderShot(*shot, ratio);
+	const auto shot = MakeShot(controller, ids, ratio);
+	if (!shot || shot->items.size() != ids.size()) {
+		done(QImage());
+		return;
 	}
+	(void)RenderShot(*shot, ratio);
 	const auto weak = base::make_weak(controller);
 	base::call_delayed(900, [=] {
-		const auto strong = weak.get();
-		if (!strong) {
-			done(QImage());
-			return;
-		}
-		// Resolve again: a message may have been deleted during media loading.
-		const auto scale = EmojiScale(ratio);
-		const auto shot = MakeShot(strong, ids);
-		if (!shot || shot->items.size() != ids.size()) {
+		if (!weak.get()) {
 			done(QImage());
 			return;
 		}
@@ -1061,28 +1143,85 @@ void RenderMessageShot(
 }
 
 void ShowQuoteBoxNow(
-		not_null<Window::SessionController*> controller,
 		std::shared_ptr<Shot> shot,
 		int ratio);
+
+static void OpenQuoteBox(
+		not_null<Window::SessionController*> controller,
+		const std::vector<FullMsgId> &ids,
+		std::unique_ptr<HistoryItem, HistoryItem::Destroyer> archivePreview = {}) {
+	const auto ratio = 2 + std::clamp(S::Int(u"quote.quality"_q), 0, 2);
+	const auto shot = MakeShot(controller, ids, ratio);
+	if (!shot) {
+		return;
+	}
+	shot->archivePreview = std::move(archivePreview);
+	(void)RenderShot(*shot, ratio);
+	base::call_delayed(900, controller, [=] {
+		ShowQuoteBoxNow(shot, ratio);
+	});
+}
 
 void ShowQuoteBox(
 		not_null<Window::SessionController*> controller,
 		std::vector<FullMsgId> ids) {
-	const auto ratio = 2 + std::clamp(S::Int(u"quote.quality"_q), 0, 2);
-	const auto shot = [&] {
-		const auto scale = EmojiScale(ratio);
-		return MakeShot(controller, ids);
-	}();
-	if (!shot) {
+	OpenQuoteBox(controller, ids);
+}
+
+void ShowArchivedQuoteBox(
+		not_null<Window::SessionController*> controller,
+		const History::Snapshot &snapshot) {
+	auto &session = controller->session();
+	const auto peer = session.data().peerLoaded(PeerId(snapshot.peer));
+	if (snapshot.kind != History::Kind::Deleted
+		|| !peer
+		|| !peer->allowsForwarding()) {
 		return;
 	}
-	// Первый проход запускает загрузку эмодзи и медиа; окно показываем,
-	// когда они готовы, чтобы ничего не прыгало на глазах.
-	auto warm = RenderShot(*shot, ratio);
-	Q_UNUSED(warm);
-	base::call_delayed(900, controller, [=] {
-		ShowQuoteBoxNow(controller, shot, ratio);
-	});
+	const auto id = FullMsgId(peer->id, MsgId(snapshot.id));
+	if (const auto ghost = History::FindGhost(&session, id)) {
+		if (!ghost->forbidsForward()
+			&& !ghost->forbidsSaving()
+			&& !ghost->isEphemeral()
+			&& !HistoryView::ItemHasTtl(ghost)) {
+			ShowQuoteBox(controller, { ghost->fullId() });
+		}
+		return;
+	}
+	auto media = MTPMessageMedia(MTP_messageMediaEmpty());
+	auto hasMedia = false;
+	if (!snapshot.tl.isEmpty()
+		&& !(snapshot.tl.size() % sizeof(mtpPrime))) {
+		auto from = reinterpret_cast<const mtpPrime *>(snapshot.tl.constData());
+		const auto end = from + snapshot.tl.size() / sizeof(mtpPrime);
+		hasMedia = media.read(from, end) && from == end;
+		if (!hasMedia) {
+			media = MTP_messageMediaEmpty();
+		}
+	}
+	auto text = snapshot.text;
+	if (!hasMedia && !snapshot.media.isEmpty() && snapshot.media != text) {
+		text = text.isEmpty() ? snapshot.media : (snapshot.media + '\n' + text);
+	}
+	if (!hasMedia && text.isEmpty()) {
+		return;
+	}
+	const auto history = session.data().history(peer);
+	auto flags = MessageFlag::FakeHistoryItem | MessageFlag::HasFromId;
+	if (snapshot.from == session.userPeerId().value) {
+		flags |= MessageFlag::Outgoing;
+	}
+	const auto item = history->makeMessage({
+		.id = history->nextNonHistoryEntryId(),
+		.flags = flags,
+		.from = snapshot.from ? PeerId(snapshot.from) : peer->id,
+		.date = snapshot.date,
+	}, TextWithEntities{ std::move(text) }, media);
+	auto preview = std::unique_ptr<HistoryItem, HistoryItem::Destroyer>(item.get());
+	if (HistoryView::ItemHasTtl(item)) {
+		return;
+	}
+	OpenQuoteBox(controller, { item->fullId() }, std::move(preview));
 }
 
 void ShowCustomBg(Fn<void()> refresh) {
@@ -1117,32 +1256,15 @@ void ShowCustomBg(Fn<void()> refresh) {
 }
 
 void ShowQuoteBoxNow(
-		not_null<Window::SessionController*> controller,
 		std::shared_ptr<Shot> shot,
 		int ratio) {
-	auto content = std::make_shared<QImage>(StackRows({ RenderShot(*shot, ratio) }));
+	const auto controller = shot->controller;
+	const auto render = [=] {
+		return StackRows({ RenderShot(*shot, ratio) });
+	};
+	const auto content = std::make_shared<QImage>(render());
 	if (content->isNull()) {
 		return;
-	}
-	const auto onUpdate = std::make_shared<Fn<void()>>();
-	// Что догрузилось позже, подхватываем перерисовкой.
-	for (const auto delay : { 1200, 3000 }) {
-		base::call_delayed(delay, controller, [=] {
-			auto fresh = StackRows({ RenderShot(*shot, ratio) });
-			if (!fresh.isNull()) {
-				if (qEnvironmentVariableIsSet("MOKAGRAM_DEBUG_CMD")) {
-					if (const auto path = Mokagram::Misc::DebugFilePath(
-							u"moka_quote_%1.png"_q.arg(delay));
-						!path.isEmpty()) {
-						fresh.save(path, "PNG");
-					}
-				}
-				*content = std::move(fresh);
-				if (*onUpdate) {
-					(*onUpdate)();
-				}
-			}
-		});
 	}
 	if (qEnvironmentVariableIsSet("MOKAGRAM_DEBUG_CMD")) {
 		if (const auto path = Mokagram::Misc::DebugFilePath(
@@ -1152,75 +1274,151 @@ void ShowQuoteBoxNow(
 		}
 	}
 	controller->show(Box([=](not_null<Ui::GenericBox*> box) {
-		box->setTitle(rpl::single(U(Mokagram::Lang::Tr("Скриншот сообщений"))));
-		box->setWidth(600);
+		Plugins::RoundedWindow(box);
+		const auto s = [](int value) { return style::ConvertScale(value); };
+		const auto inset = s(14);
+		box->setWidth(std::clamp(
+			controller->widget()->width() - s(32), s(280), s(600)));
+		const auto pinned = box->setPinnedToTopContent(
+			object_ptr<Ui::VerticalLayout>(box));
+		const auto header = BoxParts::AddHeaderRow(pinned);
+		const auto close = Plugins::MakeHeaderButton(
+			header, true, [=] { box->closeBox(); });
+		const auto title = Ui::CreateChild<Ui::FlatLabel>(
+			header, U(Mokagram::Lang::Tr("Скриншот сообщений")), st::boxTitle);
+		header->widthValue() | rpl::on_next([=](int width) {
+			close->moveToLeft(0, (header->height() - close->height()) / 2);
+			const auto available = std::max(width - 2 * close->width() - s(16), 1);
+			title->resizeToNaturalWidth(available);
+			title->move((width - title->width()) / 2,
+				(header->height() - title->height()) / 2);
+		}, header->lifetime());
+
 		const auto layout = box->verticalLayout();
-		const auto addTitle = [=](QString text) {
-			const auto title = layout->add(
-				object_ptr<Ui::FlatLabel>(layout, text, st::defaultSubsectionTitle),
-				QMargins(24, 16, 24, 8));
-			title->setTextColorOverride(st::windowSubTextFg->c);
-		};
 		const auto masks = std::make_shared<std::vector<MaskRect>>();
 		const auto maskKind = std::make_shared<int>(0);
 		const auto result = std::make_shared<Composed>();
+		const auto masked = std::make_shared<QImage>(*content);
 		const auto shown = std::make_shared<QImage>();
-		const auto shownFor = std::make_shared<QImage>();
+		const auto shownFor = std::make_shared<qint64>(0);
 		const auto preview = layout->add(
 			object_ptr<PreviewWidget>(layout),
-			QMargins(24, 8, 24, 16));
+			QMargins(inset, 0, inset, s(8)));
 		preview->setCursor(style::cur_cross);
+		layout->add(object_ptr<Ui::FlatLabel>(
+			layout,
+			U(Mokagram::Lang::Tr("Выделите область, которую хотите скрыть.")),
+			st::boxDividerLabel),
+			QMargins(inset, 0, inset, s(4)));
+		const auto tools = layout->add(object_ptr<Ui::RpWidget>(layout),
+			QMargins(inset, 0, inset, s(8)));
+		const auto modes = Ui::CreateChild<Pills>(tools, QStringList{
+			U(Mokagram::Lang::Tr("Размытие")),
+			U(Mokagram::Lang::Tr("Пикселизация")),
+			U(Mokagram::Lang::Tr("Заливка")),
+		}, 0, BoxParts::PillLight(), [=](int i) { *maskKind = i; });
+		const auto undo = Ui::CreateChild<Ui::RoundButton>(
+			tools,
+			rpl::single(U(Mokagram::Lang::Tr("Отменить маску"))),
+			BoxParts::PillLight());
+		tools->widthValue() | rpl::on_next([=](int width) {
+			const auto modesWidth = std::max(width - undo->width() - s(8), 1);
+			modes->resizeToWidth(modesWidth);
+			modes->moveToLeft(0, 0);
+			undo->moveToRight(0, 0);
+			tools->resize(width, std::max(modes->height(), undo->height()));
+		}, tools->lifetime());
+		const auto updateUndo = [=] {
+			undo->setDisabled(masks->empty());
+			auto color = st::windowSubTextFg->c;
+			color.setAlphaF(masks->empty() ? 0.55 : 1.);
+			undo->setTextFgOverride(color);
+		};
+		updateUndo();
+		style::PaletteChanged() | rpl::on_next(updateUndo, undo->lifetime());
+
 		const auto drag = std::make_shared<std::pair<bool, QPointF>>(false, QPointF());
 		const auto dragRect = std::make_shared<QRectF>();
-		const auto composedFor = [=](bool fresh = false) {
-			Q_UNUSED(fresh);
-			const auto masked = ApplyMasks(*content, *masks);
-			return Compose(
-				masked,
+		const auto imageRect = std::make_shared<QRect>();
+		const auto maxHeight = std::clamp(
+			controller->widget()->height() / 2, s(180), s(420));
+		const auto resizePreview = [=](int width) {
+			if (width <= 0 || result->image.isNull()) {
+				return;
+			}
+			const auto size = result->image.size().scaled(
+				width, maxHeight, Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
+			const auto rect = QRect(QPoint((width - size.width()) / 2, 0), size);
+			if (*imageRect != rect) {
+				*imageRect = rect;
+				drag->first = false;
+			}
+			if (preview->height() != size.height()) {
+				preview->resize(width, size.height());
+			}
+			preview->update();
+		};
+		const auto refresh = [=] {
+			*result = Compose(
+				*masked,
 				S::Int(u"quote.bg"_q),
 				S::Int(u"quote.theme"_q),
 				S::Int(u"quote.padding"_q),
 				S::Bool(u"quote.shadow"_q),
 				S::Bool(u"quote.ramka"_q));
+			resizePreview(preview->width());
 		};
-		const auto refresh = [=] {
-			*result = composedFor();
-			const auto w = std::max(100, preview->width());
-			const auto h = int(result->image.height() * (w / double(result->image.width())));
-			if (preview->height() != h) {
-				preview->resize(w, h);
+		const auto refreshMasks = [=] {
+			*masked = ApplyMasks(*content, *masks);
+			updateUndo();
+			refresh();
+		};
+		undo->setClickedCallback([=] {
+			if (!masks->empty()) {
+				masks->pop_back();
+				refreshMasks();
 			}
-			preview->update();
-		};
+		});
 		preview->paint = [=](QPainter &p) {
-			if (result->image.isNull()) {
+			if (imageRect->isEmpty()) {
 				return;
 			}
-			const auto w = preview->width();
-			const auto h = int(result->image.height() * (w / double(result->image.width())));
+			BoxParts::PaintCard(p, preview->rect());
+			auto hq = PainterHighQualityEnabler(p);
+			auto clip = QPainterPath();
+			const auto radius = std::min(BoxParts::CardRadius(), preview->height() / 2);
+			clip.addRoundedRect(preview->rect(), radius, radius);
+			p.setClipPath(clip);
 			// Заранее уменьшаем до физического размера превью, иначе Qt
 			// жмёт огромную картинку грубо и всё выглядит мыльным.
 			const auto ratio = style::DevicePixelRatio();
-			const auto target = QSize(w * ratio, h * ratio);
-			if (shown->size() != target || shownFor->cacheKey() != result->image.cacheKey()) {
+			const auto target = imageRect->size() * ratio;
+			const auto key = result->image.cacheKey();
+			if (shown->size() != target || *shownFor != key) {
 				*shown = result->image.scaled(
 					target,
 					Qt::IgnoreAspectRatio,
 					Qt::SmoothTransformation);
 				shown->setDevicePixelRatio(ratio);
-				*shownFor = result->image;
+				*shownFor = key;
 			}
-			p.drawImage(QRect(0, 0, w, h), *shown);
+			p.drawImage(*imageRect, *shown);
 			if (drag->first) {
-				p.setPen(QPen(Qt::white, 1, Qt::DashLine));
-				p.setBrush(QColor(255, 255, 255, 40));
+				auto fill = st::windowBgActive->c;
+				fill.setAlpha(40);
+				p.setPen(QPen(st::windowBgActive, s(1), Qt::DashLine));
+				p.setBrush(fill);
 				p.drawRect(*dragRect);
 			}
 		};
 		const auto toNorm = [=](QRectF r) {
-			const auto k = result->image.width() / double(preview->width());
-			const auto px = QRectF(r.x() * k, r.y() * k, r.width() * k, r.height() * k)
-				.translated(-result->content.topLeft());
+			const auto xScale = result->image.width() / double(imageRect->width());
+			const auto yScale = result->image.height() / double(imageRect->height());
+			r.translate(-imageRect->topLeft());
+			const auto px = QRectF(
+				r.x() * xScale, r.y() * yScale,
+				r.width() * xScale, r.height() * yScale
+			).intersected(result->content).translated(-result->content.topLeft());
 			return QRectF(
 				px.x() / result->content.width(),
 				px.y() / result->content.height(),
@@ -1228,6 +1426,9 @@ void ShowQuoteBoxNow(
 				px.height() / result->content.height());
 		};
 		preview->pressed = [=](QPointF pos) {
+			if (!QRectF(*imageRect).contains(pos)) {
+				return;
+			}
 			drag->first = true;
 			drag->second = pos;
 			*dragRect = QRectF(pos, pos);
@@ -1244,97 +1445,189 @@ void ShowQuoteBoxNow(
 			}
 			drag->first = false;
 			*dragRect = QRectF(drag->second, pos).normalized();
-			if (dragRect->width() > 6 && dragRect->height() > 6) {
-				masks->push_back({ toNorm(*dragRect), Mask(*maskKind + 1) });
+			const auto area = toNorm(*dragRect);
+			if (dragRect->width() > s(6)
+				&& dragRect->height() > s(6)
+				&& !area.isEmpty()) {
+				masks->push_back({ area, Mask(*maskKind + 1) });
+				refreshMasks();
+			} else {
+				preview->update();
 			}
-			refresh();
 		};
 
-		const auto hint = layout->add(
-			object_ptr<Ui::FlatLabel>(
-				layout,
-				U(Mokagram::Lang::Tr("Проведи мышью по картинке, чтобы скрыть имя или аватарку.")),
-				st::boxLabel),
-			QMargins(24, 0, 24, 8));
-		Q_UNUSED(hint);
-
-		addTitle(U(Mokagram::Lang::Tr("Фон")));
-		layout->add(
-			object_ptr<Swatches>(layout, S::Int(u"quote.bg"_q), [=](int i) {
+		const auto options = layout->add(
+			object_ptr<Ui::VerticalLayout>(layout),
+			QMargins(inset, 0, inset, s(8)));
+		options->paintOn([=](QPainter &p) {
+			BoxParts::PaintCard(p, options->rect());
+		});
+		const auto inner = s(16);
+		const auto addOptionLabel = [=](QString text, int top) {
+			options->add(
+				object_ptr<Ui::FlatLabel>(options, text, st::boxDividerLabel),
+				QMargins(inner, top, inner, s(4)));
+		};
+		addOptionLabel(U(Mokagram::Lang::Tr("Фон")), inner);
+		options->add(
+			object_ptr<Swatches>(options, S::Int(u"quote.bg"_q), [=](int i) {
 				S::SetInt(u"quote.bg"_q, i);
 				refresh();
 				if (i == kCustomBg) {
-					ShowCustomBg(refresh);
+					ShowCustomBg(crl::guard(box, refresh));
 				}
 			}),
-			QMargins(24, 0, 24, 8));
-		addTitle(U(Mokagram::Lang::Tr("Карточка")));
-		layout->add(
-			object_ptr<Pills>(layout, QStringList{ U(Mokagram::Lang::Tr("Тёмная")), U(Mokagram::Lang::Tr("Светлая")), U(Mokagram::Lang::Tr("Без карточки")) }, S::Int(u"quote.theme"_q), [=](int i) {
+			QMargins(inner, 0, inner, s(4)));
+		addOptionLabel(U(Mokagram::Lang::Tr("Карточка")), s(8));
+		static const auto cardPillStyle = [] {
+			auto result = BoxParts::PillLight();
+			result.width = -style::ConvertScale(42);
+			result.height = style::ConvertScale(44);
+			result.textTop = style::ConvertScale(12);
+			result.fullRadius = true;
+			result.textBg = st::windowBgOver;
+			result.textBgOver = st::windowBgRipple;
+			return result;
+		}();
+		options->add(
+			object_ptr<Pills>(options, QStringList{
+				U(Mokagram::Lang::Tr("Тёмная")),
+				U(Mokagram::Lang::Tr("Светлая")),
+				U(Mokagram::Lang::Tr("Без карточки")),
+			}, S::Int(u"quote.theme"_q), cardPillStyle, [=](int i) {
 				S::SetInt(u"quote.theme"_q, i);
 				refresh();
 			}),
-			QMargins(24, 0, 24, 8));
-		addTitle(U(Mokagram::Lang::Tr("Чем скрывать")));
-		layout->add(
-			object_ptr<Pills>(layout, QStringList{ U(Mokagram::Lang::Tr("Размытие")), U(Mokagram::Lang::Tr("Пиксели")), U(Mokagram::Lang::Tr("Заливка")) }, 0, [=](int i) {
-				*maskKind = i;
-			}),
-			QMargins(24, 0, 24, 8));
-		const auto ramka = layout->add(
-			object_ptr<Ui::Checkbox>(
-				layout,
-				U(Mokagram::Lang::Tr("Ramka")),
-				S::Bool(u"quote.ramka"_q),
-				st::defaultCheckbox),
-			QMargins(
-				style::ConvertScale(24),
-				style::ConvertScale(8),
-				style::ConvertScale(24),
-				style::ConvertScale(8)));
-		ramka->checkedChanges() | rpl::on_next([=](bool on) {
-			S::SetBool(u"quote.ramka"_q, on);
-			refresh();
-		}, ramka->lifetime());
-		const auto shadow = layout->add(
-			object_ptr<Ui::Checkbox>(layout, U(Mokagram::Lang::Tr("Тень под карточкой")), S::Bool(u"quote.shadow"_q), st::defaultCheckbox),
-			QMargins(24, 8, 24, 8));
-		shadow->checkedChanges() | rpl::on_next([=](bool on) {
-			S::SetBool(u"quote.shadow"_q, on);
-			refresh();
-		}, shadow->lifetime());
-		const auto watermark = layout->add(
-			object_ptr<Ui::Checkbox>(layout, U(Mokagram::Lang::Tr("Подпись mokaGram")), S::Bool(u"quote.watermark"_q), st::defaultCheckbox),
-			QMargins(24, 8, 24, 8));
-		watermark->checkedChanges() | rpl::on_next([=](bool on) {
-			S::SetBool(u"quote.watermark"_q, on);
-			refresh();
-		}, watermark->lifetime());
-		*onUpdate = crl::guard(box, refresh);
-		preview->widthValue() | rpl::on_next([=](int) {
-			refresh();
-		}, preview->lifetime());
+			QMargins(inner, 0, inner, s(4)));
+
+		const auto more = options->add(object_ptr<Ui::LinkButton>(
+			options, U(Mokagram::Lang::Tr("Другие параметры"))),
+			QMargins(inner, s(8), inner, s(12)));
+		const auto extras = options->add(
+			object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
+				options, object_ptr<Ui::VerticalLayout>(options)),
+			QMargins(inner, 0, inner, 0));
+		extras->toggle(false, anim::type::instant);
+		more->setClickedCallback([=] {
+			const auto show = !extras->toggled();
+			more->setText(U(Mokagram::Lang::Tr(
+				show ? "Свернуть параметры" : "Другие параметры")));
+			extras->toggle(show, anim::type::normal);
+		});
+		const auto addSwitch = [=](const char *name, const QString &key) {
+			const auto rows = extras->entity();
+			const auto row = rows->add(object_ptr<Ui::RpWidget>(rows));
+			row->resize(row->width(), s(40));
+			const auto toggle = BoxParts::MakeSwitch(row, S::Bool(key), [=](bool on) {
+				S::SetBool(key, on);
+				refresh();
+			});
+			const auto text = U(Mokagram::Lang::Tr(name));
+			toggle->setAccessibleName(text);
+			const auto label = Ui::CreateChild<Ui::FlatLabel>(row, text, st::boxLabel);
+			row->widthValue() | rpl::on_next([=](int width) {
+				label->resizeToNaturalWidth(std::max(width - toggle->width() - s(8), 1));
+				label->moveToLeft(0, (row->height() - label->height()) / 2);
+				toggle->moveToRight(0, (row->height() - toggle->height()) / 2);
+			}, row->lifetime());
+		};
+		addSwitch("Рамка снимка", u"quote.ramka"_q);
+		addSwitch("Тень под карточкой", u"quote.shadow"_q);
+		addSwitch("Подпись mokaGram", u"quote.watermark"_q);
+		Ui::AddSkip(extras->entity(), s(8));
+
+		// Подхватываем догрузившиеся медиа, пока окно открыто.
+		for (const auto delay : { 1200, 3000 }) {
+			const auto timer = box->lifetime().make_state<base::Timer>(
+				crl::guard(controller, [=] {
+					auto fresh = render();
+					if (fresh.isNull()) {
+						return;
+					}
+					if (qEnvironmentVariableIsSet("MOKAGRAM_DEBUG_CMD")) {
+						if (const auto path = Mokagram::Misc::DebugFilePath(
+							u"moka_quote_%1.png"_q.arg(delay));
+							!path.isEmpty()) {
+							fresh.save(path, "PNG");
+						}
+					}
+					*content = std::move(fresh);
+					refreshMasks();
+				}));
+			timer->callOnce(delay);
+		}
+		preview->widthValue() | rpl::on_next(
+			resizePreview,
+			preview->lifetime());
 		refresh();
 
-		box->addButton(rpl::single(U(Mokagram::Lang::Tr("Копировать"))), [=] {
-			QGuiApplication::clipboard()->setImage(result->image);
-			controller->showToast(U(Mokagram::Lang::Tr("Картинка скопирована")));
+		const auto footer = box->setPinnedToBottomContent(
+			object_ptr<Ui::VerticalLayout>(box));
+		footer->paintOn([=](QPainter &p) {
+			p.fillRect(footer->rect(), st::boxBg);
 		});
-		box->addButton(rpl::single(U(Mokagram::Lang::Tr("Сохранить"))), [=] {
+		const auto save = footer->add(
+			object_ptr<Ui::LinkButton>(footer, U(Mokagram::Lang::Tr("Сохранить PNG"))),
+			QMargins(inset, s(8), inset, s(12)),
+			style::al_top);
+		const auto reveal = footer->add(
+			object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
+				footer, object_ptr<Ui::VerticalLayout>(footer)));
+		const auto revealRow = reveal->entity();
+#ifdef Q_OS_MAC
+		const auto revealText = U(Mokagram::Lang::Tr("Открыть в Finder"));
+#else
+		const auto revealText = U(Mokagram::Lang::Tr("Показать в папке"));
+#endif
+		const auto revealButton = revealRow->add(
+			object_ptr<Ui::LinkButton>(revealRow, revealText),
+			QMargins(inset, 0, inset, s(12)),
+			style::al_top);
+		reveal->toggle(false, anim::type::instant);
+		const auto savedPath = footer->lifetime().make_state<QString>();
+		revealButton->setClickedCallback([=] {
+			File::ShowInFolder(*savedPath);
+		});
+		save->setClickedCallback([=] {
 			auto dir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
 			QDir().mkpath(dir);
 			const auto path = dir + u"/mokagram_"_q
 				+ QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")
 				+ u".png"_q;
-			controller->showToast(result->image.save(path, "PNG")
-				? U(Mokagram::Lang::Tr("Сохранено: ")) + path
-				: U(Mokagram::Lang::Tr("Не получилось сохранить")));
-		});
-		box->addLeftButton(rpl::single(U(Mokagram::Lang::Tr("Отменить скрытие"))), [=] {
-			if (!masks->empty()) {
-				masks->pop_back();
-				refresh();
+			if (!result->image.save(path, "PNG")) {
+				controller->showToast(U(Mokagram::Lang::Tr("Не получилось сохранить")));
+				return;
 			}
+			*savedPath = path;
+			reveal->toggle(true, anim::type::instant);
+			controller->showToast(U(Mokagram::Lang::Tr("Сохранено: ")) + path);
+		});
+		static const auto primaryStyle = [] {
+			auto result = st::defaultActiveButton;
+			result.height = style::ConvertScale(44);
+			result.textTop = style::ConvertScale(12);
+			result.fullRadius = true;
+			return result;
+		}();
+		const auto &copyStyle = Appearance::UseMaterial3()
+			? primaryStyle
+			: st::defaultActiveButton;
+		const auto copyRow = footer->add(object_ptr<Ui::RpWidget>(footer),
+			QMargins(inset, 0, inset, inset));
+		copyRow->resize(copyRow->width(), copyStyle.height);
+		const auto copy = Ui::CreateChild<Ui::RoundButton>(
+			copyRow,
+			rpl::single(U(Mokagram::Lang::Tr("Копировать картинку"))),
+			copyStyle);
+		copyRow->widthValue() | rpl::on_next([=](int width) {
+			if (width > 0) {
+				copy->setFullWidth(width);
+				copy->moveToLeft(0, 0);
+			}
+		}, copyRow->lifetime());
+		copy->setClickedCallback([=] {
+			QGuiApplication::clipboard()->setImage(result->image);
+			controller->showToast(U(Mokagram::Lang::Tr("Картинка скопирована")));
 		});
 	}));
 }

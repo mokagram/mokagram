@@ -45,6 +45,12 @@ namespace Mokagram::Music {
 namespace details {
 namespace {
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+static_assert(sizeof(LyricWord) == 24);
+static_assert(offsetof(LyricWord, startMs) == 0 && offsetof(LyricWord, endMs) == 8);
+static_assert(offsetof(LyricWord, from) == 16 && offsetof(LyricWord, to) == 20);
+#endif
+
 [[nodiscard]] QColor CompactLyricsSurface() {
 	const auto bg = st::windowBg->c;
 	if (!Appearance::UseMaterial3()) {
@@ -55,10 +61,105 @@ namespace {
 		: st::windowBgOver->c;
 }
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+[[nodiscard]] bool PaintCommentShape(
+		QPainter &p,
+		QRect rect,
+		QColor color,
+		const QImage &avatar,
+		int radius = 0) {
+	using namespace RustPlayerView;
+	if (rect.isEmpty()) return true;
+	const auto ratio = p.device()->devicePixelRatioF();
+	const auto size = QSizeF(rect.size()) * ratio;
+	auto raster = QImage(int(std::ceil(size.width())), int(std::ceil(size.height())),
+		QImage::Format_ARGB32_Premultiplied);
+	if (raster.isNull()) return false;
+	raster.fill(Qt::transparent);
+	raster.setDevicePixelRatio(ratio);
+	auto path = QPainterPath();
+	const auto bounds = QRectF(QPointF(), size);
+	if (radius > 0) {
+		path.addRoundedRect(bounds, radius * ratio, radius * ratio);
+	} else {
+		path.addEllipse(bounds);
+	}
+	const auto polygon = path.toFillPolygon();
+	auto outline = std::vector<RasterPoint>();
+	outline.reserve(polygon.size());
+	for (const auto &point : polygon) {
+		outline.push_back({ point.x(), point.y() });
+	}
+	const auto source = avatar.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+	const RasterLayer layers[3] = { {
+		reinterpret_cast<const std::uint32_t*>(source.constBits()),
+		std::size_t(source.width()), std::size_t(source.height()),
+		std::size_t(source.bytesPerLine()) / sizeof(std::uint32_t),
+		{ 0., 0., double(source.width()), double(source.height()) },
+		color.rgba(), 1.,
+	} };
+	if (!mokagram_player_view_raster(
+			{ reinterpret_cast<std::uint32_t*>(raster.bits()),
+				std::size_t(raster.width()), std::size_t(raster.height()) },
+			{ 0., 0., size.width(), size.height() },
+			outline.data(), outline.size(), layers, 0., false)) {
+		return false;
+	}
+	p.drawImage(rect.topLeft(), raster);
+	return true;
+}
+#endif
+
+void PaintCommentLabel(
+		QPainter &p,
+		QRect rect,
+		int alignment,
+		const QString &text,
+		[[maybe_unused]] bool fullscreen) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (fullscreen) {
+		PlayerText::DrawLabel(p, rect, alignment, text);
+		return;
+	}
+#endif
+	p.drawText(rect, alignment, text);
+}
+
+void PaintCommentAvatar(
+		QPainter &p,
+		QRect rect,
+		const QImage &avatar,
+		const QString &author,
+		bool fullscreen) {
+	p.save();
+	auto clip = QPainterPath();
+	clip.addEllipse(rect);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (!fullscreen || !PaintCommentShape(p, rect, st::windowBgActive->c, avatar))
+#endif
+	{
+		p.setClipPath(clip);
+		if (!avatar.isNull()) {
+			p.drawImage(rect, avatar);
+		} else {
+			p.fillRect(rect, st::windowBgActive);
+		}
+	}
+	if (avatar.isNull()) {
+		p.setClipPath(clip);
+		p.setPen(st::windowFg);
+		p.setFont(st::semiboldFont);
+		PaintCommentLabel(p, rect, Qt::AlignCenter, author.left(1).toUpper(), fullscreen);
+	}
+	p.restore();
+}
+
 // Карточка комментария поверх плеера, в палитре и формах mokaGram.
 class CommentHoverCard final : public Ui::RpWidget {
 public:
-	explicit CommentHoverCard(QWidget *parent) : RpWidget(parent) {
+	CommentHoverCard(QWidget *parent, bool fullscreen)
+	: RpWidget(parent)
+	, _fullscreen(fullscreen) {
 		setAttribute(Qt::WA_TransparentForMouseEvents);
 		setFocusPolicy(Qt::NoFocus);
 		hide();
@@ -107,32 +208,42 @@ protected:
 		const auto s = [](int v) { return style::ConvertScale(v); };
 		auto p = QPainter(this);
 		auto hq = PainterHighQualityEnabler(p);
-		BoxParts::PaintCard(p, rect());
-		const auto avatarRect = QRect(s(16), s(16), s(28), s(28));
-		p.save();
-		auto clip = QPainterPath();
-		clip.addEllipse(avatarRect);
-		p.setClipPath(clip);
-		if (!_avatar.isNull()) {
-			p.drawImage(avatarRect, _avatar);
-		} else {
-			p.fillRect(avatarRect, st::windowBgActive);
-			p.setPen(st::windowFg);
-			p.setFont(st::semiboldFont);
-			p.drawText(avatarRect, Qt::AlignCenter, _author.left(1).toUpper());
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (!_fullscreen || !PaintCommentShape(p, rect(), st::windowBg->c, {},
+				std::min(BoxParts::CardRadius(), height() / 2)))
+#endif
+		{
+			BoxParts::PaintCard(p, rect());
 		}
-		p.restore();
+		const auto avatarRect = QRect(s(16), s(16), s(28), s(28));
+		PaintCommentAvatar(p, avatarRect, _avatar, _author, _fullscreen);
 		p.setFont(st::normalFont);
 		p.setPen(st::windowSubTextFg);
 		const auto timeWidth = st::normalFont->width(_time);
-		p.drawText(QRect(width() - s(16) - timeWidth, s(16), timeWidth, s(28)), Qt::AlignVCenter, _time);
+		PaintCommentLabel(p, QRect(width() - s(16) - timeWidth, s(16), timeWidth, s(28)),
+			Qt::AlignVCenter, _time, _fullscreen);
 		p.setFont(st::semiboldFont);
 		p.setPen(st::windowFg);
 		const auto authorWidth = std::max(0, width() - s(76) - timeWidth);
-		p.drawText(QRect(s(52), s(16), authorWidth, s(28)), Qt::AlignVCenter,
-			st::semiboldFont->elided(_author, authorWidth));
+		PaintCommentLabel(p, QRect(s(52), s(16), authorWidth, s(28)), Qt::AlignVCenter,
+			st::semiboldFont->elided(_author, authorWidth), _fullscreen);
 		p.setClipRect(QRect(s(16), s(56), width() - s(32), std::max(0, height() - s(72))));
-		_body.draw(&p, QPointF(s(16), s(56)));
+		const auto origin = QPointF(s(16), s(56));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_fullscreen) {
+			const auto ratio = p.device()->devicePixelRatioF();
+			for (auto i = 0; i != _body.lineCount(); ++i) {
+				const auto line = _body.lineAt(i);
+				if (line.y() >= height() - s(72)) break;
+				if (!PlayerText::DrawMask(p, PlayerText::MakeLineMask(line, ratio),
+						origin, st::windowFg->c, { 1., 1., 0., 0. })) {
+					line.draw(&p, origin);
+				}
+			}
+			return;
+		}
+#endif
+		_body.draw(&p, origin);
 	}
 private:
 	QString _author, _time;
@@ -140,6 +251,7 @@ private:
 	QTextLayout _body;
 	qint64 _timestampMs = -1;
 	int _availableHeight = -1;
+	const bool _fullscreen;
 };
 
 } // namespace
@@ -196,6 +308,9 @@ public:
 		_position = position;
 		refresh();
 	}
+	void setFullscreen(bool fullscreen) {
+		_fullscreen = fullscreen;
+	}
 	[[nodiscard]] int avatarCount() const {
 		return int(_active.size());
 	}
@@ -237,7 +352,15 @@ protected:
 		if (_slots.empty()) return;
 		const auto slot = std::clamp(_hoverIndex, 0, int(_slots.size()) - 1);
 		const auto count = int(_slots[slot].comments.size());
-		_hoverComment = (_hoverComment + (event->angleDelta().y() < 0 ? 1 : count - 1)) % count;
+		const auto forward = event->angleDelta().y() < 0;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_fullscreen) {
+			_hoverComment = RustKaraokeView::mokagram_karaoke_comment_cycle(_hoverComment, count, forward);
+		} else
+#endif
+		{
+			_hoverComment = (_hoverComment + (forward ? 1 : count - 1)) % count;
+		}
 		updateHoverCard();
 		update();
 		event->accept();
@@ -250,33 +373,27 @@ protected:
 			const auto selected = i == _hoverIndex
 				? std::clamp(_hoverComment, 0, int(slot.comments.size()) - 1) : 0;
 			const auto &comment = _comments[slot.comments[selected]];
-			p.save();
-			auto clip = QPainterPath();
-			clip.addEllipse(slot.rect);
-			p.setClipPath(clip);
 			const auto image = _avatars.find(comment.avatarUrl);
-			if (image != _avatars.end() && !image->second.isNull()) {
-				p.drawImage(slot.rect, image->second);
-			} else {
-				p.fillRect(slot.rect, st::windowBgActive);
-				p.setPen(st::windowFg);
-				p.setFont(st::semiboldFont);
-				p.drawText(slot.rect, Qt::AlignCenter, comment.author.left(1).toUpper());
-			}
-			p.restore();
+			PaintCommentAvatar(p, slot.rect, (image != _avatars.end()) ? image->second : QImage(),
+				comment.author, _fullscreen);
 			if (slot.comments.size() > 1) {
 				const auto badgeSize = style::ConvertScale(16);
 				const auto badge = QRect(slot.rect.right() - badgeSize + 1,
 					slot.rect.bottom() - badgeSize + 1, badgeSize, badgeSize);
-				p.setPen(Qt::NoPen);
-				p.setBrush(st::windowBg);
-				p.drawEllipse(badge);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				if (!_fullscreen || !PaintCommentShape(p, badge, st::windowBg->c, {}))
+#endif
+				{
+					p.setPen(Qt::NoPen);
+					p.setBrush(st::windowBg);
+					p.drawEllipse(badge);
+				}
 				p.setPen(st::windowFg);
 				auto font = st::normalFont->f;
 				font.setPixelSize(style::ConvertScale(10));
 				p.setFont(font);
-				p.drawText(badge, Qt::AlignCenter, slot.comments.size() > 99
-					? u"99+"_q : QString::number(slot.comments.size()));
+				PaintCommentLabel(p, badge, Qt::AlignCenter, slot.comments.size() > 99
+					? u"99+"_q : QString::number(slot.comments.size()), _fullscreen);
 			}
 		}
 	}
@@ -306,25 +423,45 @@ private:
 		_slots.clear();
 		const auto step = style::ConvertScale(32);
 		const auto side = std::min(style::ConvertScale(28), height());
-		const auto capacity = std::max(1, width() / step);
-		auto groups = std::map<int, std::vector<int>>();
-		for (auto i = 0; i < int(_active.size()); ++i) {
-			const auto index = _active[i];
-			const auto bin = std::min(i, capacity - 1);
-			groups[bin].push_back(index);
-		}
 		auto mask = QRegion();
-		for (auto &[bin, comments] : groups) {
-			const auto x = bin * step + (step - side) / 2;
-			auto rect = QRect(std::clamp(x, 0, std::max(0, width() - side)),
-				(height() - side) / 2, side, side);
-			if (!_slots.empty() && _slots.back().rect.right() + style::ConvertScale(4) >= rect.left()) {
-				auto &previous = _slots.back().comments;
-				previous.insert(previous.end(), comments.begin(), comments.end());
-				continue;
-			}
+		const auto addSlot = [&](QRect rect, std::vector<int> comments) {
 			mask += QRegion(rect);
 			_slots.push_back({ rect, std::move(comments) });
+		};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_fullscreen) {
+			const auto metrics = RustKaraokeView::CommentMetrics{
+				{ width(), height() }, step, side, style::ConvertScale(4),
+			};
+			for (auto first = 0; first < int(_active.size());) {
+				auto slot = RustKaraokeView::CommentSlot();
+				RustKaraokeView::mokagram_karaoke_comment_slot(metrics, first, int(_active.size()), slot);
+				const auto &rect = slot.rect;
+				addSlot(QRect(rect.x, rect.y, rect.width, rect.height),
+					std::vector<int>(_active.begin() + first, _active.begin() + slot.end));
+				first = slot.end;
+			}
+		} else
+#endif
+		{
+			const auto capacity = std::max(1, width() / step);
+			auto groups = std::map<int, std::vector<int>>();
+			for (auto i = 0; i < int(_active.size()); ++i) {
+				const auto index = _active[i];
+				const auto bin = std::min(i, capacity - 1);
+				groups[bin].push_back(index);
+			}
+			for (auto &[bin, comments] : groups) {
+				const auto x = bin * step + (step - side) / 2;
+				auto rect = QRect(std::clamp(x, 0, std::max(0, width() - side)),
+					(height() - side) / 2, side, side);
+				if (!_slots.empty() && _slots.back().rect.right() + style::ConvertScale(4) >= rect.left()) {
+					auto &previous = _slots.back().comments;
+					previous.insert(previous.end(), comments.begin(), comments.end());
+					continue;
+				}
+				addSlot(rect, std::move(comments));
+			}
 		}
 		setMask(mask);
 		for (const auto &slot : _slots) ensureAvatar(slot.comments.front());
@@ -340,7 +477,7 @@ private:
 		if (count > 1) comment.author += u" · %1/%2"_q
 			.arg(std::clamp(_hoverComment, 0, count - 1) + 1).arg(count);
 		ensureAvatar(hoveredComment());
-		if (!_hoverCard) _hoverCard = base::make_unique_q<CommentHoverCard>(window());
+		if (!_hoverCard) _hoverCard = base::make_unique_q<CommentHoverCard>(window(), _fullscreen);
 		const auto image = _avatars.find(comment.avatarUrl);
 		const auto root = window();
 		const auto margin = style::ConvertScale(14);
@@ -348,11 +485,22 @@ private:
 			root->width() - 2 * margin);
 		const auto anchor = mapTo(root, _slots[slot].rect.topLeft());
 		const auto gap = style::ConvertScale(8);
-		const auto top = anchor.y() - gap - _hoverCard->height();
-		_hoverCard->move(
-			std::clamp(anchor.x(), margin, std::max(margin, root->width() - margin - _hoverCard->width())),
-			std::clamp(top >= margin ? top : anchor.y() + height() + gap,
-				margin, std::max(margin, root->height() - margin - _hoverCard->height())));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_fullscreen) {
+			auto position = RustPlayerView::Point();
+			RustKaraokeView::mokagram_karaoke_comment_card(
+				{ anchor.x(), anchor.y(), 0, height() }, { root->width(), root->height() },
+				{ _hoverCard->width(), _hoverCard->height() }, margin, gap, position);
+			_hoverCard->move(position.x, position.y);
+		} else
+#endif
+		{
+			const auto top = anchor.y() - gap - _hoverCard->height();
+			_hoverCard->move(
+				std::clamp(anchor.x(), margin, std::max(margin, root->width() - margin - _hoverCard->width())),
+				std::clamp(top >= margin ? top : anchor.y() + height() + gap,
+					margin, std::max(margin, root->height() - margin - _hoverCard->height())));
+		}
 		_hoverCard->show();
 		_hoverCard->raise();
 	}
@@ -360,35 +508,44 @@ private:
 		_ordered.clear();
 		_ordered.reserve(_comments.size());
 		for (auto index = 0; index != int(_comments.size()); ++index) {
-			if (_comments[index].timestampMs >= 0) {
-				_ordered.push_back(index);
+			const auto time = _comments[index].timestampMs;
+			if (time >= 0) {
+				_ordered.push_back({ time, 0, index });
 			}
 		}
-		std::stable_sort(_ordered.begin(), _ordered.end(), [&](int left, int right) {
-			return _comments[left].timestampMs > _comments[right].timestampMs;
+		std::stable_sort(_ordered.begin(), _ordered.end(), [](const auto &left, const auto &right) {
+			return left.start > right.start;
 		});
 		_activeBegin = _activeEnd = -1;
 	}
 	void refresh(bool forceLayout = false) {
-		const auto boundary = [&](qint64 position) {
-			return std::lower_bound(
-				_ordered.begin(),
-				_ordered.end(),
-				position,
-				[&](int index, qint64 at) {
-					return _comments[index].timestampMs > at;
-				});
+		const auto range = [&]() -> RustKaraokeView::CommentRange {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (_fullscreen) {
+				return RustKaraokeView::mokagram_karaoke_comment_range(
+					_ordered.data(), _ordered.size(), _position);
+			}
+#endif
+			const auto boundary = [&](qint64 position) {
+				const auto at = std::lower_bound(_ordered.begin(), _ordered.end(), position,
+					[](const auto &comment, qint64 at) { return comment.start > at; });
+				return std::size_t(at - _ordered.begin());
+			};
+			return { boundary(_position), boundary(std::max<qint64>(_position, 0) - 7000) };
 		};
-		const auto from = boundary(_position);
-		const auto till = boundary(std::max<qint64>(_position, 0) - 7000);
-		const auto begin = int(from - _ordered.begin());
-		const auto end = int(till - _ordered.begin());
+		const auto [begin, end] = range();
+		const auto from = _ordered.begin() + begin;
+		const auto till = _ordered.begin() + end;
 		auto changed = false;
-		if (_activeBegin != begin || _activeEnd != end) {
-			changed = !std::equal(_active.begin(), _active.end(), from, till);
-			if (changed) _active.assign(from, till);
-			_activeBegin = begin;
-			_activeEnd = end;
+		if (_activeBegin != int(begin) || _activeEnd != int(end)) {
+			changed = !std::equal(_active.begin(), _active.end(), from, till,
+				[](int index, const auto &comment) { return index == comment.index; });
+			if (changed) {
+				_active.resize(end - begin);
+				std::transform(from, till, _active.begin(), [](const auto &comment) { return comment.index; });
+			}
+			_activeBegin = int(begin);
+			_activeEnd = int(end);
 		}
 		if (changed || forceLayout) {
 			layoutSlots();
@@ -431,7 +588,7 @@ private:
 	QString _trackId, _next, _note;
 	std::vector<TrackComment> _comments;
 	std::vector<int> _active;
-	std::vector<int> _ordered;
+	std::vector<RustKaraokeView::TimedLine> _ordered;
 	int _activeBegin = -1;
 	int _activeEnd = -1;
 	std::vector<Slot> _slots;
@@ -444,6 +601,7 @@ private:
 	qint64 _position = 0;
 	int _generation = 0;
 	bool _loading = false;
+	bool _fullscreen = false;
 };
 
 [[nodiscard]] QImage CoverBackgroundForPlayback() {
@@ -573,6 +731,7 @@ LyricsView::~LyricsView() = default;
 // Полноэкранный плеер: текст слева, крупнее, без своей подложки.
 void LyricsView::setBig(bool big) {
 	_big = big;
+	_comments->setFullscreen(big);
 	_coverTint = false;
 	invalidateLayouts();
 	updateTimer();
@@ -607,8 +766,9 @@ void LyricsView::setLyrics(Lyrics lyrics) {
 	if (_lyrics.synced) {
 		_timedLines.reserve(_lyrics.lines.size());
 		for (auto i = 0; i < int(_lyrics.lines.size()); ++i) {
-			if (_lyrics.lines[i].timeMs != kUntimedLyricMs) {
-				_timedLines.push_back(i);
+			const auto &line = _lyrics.lines[i];
+			if (line.timeMs != kUntimedLyricMs) {
+				_timedLines.push_back({ line.timeMs, line.untilMs, i });
 			}
 		}
 	}
@@ -619,6 +779,11 @@ void LyricsView::setLyrics(Lyrics lyrics) {
 		: QString::fromUtf8(Mokagram::Lang::Tr("Текст этой песни не найден"));
 	layoutComments();
 	_weights.assign(_lyrics.lines.size(), 0.f);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (_big) {
+		_fadingWeights.resize(_weights.size());
+	}
+#endif
 	updateTimer();
 	tick();
 	update();
@@ -683,19 +848,29 @@ void LyricsView::wheelEvent(QWheelEvent *e) {
 		e->ignore();
 		return;
 	}
-	const auto delta = e->pixelDelta().isNull()
-		? -e->angleDelta().y() / 120. * 48.
-		: -double(e->pixelDelta().y());
+	const auto scroll = [&](double position, double minimum, double maximum) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_big) {
+			return RustKaraokeView::mokagram_karaoke_scroll(position,
+				e->pixelDelta().y(), e->angleDelta().y(),
+				!e->pixelDelta().isNull(), minimum, maximum);
+		}
+#endif
+		const auto delta = e->pixelDelta().isNull()
+			? -e->angleDelta().y() / 120. * 48.
+			: -double(e->pixelDelta().y());
+		return std::clamp(position + delta, minimum, maximum);
+	};
 	if (_lyrics.synced) {
 		const auto last = int(_lyrics.lines.size()) - 1;
 		const auto topMargin = double(style::ConvertScale(_big ? 32 : 16));
 		const auto minScroll = anchorY() - topMargin;
 		const auto maxScroll = std::max(centerOf(last), minScroll);
-		_scroll = std::clamp(_scroll + delta, minScroll, maxScroll);
+		_scroll = scroll(_scroll, minScroll, maxScroll);
 		_manualUntil = _clock.elapsed() + 3000;
 	} else {
 		const auto total = 24. + topOf(int(_lyrics.lines.size()));
-		_plainScroll = std::clamp(_plainScroll + delta, 0., std::max(total - lyricsHeight(), 0.));
+		_plainScroll = scroll(_plainScroll, 0., std::max(total - lyricsHeight(), 0.));
 	}
 	e->accept();
 	update();
@@ -711,27 +886,29 @@ void LyricsView::mousePressEvent(QMouseEvent *e) {
 	}
 	if (const auto index = lineAt(e->pos().y()); index >= 0) {
 		const auto &lyric = _lyrics.lines[index];
-		const auto seek = [&](qint64 time) {
-			followPlayback();
-			_lineClicked.fire_copy(std::max<qint64>(0, time - _timingOffset));
-		};
 		const auto &layout = *layoutOf(index).main;
 		const auto point = e->position() - lineOrigin(anchorY() - _scroll + topOf(index));
+		auto cursor = -1;
 		for (auto i = 0; !lyric.words.empty() && i < layout.lineCount(); ++i) {
 			const auto line = layout.lineAt(i);
-			if (!line.naturalTextRect().contains(point)) {
-				continue;
+			if (line.naturalTextRect().contains(point)) {
+				cursor = line.xToCursor(point.x(), QTextLine::CursorOnCharacter);
+				break;
 			}
-			const auto offset = line.xToCursor(point.x(), QTextLine::CursorOnCharacter);
-			for (const auto &word : lyric.words) {
-				if (offset >= word.from && offset < word.to) {
-					seek(word.startMs);
-					return;
-				}
-			}
-			break;
 		}
-		seek(lyric.timeMs);
+		followPlayback();
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (_big) {
+			_lineClicked.fire_copy(RustKaraokeView::mokagram_karaoke_seek(
+				lyric.words.data(), lyric.words.size(), cursor, lyric.timeMs, _timingOffset));
+			return;
+		}
+#endif
+		const auto word = std::find_if(lyric.words.begin(), lyric.words.end(), [&](const LyricWord &word) {
+			return cursor >= 0 && cursor >= word.from && cursor < word.to;
+		});
+		const auto time = word != lyric.words.end() ? word->startMs : lyric.timeMs;
+		_lineClicked.fire_copy(std::max<qint64>(0, time - _timingOffset));
 	}
 }
 
@@ -812,11 +989,13 @@ void LyricsView::reset() {
 	invalidateLayouts();
 	_weights.clear();
 	_fadingWeights.clear();
+	_fadingCount = 0;
 	_fill = 0.;
 }
 
 void LyricsView::invalidateLayouts() {
 	_heights.clear();
+	_glyphMasks.clear();
 	_layouts.clear();
 	_lineRasters.clear();
 	_lineTops.clear();
@@ -845,15 +1024,30 @@ int LyricsView::lineAtOffset(double y) {
 		&& _lineTops.size() <= _lyrics.lines.size()) {
 		ensureLinePositions(int(_lineTops.size()));
 	}
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (_big) {
+		return RustKaraokeView::mokagram_karaoke_line_at(_lineTops.data(), _lineTops.size(), y);
+	}
+#endif
 	return int(std::upper_bound(_lineTops.begin(), _lineTops.end(), y)
 		- _lineTops.begin()) - 1;
 }
 
 // Позиция трека между обновлениями плеера: плавнее подсветка строк.
 [[nodiscard]] qint64 LyricsView::livePosition() const {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (_big) {
+		return RustKaraokeView::mokagram_karaoke_live_position(
+			_position, _clock.elapsed() - _positionAt, _speed, _playing);
+	}
+#endif
 	return _position + (_playing
 		? qRound64(std::min<qint64>(_clock.elapsed() - _positionAt, 600) * _speed)
 		: 0);
+}
+
+qint64 LyricsView::karaokePosition() const {
+	return livePosition() + _timingOffset;
 }
 
 void LyricsView::tick() {
@@ -862,23 +1056,34 @@ void LyricsView::tick() {
 		return;
 	}
 	const auto now = _clock.elapsed();
-	const auto dt = std::clamp((now - _last) / 1000., 0., 0.1);
+	const auto elapsed = (now - _last) / 1000.;
 	_last = now;
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	if (_big) {
+		if (!_timedLines.empty()) {
+			tickFullscreen(now, elapsed);
+		}
+		return;
+	}
+#endif
+	const auto dt = std::clamp(elapsed, 0., 0.1);
 	auto changed = false;
+	auto fillChanged = false;
 	auto needLayout = false;
 	if (!_timedLines.empty()) {
-		const auto position = livePosition() + _timingOffset;
+		const auto position = karaokePosition();
 		const auto at = position + 120;
 		// Ignore untimed rows, and prefer the last line of a duplicate timestamp.
 		const auto next = std::upper_bound(
 			_timedLines.begin(),
 			_timedLines.end(),
 			at,
-			[&](qint64 position, int index) {
-				return position < _lyrics.lines[index].timeMs;
+			[](qint64 position, const RustKaraokeView::TimedLine &line) {
+				return position < line.start;
 			});
-		const auto anchor = (next == _timedLines.begin()) ? -1 : *std::prev(next);
-		const auto cutoff = (anchor < 0) ? 0 : _lyrics.lines[anchor].untilMs;
+		const auto line = (next == _timedLines.begin()) ? nullptr : &*std::prev(next);
+		const auto anchor = line ? line->index : -1;
+		const auto cutoff = line ? line->end : 0;
 		const auto index = (cutoff && at >= cutoff) ? -1 : anchor;
 		if (_current != index) {
 			if (_current >= 0 && _weights[_current] > 0.f) {
@@ -939,14 +1144,55 @@ void LyricsView::tick() {
 				? at
 				: position)
 			: 0.;
-		changed |= (std::abs(fill - _fill) > 0.0005);
+		fillChanged = (std::abs(fill - _fill) > 0.0005);
 		_fill = fill;
 	}
+	updateTick(changed, fillChanged, needLayout);
+}
+
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+void LyricsView::tickFullscreen(qint64 now, double elapsed) {
+	using namespace RustKaraokeView;
+	const auto position = karaokePosition();
+	const auto selection = mokagram_karaoke_selection(_timedLines.data(), _timedLines.size(), position);
+	const auto current = selection.current;
+	const auto fill = [&] {
+		if (current < 0) {
+			return 0.;
+		}
+		const auto &line = _lyrics.lines[current];
+		const auto next = (current + 1 < int(_lyrics.lines.size()))
+			? _lyrics.lines[current + 1].timeMs
+			: kUntimedLyricMs;
+		return mokagram_karaoke_progress({
+			line.timeMs, line.untilMs, next, position, int(line.text.size()),
+			line.words.data(), line.words.size(),
+		});
+	}();
+	auto frame = Frame{ _scroll, _fill, _fadingCount, _current, _scrollReady, false, false, false };
+	const auto target = std::max(centerOf(std::max(selection.anchor, 0)),
+		anchorY() - style::ConvertScale(32));
+	mokagram_karaoke_tick(frame, { target, elapsed, fill, current, _timer.isActive(), now < _manualUntil },
+		_weights.data(), _fadingWeights.data(), _weights.size());
+	_scroll = frame.scroll;
+	_fill = frame.fill;
+	_fadingCount = frame.fadingCount;
+	_current = frame.current;
+	_scrollReady = frame.scrollReady;
+	updateTick(frame.changed, frame.fillChanged, frame.layoutChanged);
+}
+#endif
+
+void LyricsView::updateTick(bool changed, bool fillChanged, bool needLayout) {
 	if (needLayout) {
 		layoutComments();
 	}
-	if (changed) {
+	if (changed || (fillChanged && (!_big || needLayout || _current < 0))) {
 		update();
+	} else if (fillChanged) {
+		const auto top = anchorY() - _scroll + topOf(_current);
+		const auto row = QRectF(0., top, width(), heightOf(_current));
+		update(row.toAlignedRect());
 	}
 }
 
@@ -1148,7 +1394,12 @@ void LyricsView::drawLayout(
 		double unsung) {
 	// В Retina крупный текст выходит за лимит кэша глифов Qt. Для
 	// однотонных строк переиспользуем растр, а градиент рисуем как раньше.
-	if (fill < 0. && drawCachedLayout(p, layout, origin, sung)) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	const auto rust = _big;
+#else
+	constexpr auto rust = false;
+#endif
+	if (!rust && fill < 0. && drawCachedLayout(p, layout, origin, sung)) {
 		return;
 	}
 	const auto ink = st::windowFg->c;
@@ -1159,19 +1410,52 @@ void LyricsView::drawLayout(
 	};
 	const auto position = fill * layout.text().size();
 	const auto feather = style::ConvertScale(_big ? 16 : 10);
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+	const auto ratio = p.device()->devicePixelRatioF();
+	if (rust && _lineRasterRatio != ratio) {
+		_glyphMasks.clear();
+		_lineRasterRatio = ratio;
+	}
+#endif
 	for (auto i = 0; i != layout.lineCount(); ++i) {
 		const auto line = layout.lineAt(i);
 		const auto from = line.textStart();
 		const auto till = from + line.textLength();
+		const auto cursor = [&] {
+			const auto index = int(position);
+			const auto left = line.cursorToX(index);
+			const auto right = line.cursorToX(std::min(index + 1, till));
+			return left + (right - left) * (position - index);
+		};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+		if (rust) {
+			auto tone = RustPlayerView::mokagram_player_text_lyric_tone(
+				fill < 0. ? -1. : position, from, till, sung, unsung, layout.text().isRightToLeft());
+			if (tone.left != tone.right) {
+				const auto x = cursor();
+				tone.start = x - feather;
+				tone.end = x + feather;
+			}
+			const auto key = std::pair(&layout, i);
+			auto mask = _glyphMasks.object(key);
+			if (!mask) {
+				auto created = std::make_unique<PlayerText::GlyphMask>(PlayerText::MakeLineMask(line, ratio));
+				const auto bytes = std::max(qsizetype(1), created->bytes());
+				if (_glyphMasks.insert(key, created.release(), bytes)) {
+					mask = _glyphMasks.object(key);
+				}
+			}
+			if (mask && PlayerText::DrawMask(p, *mask, origin, ink, tone)) {
+				continue;
+			}
+		}
+#endif
 		if (fill < 0. || position >= till) {
 			p.setPen(withOpacity(sung));
 		} else if (position <= from) {
 			p.setPen(withOpacity(unsung));
 		} else {
-			const auto index = int(position);
-			const auto left = line.cursorToX(index);
-			const auto right = line.cursorToX(std::min(index + 1, till));
-			const auto x = origin.x() + left + (right - left) * (position - index);
+			const auto x = origin.x() + cursor();
 			auto gradient = QLinearGradient(x - feather, 0., x + feather, 0.);
 			const auto rtl = layout.text().isRightToLeft();
 			gradient.setColorAt(0., withOpacity(rtl ? unsung : sung));
@@ -1190,6 +1474,10 @@ void LyricsView::drawLayout(
 void LyricsView::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
 	auto hq = PainterHighQualityEnabler(p);
+	if (_big) {
+		// Expose Qt's damage region to the Rust glyph mask painter.
+		p.setClipRegion(e->region());
+	}
 	const auto surface = _big ? st::boxBg->c : CompactLyricsSurface();
 	const auto light = Ui::IsLightBackground(surface);
 	const auto tint = !_big && _coverTint;
@@ -1233,6 +1521,28 @@ void LyricsView::paintEvent(QPaintEvent *e) {
 				break;
 			}
 			auto label = status;
+			const auto paintBar = [&](QRectF bar, double fillWidth) {
+				auto groove = ink;
+				groove.setAlphaF(.20);
+				p.fillRect(bar, groove);
+				bar.setWidth(fillWidth);
+				p.fillRect(bar, st::activeButtonBg->c);
+			};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+			if (_big) {
+				auto layout = RustKaraokeView::Status();
+				RustKaraokeView::mokagram_karaoke_status(
+					{ status.x(), status.y(), status.width(), status.height() },
+					style::ConvertScale(160), std::max(1, style::ConvertScale(2)),
+					style::ConvertScale(PlayerStyle::kSpace4), st::normalFont->height,
+					_syncProgress.fraction, stage == LyricsSyncStage::Recognizing, layout);
+				label = QRect(layout.label.x, layout.label.y, layout.label.width, layout.label.height);
+				if (layout.bar.width > 0) {
+					paintBar(QRectF(layout.bar.x, layout.bar.y, layout.bar.width, layout.bar.height),
+						layout.fillWidth);
+				}
+			} else
+#endif
 			if (stage == LyricsSyncStage::Recognizing) {
 				const auto barWidth = std::min(status.width(), style::ConvertScale(160));
 				const auto barHeight = std::max(1, style::ConvertScale(2));
@@ -1245,26 +1555,29 @@ void LyricsView::paintEvent(QPaintEvent *e) {
 						label.y() + (label.height() + st::normalFont->height) / 2. + gap,
 						barWidth,
 						barHeight);
-					auto groove = ink;
-					groove.setAlphaF(.20);
-					p.fillRect(bar, groove);
-					auto fill = bar;
-					fill.setWidth(bar.width() * _syncProgress.fraction);
-					p.fillRect(fill, st::activeButtonBg->c);
+					paintBar(bar, bar.width() * _syncProgress.fraction);
 				}
 			}
-			p.drawText(label, Qt::AlignCenter, st::normalFont->elided(text, label.width()));
+			const auto elided = st::normalFont->elided(text, label.width());
+			if (_big) {
+				PlayerText::DrawLabel(p, label, Qt::AlignCenter, elided);
+			} else {
+				p.drawText(label, Qt::AlignCenter, elided);
+			}
 		}
 		if (!_lyrics.found) {
 			return;
 		}
 	}
-	p.setClipRect(QRect(0, 0, width(), contentHeight));
+	p.setClipRect(QRect(0, 0, width(), contentHeight), Qt::IntersectClip);
 	const auto count = int(_lyrics.lines.size());
 	const auto offset = _lyrics.synced ? (anchorY() - _scroll) : (12. - _plainScroll);
 	const auto first = std::clamp(lineAtOffset(-20. - offset) - 1, 0, count);
 	auto top = offset + topOf(first);
 	p.setFont(lineFont());
+	const auto damage = e->region();
+	// Include glyph overhang and rounding at fractional scroll positions.
+	const auto overhang = p.fontMetrics().height();
 	const auto fade = std::min(style::ConvertScale(28), std::max(height() / 5, 1));
 	const auto smooth = [](double t) {
 		t = std::clamp(t, 0., 1.);
@@ -1272,7 +1585,9 @@ void LyricsView::paintEvent(QPaintEvent *e) {
 	};
 	for (auto i = first; i != count; ++i) {
 		const auto lineHeight = heightOf(i);
-		if (top + lineHeight >= -20 && top <= height() + 20) {
+		if (top + lineHeight >= -20 && top <= height() + 20
+			&& damage.intersects(QRectF(0., top - overhang, width(),
+				lineHeight + 2 * overhang).toAlignedRect())) {
 			const auto w = (_lyrics.synced && i < int(_weights.size()))
 				? double(_weights[i])
 				: 0.;
@@ -1281,15 +1596,28 @@ void LyricsView::paintEvent(QPaintEvent *e) {
 				? std::abs(i - std::max(_current, 0))
 				: 1;
 			const auto past = _lyrics.synced && i < _current;
-			const auto rest = !_lyrics.synced
-				? 0.84
-				: light
-				? std::max(_big ? .44 : .59, (past ? .66 : .72) - .04 * distance)
-				: std::max(0.22, (past ? 0.34 : 0.44) - 0.04 * distance);
 			const auto cy = top + lineHeight / 2.;
-			const auto edge = _big
-				? smooth(cy / (height() * 0.2)) * smooth((height() - cy) / (height() * 0.28))
-				: smooth(cy / fade) * smooth((height() - cy) / fade);
+			const auto opacity = [&] {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				if (_big) {
+					return RustPlayerView::mokagram_player_text_lyric_opacity(
+						_lyrics.synced, light, past, distance, w, cy, height());
+				}
+#endif
+				const auto rest = !_lyrics.synced
+					? 0.84
+					: light
+					? std::max(_big ? .44 : .59, (past ? .66 : .72) - .04 * distance)
+					: std::max(0.22, (past ? 0.34 : 0.44) - 0.04 * distance);
+				const auto edge = _big
+					? smooth(cy / (height() * 0.2)) * smooth((height() - cy) / (height() * 0.28))
+					: smooth(cy / fade) * smooth((height() - cy) / fade);
+				return RustPlayerView::LyricOpacity{
+					(rest + (1. - rest) * w) * edge,
+					(rest + ((light ? .72 : .45) - rest) * w) * edge,
+					(rest + (0.67 - rest) * w) * edge,
+				};
+			}();
 			// Без масштабирования: текст с трансформацией не берётся из кэша глифов и тормозит.
 			const auto &layout = layoutOf(i);
 			const auto origin = lineOrigin(top);
@@ -1298,15 +1626,23 @@ void LyricsView::paintEvent(QPaintEvent *e) {
 				*layout.main,
 				origin,
 				(_lyrics.synced && i == _current) ? _fill : -1.,
-				(rest + (1. - rest) * w) * edge,
-				(rest + ((light ? .72 : .45) - rest) * w) * edge);
+				opacity.sung,
+				opacity.unsung);
 			if (layout.subtitle) {
-				auto shade = ink;
-				shade.setAlphaF((rest + (0.67 - rest) * w) * edge);
-				p.setPen(shade);
-				layout.subtitle->draw(&p, origin + QPointF(
+				const auto subtitleOrigin = origin + QPointF(
 					0.,
-					layout.main->boundingRect().height() + style::ConvertScale(PlayerStyle::kSpace4)));
+					layout.main->boundingRect().height() + style::ConvertScale(PlayerStyle::kSpace4));
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER_VIEW
+				if (_big) {
+					drawLayout(p, *layout.subtitle, subtitleOrigin, -1., opacity.subtitle, opacity.subtitle);
+				} else
+#endif
+				{
+					auto shade = ink;
+					shade.setAlphaF(opacity.subtitle);
+					p.setPen(shade);
+					layout.subtitle->draw(&p, subtitleOrigin);
+				}
 			}
 		}
 		top += lineHeight;
@@ -1736,6 +2072,7 @@ void AttachMissingLyricsComments(
 		Fn<bool()> available) {
 	Settings::PreloadRowIcons(&controller->session());
 	const auto button = Ui::CreateChild<TimedComments>(parent);
+	button->setFullscreen(true);
 	const auto refresh = [=] {
 		const auto track = PlayingTrack();
 		const auto enabled = available() && Settings::Bool(u"lyrics.comments"_q);

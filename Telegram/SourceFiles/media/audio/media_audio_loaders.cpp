@@ -191,6 +191,10 @@ void Loaders::loadData(AudioMsgId audio, crl::time positionMs) {
 			? v::get<bytes::const_span>(result)
 			: bytes::const_span();
 		if (!sampleBytes.empty()) {
+			// Mokagram: reserve the target only once we have PCM to keep.
+			if (accumulated.isEmpty()) {
+				accumulated.reserve(accumulateTill);
+			}
 			accumulated.append(
 				reinterpret_cast<const char*>(sampleBytes.data()),
 				sampleBytes.size());
@@ -259,7 +263,9 @@ void Loaders::loadData(AudioMsgId audio, crl::time positionMs) {
 	} else if (updatedWithSpeed) {
 		auto old = Mixer::Track();
 		old.stream = base::take(track->stream);
-		old.withSpeed = std::exchange(track->withSpeed, *updatedWithSpeed);
+		old.withSpeed = std::exchange(
+			track->withSpeed,
+			std::move(*updatedWithSpeed));
 		track->speed = setup.newSpeed;
 		track->reattach(type);
 		old.detach();
@@ -284,15 +290,12 @@ void Loaders::loadData(AudioMsgId audio, crl::time positionMs) {
 		}
 		track->waitingForBuffer = false;
 
-		track->withSpeed.buffered[bufferIndex] = accumulated;
+		// Mokagram: retain and upload the same PCM allocation by moving it.
+		auto &buffer = track->withSpeed.buffered[bufferIndex];
+		buffer = std::move(accumulated);
 		track->withSpeed.samples[bufferIndex] = accumulatedCount;
 		track->withSpeed.bufferedLength += accumulatedCount;
-		alBufferData(
-			track->stream.buffers[bufferIndex],
-			track->format,
-			accumulated.constData(),
-			accumulated.size(),
-			track->state.frequency);
+		track->uploadBuffer(bufferIndex);
 
 		alSourceQueueBuffers(
 			track->stream.source,
@@ -355,7 +358,8 @@ void Loaders::loadData(AudioMsgId audio, crl::time positionMs) {
 			track->stream.source,
 			AL_SAMPLE_OFFSET,
 			std::max(
-				track->withSpeed.position - track->withSpeed.bufferedPosition,
+				track->withSpeed.sourcePosition
+					- track->withSpeed.bufferedPosition,
 				0LL));
 		if (!internal::audioCheckError()) {
 			setStoppedState(track, State::StoppedAtError);
@@ -375,7 +379,7 @@ void Loaders::loadData(AudioMsgId audio, crl::time positionMs) {
 
 int64 Loaders::freshSpeedDependentPosition(Mixer::Track *track) {
 	if (!track->isStreamCreated()) {
-		return track->withSpeed.fineTunedPosition;
+		return track->withSpeed.sourcePosition;
 	}
 	ALint sampleOffset = 0;
 	ALint state = AL_INITIAL;
@@ -383,7 +387,7 @@ int64 Loaders::freshSpeedDependentPosition(Mixer::Track *track) {
 	alGetSourcei(track->stream.source, AL_SOURCE_STATE, &state);
 	if (alGetError() != AL_NO_ERROR
 		|| (state != AL_PLAYING && state != AL_PAUSED)) {
-		return track->withSpeed.fineTunedPosition;
+		return track->withSpeed.sourcePosition;
 	}
 	return track->withSpeed.bufferedPosition + sampleOffset;
 }
@@ -435,12 +439,14 @@ Loaders::SetupLoaderResult Loaders::setupLoader(
 				return {};
 			}
 			created = std::make_unique<ChildFFMpegLoader>(
-				std::move(track->externalData));
+				std::move(track->externalData),
+				Audio::DeviceFrequency());
 		} else {
 			created = std::make_unique<FFMpegLoader>(
 				track->file,
 				track->data,
-				bytes::vector());
+				bytes::vector(),
+				Audio::DeviceFrequency());
 		}
 		// Mokagram: the pitch option applies to music only.
 		created->setMusic(audio.type() == AudioMsgId::Type::Song);
@@ -481,7 +487,7 @@ Loaders::SetupLoaderResult Loaders::setupLoader(
 		.loader = l,
 		.oldSpeed = track->speed,
 		.newSpeed = track->nextSpeed,
-		.position = track->withSpeed.fineTunedPosition,
+		.position = track->withSpeed.sourcePosition,
 		.frequency = track->state.frequency,
 	};
 }
@@ -499,6 +505,7 @@ Mixer::Track::WithSpeed Loaders::rebufferOnSpeedChange(
 	const auto newPosition = int64(base::SafeRound(setup.position * change));
 	auto result = Mixer::Track::WithSpeed{
 		.fineTunedPosition = newPosition,
+		.sourcePosition = newPosition,
 		.position = newPosition,
 		.length = Mixer::Track::SpeedDependentPosition(
 			setup.normalLength,
@@ -529,6 +536,9 @@ Mixer::Track::WithSpeed Loaders::rebufferOnSpeedChange(
 				? v::get<bytes::const_span>(result)
 				: bytes::const_span();
 			if (!sampleBytes.empty()) {
+				if (accumulated.isEmpty()) {
+					accumulated.reserve(accumulateTill);
+				}
 				accumulated.append(
 					reinterpret_cast<const char*>(sampleBytes.data()),
 					sampleBytes.size());
@@ -545,7 +555,7 @@ Mixer::Track::WithSpeed Loaders::rebufferOnSpeedChange(
 		if (!accumulated.isEmpty()) {
 			result.samples[i] = accumulatedCount;
 			result.bufferedLength += accumulatedCount;
-			result.buffered[i] = accumulated;
+			result.buffered[i] = std::move(accumulated);
 		}
 		if (finished) {
 			break;
@@ -556,6 +566,7 @@ Mixer::Track::WithSpeed Loaders::rebufferOnSpeedChange(
 	if (newPosition > limit) {
 		result.fineTunedPosition = limit;
 		result.position = limit;
+		result.sourcePosition = limit;
 	}
 	if (limit > result.length) {
 		result.length = limit;

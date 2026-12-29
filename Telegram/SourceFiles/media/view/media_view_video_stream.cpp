@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/view/media_view_video_stream.h"
+#include "media/view/media_view_appearance.h"
 
 #include "calls/group/calls_group_call.h"
 #include "calls/group/calls_group_common.h"
@@ -130,7 +131,7 @@ auto VideoStream::Delegate::groupCallGetVideoCapture(const QString &deviceId)
 }
 
 FnMut<void()> VideoStream::Delegate::groupCallAddAsyncWaiter() {
-	return [] {};
+	return Core::App().calls().addAsyncWaiter();
 }
 
 VideoStream::Loading::Loading(
@@ -189,7 +190,7 @@ void VideoStream::Loading::setup(not_null<QWidget*> parent) {
 			const auto half = stroke / 2.;
 			const auto remove = QMarginsF(half, half, half, half);
 			const auto rect = QRectF(_bg->rect()).marginsRemoved(remove);
-			const auto radius = st::storiesRadius - half;
+			const auto radius = Media::View::StoryRadius() - half;
 			p.drawRoundedRect(rect, radius, radius);
 			return true;
 		});
@@ -246,6 +247,9 @@ VideoStream::VideoStream(
 }
 
 VideoStream::~VideoStream() {
+	if (_call->rtmp()) {
+		_call->hangup();
+	}
 }
 
 not_null<Calls::GroupCall*> VideoStream::call() const {
@@ -281,7 +285,7 @@ void VideoStream::ensureBorrowedRenderer() {
 	_viewport->ensureBorrowedRenderer();
 }
 
-void VideoStream::borrowedPaint(Painter &p, const QRegion &clip) {
+void VideoStream::borrowedPaint(QPainter &p, const QRegion &clip) {
 	_viewport->borrowedPaint(p, clip);
 }
 

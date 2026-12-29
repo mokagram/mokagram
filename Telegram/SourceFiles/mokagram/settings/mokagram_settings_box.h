@@ -41,6 +41,11 @@ void ShowCustomizeBox(Window::SessionController *controller);
 void ShowSettingsPage(
 	Window::SessionController *controller,
 	const QString &page);
+// Open a FAQ link without changing the setting it points to.
+[[nodiscard]] bool OpenSettingsLink(
+	Window::SessionController *controller,
+	const QString &page,
+	const QString &target);
 // Окно «Поддержать разработку» (как у вкладки «Важное»).
 void ShowSupportBox(Window::SessionController *controller);
 void StartDebugCommands();

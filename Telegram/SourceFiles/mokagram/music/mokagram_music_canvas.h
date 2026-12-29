@@ -30,9 +30,10 @@ private:
 	void get(QUrl url, int limit, Fn<void(QByteArray)> done);
 	void findArtist(const QString &artist);
 	void readArtist(const QByteArray &data, const QString &artist);
-	void readCandidates(const QByteArray &data);
-	void findTitle();
-	void loadVideo(QUrl url);
+	void readCandidates(const QByteArray &data, const QString &artist);
+	void findTitle(const QString &artist);
+	void searchPrimaryArtist(const QString &artist);
+	void loadVideo(QUrl url, const QString &artist);
 	void startVideo(QByteArray data);
 	void updatePlayback();
 	void setLoading(bool loading);
@@ -48,6 +49,8 @@ private:
 	int _candidate = 0;
 	int _pages = 0;
 	QUrl _nextPage;
+	QString _inputTitle;
+	QString _inputArtist;
 	bool _playing = false;
 	bool _visible = false;
 	bool _loading = false;

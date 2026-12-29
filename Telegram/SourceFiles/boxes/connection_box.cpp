@@ -6,12 +6,12 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/connection_box.h"
+#include "mokagram/appearance/mokagram_appearance.h"
 
 #include "base/qt/qt_key_modifiers.h"
 #include "base/call_delayed.h"
 #include "base/qthelp_regex.h"
 #include "base/qthelp_url.h"
-#include "base/weak_ptr.h"
 #include "boxes/abstract_box.h" // Ui::show().
 #include "core/application.h"
 #include "core/core_settings.h"
@@ -70,6 +70,27 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtWidgets/QTextEdit>
 
 namespace {
+
+[[nodiscard]] const style::InputField &ProxyAddressInputStyle(bool port) {
+	if (Mokagram::Appearance::UseMaterial3()) {
+		return port ? st::connectionPortInputField : st::connectionHostInputField;
+	}
+	const auto restore = [](style::InputField field) {
+		field.textMargins.setLeft(0);
+		field.textMargins.setRight(0);
+		field.border = style::ConvertScale(1);
+		field.borderRadius = 0;
+		return field;
+	};
+	static const auto hostStyle = restore(st::connectionHostInputField);
+	static const auto portStyle = [=] {
+		auto result = restore(st::connectionPortInputField);
+		result.width = style::ConvertScale(55);
+		return result;
+	}();
+	return port ? portStyle : hostStyle;
+}
+
 
 constexpr auto kSaveSettingsDelayedTimeout = crl::time(1000);
 
@@ -636,10 +657,10 @@ private:
 	void setupControls(View &&view);
 	int countAvailableWidth() const;
 	void radialAnimationCallback();
-	void paintCheck(Painter &p);
-	void paintRadio(Painter &p);
-	void paintChosen(Painter &p);
-	void paintMenuToggle(Painter &p);
+	void paintCheck(QPainter &p);
+	void paintRadio(QPainter &p);
+	void paintChosen(QPainter &p);
+	void paintMenuToggle(QPainter &p);
 	void showMenu();
 	void fillMenu(const AddAction &addAction);
 
@@ -962,7 +983,7 @@ int ProxyRow::resizeGetHeight(int newWidth) {
 }
 
 void ProxyRow::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	if (!_view.deleted) {
 		paintRipple(p, 0, 0);
@@ -981,8 +1002,20 @@ void ProxyRow::paintEvent(QPaintEvent *e) {
 
 	p.setPen(st::proxyRowTitleFg);
 	p.setFont(st::semiboldFont);
-	p.setTextPalette(st::proxyRowTitlePalette);
-	_title.drawLeftElided(p, left, top, availableWidth, width());
+	const auto titleRect = style::rtlrect(
+		left,
+		top,
+		availableWidth,
+		st::semiboldFont->height,
+		width());
+	_title.draw(
+		p,
+		{
+			.position = titleRect.topLeft(),
+			.availableWidth = availableWidth,
+			.palette = &st::proxyRowTitlePalette,
+			.elisionLines = 1,
+		});
 	top += st::semiboldFont->height + st::proxyRowSkip;
 
 	const auto statusFg = [&] {
@@ -1037,11 +1070,11 @@ void ProxyRow::paintEvent(QPaintEvent *e) {
 			+ st::proxyCheckingAnimation.size.width()
 			+ st::proxyCheckingSkip;
 	}
-	p.drawTextLeft(statusLeft, top, width(), status);
+	Ui::DrawTextLeft(p, statusLeft, top, width(), status);
 	top += st::normalFont->height + st::proxyRowPadding.bottom();
 }
 
-void ProxyRow::paintCheck(Painter &p) {
+void ProxyRow::paintCheck(QPainter &p) {
 	const auto selecting = _selectingAnimation.value(_selecting ? 1. : 0.);
 	const auto opacity = p.opacity();
 	if (selecting < 1.) {
@@ -1055,7 +1088,7 @@ void ProxyRow::paintCheck(Painter &p) {
 	p.setOpacity(opacity);
 }
 
-void ProxyRow::paintChosen(Painter &p) {
+void ProxyRow::paintChosen(QPainter &p) {
 	const auto &radio = st::defaultRadio;
 	const auto size = st::proxyRowCheck.size;
 	const auto left = st::proxyRowPadding.left()
@@ -1064,7 +1097,7 @@ void ProxyRow::paintChosen(Painter &p) {
 		+ (radio.diameter - size) / 2;
 	const auto half = radio.thickness / 2.;
 
-	PainterHighQualityEnabler hq(p);
+	auto hq = PainterHighQualityEnabler(p);
 	auto pen = QPen(radio.untoggledFg);
 	pen.setWidth(radio.thickness);
 	p.setPen(pen);
@@ -1075,7 +1108,7 @@ void ProxyRow::paintChosen(Painter &p) {
 	_check.paint(p, left, top, width());
 }
 
-void ProxyRow::paintMenuToggle(Painter &p) {
+void ProxyRow::paintMenuToggle(QPainter &p) {
 	if (!_menuToggle->isHidden()) {
 		return;
 	}
@@ -1093,7 +1126,7 @@ void ProxyRow::paintMenuToggle(Painter &p) {
 	p.setOpacity(opacity);
 }
 
-void ProxyRow::paintRadio(Painter &p) {
+void ProxyRow::paintRadio(QPainter &p) {
 	const auto loading = _progress
 		? _progress->computeState()
 		: Ui::RadialState{ 0., 0, arc::kFullLength };
@@ -1102,7 +1135,7 @@ void ProxyRow::paintRadio(Painter &p) {
 	const auto _st = &st::defaultRadio;
 	const auto set = _setAnimation.value(_set ? 1. : 0.);
 
-	PainterHighQualityEnabler hq(p);
+	auto hq = PainterHighQualityEnabler(p);
 
 	const auto left = st::proxyRowPadding.left();
 	const auto top = (height() - _st->diameter - _st->thickness) / 2;
@@ -2038,18 +2071,18 @@ void ProxyBox::setupSocketAddress(const ProxyData &data) {
 		st::proxyEditInputPadding);
 	_host = Ui::CreateChild<HostInput>(
 		address,
-		st::connectionHostInputField,
+		ProxyAddressInputStyle(false),
 		tr::lng_connection_host_ph(),
 		data.host);
 	_port = Ui::CreateChild<Ui::NumberInput>(
 		address,
-		st::connectionPortInputField,
+		ProxyAddressInputStyle(true),
 		tr::lng_connection_port_ph(),
 		data.port ? QString::number(data.port) : QString(),
 		65535);
 	{
 		// The field is at least as wide as its placeholder.
-		const auto &st = st::connectionPortInputField;
+		const auto &st = ProxyAddressInputStyle(true);
 		const auto placeholder = st.placeholderFont->width(
 			tr::lng_connection_port_ph(tr::now))
 			+ st.textMargins.left()

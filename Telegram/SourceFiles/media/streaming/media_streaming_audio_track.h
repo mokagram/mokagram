@@ -7,21 +7,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "base/weak_ptr.h"
 #include "media/streaming/media_streaming_utility.h"
 
 namespace Media {
 namespace Streaming {
 
-class AudioTrack final {
+class AudioTrack final : public base::has_weak_ptr {
 public:
 	// Called from some unspecified thread.
 	// Callbacks are assumed to be thread-safe.
+	// Mokagram: rustMusic is set only for file-backed mokaGram songs.
 	AudioTrack(
 		const PlaybackOptions &options,
 		Stream &&stream,
 		AudioMsgId audioId,
 		FnMut<void(const Information &)> ready,
-		Fn<void(Error)> error);
+		Fn<void(Error)> error,
+		bool rustMusic);
 
 	// Called from the main thread.
 	// Must be called after 'ready' was invoked.
@@ -70,6 +73,7 @@ private:
 	Stream _stream;
 	const AudioMsgId _audioId;
 	bool _readTillEnd = false;
+	[[maybe_unused]] const bool _rustMusic;
 
 	// Assumed to be thread-safe.
 	FnMut<void(const Information &)> _ready;

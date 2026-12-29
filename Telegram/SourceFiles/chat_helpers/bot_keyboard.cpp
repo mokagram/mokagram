@@ -210,7 +210,7 @@ BotKeyboard::BotKeyboard(
 }
 
 void BotKeyboard::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	// Mokagram: клавиатура ботов прозрачная, виден фон чата.
 	// Фон самих кнопок рисуется отдельно в Style::paintButtonBg.

@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/profile/info_profile_shared_media_classic.h"
+#include "info/profile/info_profile_style.h"
 
 #include "core/ui_integration.h"
 #include "data/components/recent_shared_media_gifts.h"
@@ -195,7 +196,7 @@ namespace {
 						.append(QChar(' '))
 						.append(std::move(customs));
 				}),
-				st::infoSharedMediaButton,
+				Info::Profile::ProfileRowStyle(),
 				Core::TextContext({
 					.session = &navigation->session(),
 					.details = { .session = &navigation->session() },
@@ -272,7 +273,7 @@ object_ptr<Ui::SlideWrap<Ui::RpWidget>> SetupSharedMediaClassic(
 		object_ptr<FloatingIcon>(
 			result,
 			icon,
-			st::infoSharedMediaButtonIconPosition);
+			Info::Profile::ProfileRowIconPosition());
 	};
 	const auto addCommonGroupsButton = [&](
 			not_null<UserData*> user,
@@ -285,7 +286,7 @@ object_ptr<Ui::SlideWrap<Ui::RpWidget>> SetupSharedMediaClassic(
 		object_ptr<FloatingIcon>(
 			result,
 			icon,
-			st::infoSharedMediaButtonIconPosition);
+			Info::Profile::ProfileRowIconPosition());
 	};
 	const auto addSimilarPeersButton = [&](
 			not_null<PeerData*> peer,
@@ -298,7 +299,7 @@ object_ptr<Ui::SlideWrap<Ui::RpWidget>> SetupSharedMediaClassic(
 		object_ptr<FloatingIcon>(
 			result,
 			icon,
-			st::infoSharedMediaButtonIconPosition);
+			Info::Profile::ProfileRowIconPosition());
 	};
 	const auto addStoriesButton = [&](
 			not_null<PeerData*> peer,
@@ -314,7 +315,7 @@ object_ptr<Ui::SlideWrap<Ui::RpWidget>> SetupSharedMediaClassic(
 		object_ptr<FloatingIcon>(
 			result,
 			icon,
-			st::infoSharedMediaButtonIconPosition);
+			Info::Profile::ProfileRowIconPosition());
 	};
 	const auto addSavedSublistButton = [&](
 			not_null<PeerData*> peer,
@@ -327,7 +328,7 @@ object_ptr<Ui::SlideWrap<Ui::RpWidget>> SetupSharedMediaClassic(
 		object_ptr<FloatingIcon>(
 			result,
 			icon,
-			st::infoSharedMediaButtonIconPosition);
+			Info::Profile::ProfileRowIconPosition());
 	};
 	const auto addPeerGiftsButton = [&](
 			not_null<PeerData*> peer,
@@ -340,7 +341,7 @@ object_ptr<Ui::SlideWrap<Ui::RpWidget>> SetupSharedMediaClassic(
 		object_ptr<FloatingIcon>(
 			result,
 			icon,
-			st::infoSharedMediaButtonIconPosition);
+			Info::Profile::ProfileRowIconPosition());
 	};
 
 	if (!topic) {

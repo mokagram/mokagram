@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/qt/qt_common_adapters.h"
 #include "base/weak_qptr.h"
+#include "mokagram/ui/mokagram_box_parts.h"
 #include "qr/qr_generate.h"
 #include "ui/effects/animated_string.h"
 #include "ui/image/image_prepare.h"
@@ -1444,8 +1445,11 @@ PeerQrImageArgs PeerQrSurface::prepareImage() const {
 	};
 }
 
-Fn<bool(QImage&)> PeerQrSurface::prepareProfileGif() {
-	if (_profileCard.isNull() || _cardGeometry.isEmpty()) {
+Fn<bool(QImage&)> PeerQrSurface::prepareProfileGif(
+		QImage cardImage,
+		Fn<QImage(int)> videoFrame,
+		Fn<void(QPainter&, crl::time)> paintStatus) {
+	if (cardImage.isNull() || _cardGeometry.isEmpty()) {
 		return nullptr;
 	}
 	// Bound the encoded pixel count independently of UI scaling and HiDPI.
@@ -1470,7 +1474,8 @@ Fn<bool(QImage&)> PeerQrSurface::prepareProfileGif() {
 	if (bg.isNull()) {
 		return nullptr;
 	}
-	auto cover = _profileCard.scaled(
+	const auto cardSource = cardImage.deviceIndependentSize();
+	auto cover = cardImage.scaled(
 		card.size(),
 		Qt::IgnoreAspectRatio,
 		Qt::SmoothTransformation);
@@ -1478,7 +1483,17 @@ Fn<bool(QImage&)> PeerQrSurface::prepareProfileGif() {
 		return nullptr;
 	}
 	cover.setDevicePixelRatio(1.);
-	return [=, bg = std::move(bg), cover = std::move(cover)](QImage &frame) {
+	auto cardClip = QPainterPath();
+	if (videoFrame || paintStatus) {
+		const auto radius = Mokagram::BoxParts::CardRadius() * scale;
+		cardClip.addRoundedRect(QRectF(card), radius, radius);
+	}
+	return [=,
+			bg = std::move(bg),
+			cover = std::move(cover),
+			cardClip = std::move(cardClip),
+			videoFrame = std::move(videoFrame),
+			paintStatus = std::move(paintStatus)](QImage &frame) {
 		if (frame.isNull()) {
 			frame = QImage(size, QImage::Format_RGBX8888);
 			if (frame.isNull()) {
@@ -1501,11 +1516,28 @@ Fn<bool(QImage&)> PeerQrSurface::prepareProfileGif() {
 			_field->paint(p, args);
 		}
 		if (_giftField) {
-			args.paused = PowerSaving::On(PowerSaving::kStickersChat);
+			args.paused = anim::Disabled();
 			_giftField->paint(p, args);
 		}
 		p.resetTransform();
+		if (videoFrame) {
+			const auto avatar = videoFrame(card.width());
+			if (avatar.isNull()) {
+				return false;
+			}
+			p.setClipPath(cardClip);
+			p.drawImage(
+				QRect(card.topLeft(), QSize(card.width(), card.width())),
+				avatar);
+			p.setClipping(false);
+		}
 		p.drawImage(card.topLeft(), cover);
+		if (paintStatus) {
+			p.setClipPath(cardClip);
+			p.translate(card.topLeft());
+			p.scale(card.width() / cardSource.width(), card.height() / cardSource.height());
+			paintStatus(p, now);
+		}
 		p.end();
 		return true;
 	};

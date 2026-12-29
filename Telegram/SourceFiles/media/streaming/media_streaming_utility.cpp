@@ -12,6 +12,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/image/image_prepare.h"
 #include "ui/painter.h"
 
+#include <QtGui/QColorSpace>
+
 namespace Media {
 namespace Streaming {
 namespace {
@@ -20,15 +22,18 @@ constexpr auto kSkipInvalidDataPackets = 10;
 
 } // namespace
 
-crl::time FramePosition(const Stream &stream) {
-	const auto pts = !stream.decodedFrame
+int64 FramePts(const Stream &stream) {
+	return !stream.decodedFrame
 		? AV_NOPTS_VALUE
 		: (stream.decodedFrame->best_effort_timestamp != AV_NOPTS_VALUE)
 		? stream.decodedFrame->best_effort_timestamp
 		: (stream.decodedFrame->pts != AV_NOPTS_VALUE)
 		? stream.decodedFrame->pts
 		: stream.decodedFrame->pkt_dts;
-	const auto result = FFmpeg::PtsToTime(pts, stream.timeBase);
+}
+
+crl::time FramePosition(const Stream &stream) {
+	const auto result = FFmpeg::PtsToTime(FramePts(stream), stream.timeBase);
 
 	// Sometimes the result here may be larger than the stream duration.
 	return (stream.duration == kDurationUnavailable)
@@ -294,7 +299,7 @@ void PaintFrameInner(
 		Unexpected("Rotation in PaintFrameInner.");
 	};
 
-	PainterHighQualityEnabler hq(p);
+	auto hq = PainterHighQualityEnabler(p);
 	if (rotation) {
 		p.rotate(rotation);
 	}
@@ -313,7 +318,40 @@ QImage PrepareBlurredBackground(QSize outer, QImage frame) {
 	const auto copyh = std::min(
 		bsize.height(),
 		std::max(outer.height() * bsize.width() / outer.width(), 1));
-	auto copy = (bsize == QSize(copyw, copyh))
+	const auto cropped = (bsize != QSize(copyw, copyh));
+	if (cropped
+		&& (copyw > 100 || copyh > 100)
+		&& (frame.format() == QImage::Format_RGB32
+			|| frame.format() == QImage::Format_ARGB32_Premultiplied)) {
+		// Mokagram: sample directly from the source crop, avoiding a large
+		// temporary image before shrinking it to the small blur input.
+		const auto region = QRect(
+			(bsize.width() - copyw) / 2,
+			(bsize.height() - copyh) / 2,
+			copyw,
+			copyh);
+		const auto target = region.size().scaled(
+			QSize(40, 40),
+			Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
+		auto scaled = QImage(target, frame.format());
+		if (scaled.isNull()) {
+			return scaled;
+		}
+		scaled.setColorSpace(frame.colorSpace());
+		QPainter paint(&scaled);
+		paint.setCompositionMode(QPainter::CompositionMode_Source);
+		paint.drawImage(scaled.rect(), frame, region, Qt::NoFormatConversion);
+		paint.end();
+		scaled.setDevicePixelRatio(frame.devicePixelRatio());
+		scaled.setDotsPerMeterX(frame.dotsPerMeterX());
+		scaled.setDotsPerMeterY(frame.dotsPerMeterY());
+		scaled.setOffset(frame.offset());
+		for (const auto &key : frame.textKeys()) {
+			scaled.setText(key, frame.text(key));
+		}
+		return Images::Blur(std::move(scaled), true);
+	}
+	auto copy = (!cropped)
 		? std::move(frame)
 		: frame.copy(
 			(bsize.width() - copyw) / 2,

@@ -106,6 +106,11 @@ void CanvasPlayer::refresh(
 		updatePlayback();
 		_repaint();
 	}
+	if (_id == id && _inputTitle == title && _inputArtist == artist) {
+		return;
+	}
+	_inputTitle = title;
+	_inputArtist = artist;
 	const auto youtube = id.startsWith(u"yt:"_q);
 	constexpr auto topicSuffix = QStringView(u" - Topic");
 	if (youtube && artist.endsWith(topicSuffix)) {
@@ -221,15 +226,27 @@ void CanvasPlayer::readArtist(
 		auto url = QUrl(u"https://www.canvasdownloader.com"_q);
 		url.setPath(u"/artists/"_q + slug);
 		get(url, kMetadataLimit, [=](QByteArray page) {
-			readCandidates(page);
+			readCandidates(page, artist);
 		});
 		return;
 	}
-	// YouTube joins credits with commas. Prefer the full name, then try the
-	// longest prefix so an artist name that contains commas can still match.
-	if (artists.isArray() && _id.startsWith(u"yt:"_q)) {
+	if (artists.isArray()) {
+		searchPrimaryArtist(artist);
+	} else {
+		setLoading(false);
+	}
+}
+
+void CanvasPlayer::searchPrimaryArtist(const QString &artist) {
+	// YouTube joins artist credits with commas. The full credit can resolve to
+	// a catalog that does not contain this track, so also try shorter credits.
+	if (_id.startsWith(u"yt:"_q)) {
 		const auto comma = artist.lastIndexOf(u", "_q);
 		if (comma > 0) {
+			_candidates.clear();
+			_candidate = 0;
+			_pages = 0;
+			_nextPage = QUrl();
 			findArtist(artist.left(comma));
 			return;
 		}
@@ -237,7 +254,9 @@ void CanvasPlayer::readArtist(
 	setLoading(false);
 }
 
-void CanvasPlayer::readCandidates(const QByteArray &data) {
+void CanvasPlayer::readCandidates(
+		const QByteArray &data,
+		const QString &artist) {
 	static const auto pattern = QRegularExpression(
 		uR"re(artist-page__canvas-container[^>]*>(?:(?!artist-page__canvas-container).)*?<source\s+src="([^"]+)"(?:(?!artist-page__canvas-container).)*?href="spotify:track:([A-Za-z0-9]{22})")re"_q,
 		QRegularExpression::DotMatchesEverythingOption);
@@ -264,23 +283,31 @@ void CanvasPlayer::readCandidates(const QByteArray &data) {
 			_nextPage = url;
 		}
 	}
-	findTitle();
+	findTitle(artist);
 }
 
-void CanvasPlayer::findTitle() {
+void CanvasPlayer::findTitle(const QString &artist) {
+	struct Result {
+		Candidate candidate;
+		QString title;
+		bool resolved = false;
+	};
 	struct Batch {
 		int pending = 0;
 		int start = 0;
-		std::vector<std::pair<Candidate, QString>> results;
+		std::size_t next = 0;
+		bool selected = false;
+		bool videoFailed = false;
+		std::vector<Result> results;
 	};
 	const auto batch = std::make_shared<Batch>();
 	while (_candidate < int(_candidates.size())) {
 		const auto candidate = _candidates[_candidate++];
 		if (const auto title = Titles().object(candidate.trackId)) {
 			if (batch->pending) {
-				batch->results.emplace_back(candidate, *title);
+				batch->results.push_back({ candidate, *title, true });
 			} else if (MotionProtocol::MatchesTitle(_title, *title)) {
-				loadVideo(candidate.video);
+				loadVideo(candidate.video, artist);
 				return;
 			}
 			continue;
@@ -289,7 +316,7 @@ void CanvasPlayer::findTitle() {
 			batch->start = _candidate - 1;
 		}
 		const auto index = batch->results.size();
-		batch->results.emplace_back(candidate, QString());
+		batch->results.push_back({ candidate, {} });
 		++batch->pending;
 		auto url = QUrl(u"https://open.spotify.com/oembed"_q);
 		auto query = QUrlQuery();
@@ -303,17 +330,41 @@ void CanvasPlayer::findTitle() {
 			if (!title.isEmpty()) {
 				Titles().insert(candidate.trackId, new QString(title));
 			}
-			batch->results[index].second = title;
-			if (--batch->pending == 0) {
-				for (auto i = size_t(0); i != batch->results.size(); ++i) {
-					const auto &[entry, result] = batch->results[i];
-					if (MotionProtocol::MatchesTitle(_title, result)) {
-						_candidate = batch->start + int(i) + 1;
-						loadVideo(entry.video);
-						return;
-					}
+			auto &result = batch->results[index];
+			result.title = title;
+			result.resolved = true;
+			--batch->pending;
+			if (batch->selected) {
+				if (batch->videoFailed && !batch->pending) {
+					findTitle(artist);
 				}
-				findTitle();
+				return;
+			}
+			// Check the resolved prefix in source order. Once a match is known,
+			// later requests can only warm the cache, not delay the video.
+			while (batch->next < batch->results.size()
+				&& batch->results[batch->next].resolved) {
+				const auto i = batch->next++;
+				const auto &entry = batch->results[i];
+				if (MotionProtocol::MatchesTitle(_title, entry.title)) {
+					batch->selected = true;
+					_candidate = batch->start + int(i) + 1;
+					_loadingProgress = -1.;
+					get(entry.candidate.video, kVideoLimit, [=, this](QByteArray data) {
+						if (!data.isEmpty()) {
+							startVideo(std::move(data));
+						} else if (batch->pending) {
+							// Settle the old oEmbed batch before issuing more requests.
+							batch->videoFailed = true;
+						} else {
+							findTitle(artist);
+						}
+					});
+					return;
+				}
+			}
+			if (!batch->pending) {
+				findTitle(artist);
 			}
 		});
 		if (batch->pending >= kTitleBatchSize) {
@@ -326,20 +377,20 @@ void CanvasPlayer::findTitle() {
 	if (!_nextPage.isEmpty() && _candidates.size() < kCandidateLimit) {
 		const auto next = base::take(_nextPage);
 		get(next, kMetadataLimit, [=](QByteArray data) {
-			readCandidates(data);
+			readCandidates(data, artist);
 		});
 	} else {
-		setLoading(false);
+		searchPrimaryArtist(artist);
 	}
 }
 
-void CanvasPlayer::loadVideo(QUrl url) {
+void CanvasPlayer::loadVideo(QUrl url, const QString &artist) {
 	_loadingProgress = -1.;
 	get(url, kVideoLimit, [=](QByteArray data) {
 		if (!data.isEmpty()) {
 			startVideo(std::move(data));
 		} else {
-			findTitle();
+			findTitle(artist);
 		}
 	});
 }

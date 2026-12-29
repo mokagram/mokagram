@@ -1,6 +1,9 @@
 #include "mokagram/music/mokagram_motion.h"
 
+#include <QtCore/QByteArrayView>
 #include <QtCore/QRegularExpression>
+#include <QtCore/QStringTokenizer>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -12,10 +15,44 @@ namespace {
 		&& !url.host().isEmpty() && url.userInfo().isEmpty();
 }
 
+[[nodiscard]] int HlsResolution(QStringView line) {
+	constexpr auto key = QStringView(u"RESOLUTION=");
+	const auto digit = [](QChar c) {
+		return c >= u'0' && c <= u'9';
+	};
+	auto from = qsizetype(0);
+	while ((from = line.indexOf(key, from)) >= 0) {
+		from += key.size();
+		auto split = from;
+		while (split < line.size() && digit(line[split])) ++split;
+		if (split == from || split >= line.size() || line[split] != u'x') {
+			continue;
+		}
+		auto end = split + 1;
+		while (end < line.size() && digit(line[end])) ++end;
+		if (end != split + 1) {
+			return std::max(
+				line.sliced(from, split - from).toInt(),
+				line.sliced(split + 1, end - split - 1).toInt());
+		}
+	}
+	return 0;
+}
+
 [[nodiscard]] QString Normalize(QString value) {
 	value = value.normalized(QString::NormalizationForm_KD).toCaseFolded();
-	value.remove(QRegularExpression(u"[^\\p{L}\\p{N}]"_q));
+	static const auto nonAlphanumeric = QRegularExpression(u"[^\\p{L}\\p{N}]"_q);
+	value.remove(nonAlphanumeric);
 	return value;
+}
+
+[[nodiscard]] qsizetype VarintSize(quint64 value) {
+	auto size = qsizetype(1);
+	while (value >= 128) {
+		value >>= 7;
+		++size;
+	}
+	return size;
 }
 
 void Varint(QByteArray &data, quint64 value) {
@@ -27,7 +64,7 @@ void Varint(QByteArray &data, quint64 value) {
 }
 
 [[nodiscard]] bool ReadVarint(
-		const QByteArray &data,
+		QByteArrayView data,
 		qsizetype &position,
 		quint64 &value) {
 	value = 0;
@@ -45,16 +82,16 @@ void Varint(QByteArray &data, quint64 value) {
 }
 
 [[nodiscard]] bool ReadField(
-		const QByteArray &data,
+		QByteArrayView data,
 		qsizetype &position,
 		quint64 &field,
-		QByteArray &bytes) {
+		QByteArrayView &bytes) {
 	auto tag = quint64(0);
 	if (!ReadVarint(data, position, tag) || !(tag >> 3)) {
 		return false;
 	}
 	field = tag >> 3;
-	bytes.clear();
+	bytes = {};
 	auto length = quint64(0);
 	switch (tag & 7) {
 	case 0: return ReadVarint(data, position, length);
@@ -71,7 +108,7 @@ void Varint(QByteArray &data, quint64 value) {
 		return false;
 	}
 	if ((tag & 7) == 2) {
-		bytes = data.mid(position, qsizetype(length));
+		bytes = data.sliced(position, qsizetype(length));
 	}
 	position += qsizetype(length);
 	return true;
@@ -102,44 +139,50 @@ MotionMetadata Metadata(QString title, QString artist, bool soundcloud) {
 	return { title.simplified(), artist.simplified() };
 }
 
-bool MatchesTitle(const QString &title, const QString &candidate) {
+namespace {
+
+[[nodiscard]] QString ComparableTitle(const QString &value) {
 	static const auto featured = QRegularExpression(
 		uR"re(\s*(?:[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]*[\)\]]|(?:feat\.?|ft\.?|featuring)\s+.+)$)re"_q,
 		QRegularExpression::CaseInsensitiveOption);
-	const auto comparable = [&](const QString &value) {
-		auto result = Metadata(value, {}).title;
-		result.remove(featured);
-		return Normalize(result);
-	};
-	const auto a = comparable(title);
-	const auto b = comparable(candidate);
-	return !a.isEmpty() && a == b;
+	auto result = Metadata(value, {}).title;
+	result.remove(featured);
+	return Normalize(result);
+}
+
+} // namespace
+
+bool MatchesTitle(const QString &title, const QString &candidate) {
+	const auto a = ComparableTitle(title);
+	return !a.isEmpty() && a == ComparableTitle(candidate);
 }
 
 QUrl HlsVariant(const QUrl &base, const QByteArray &playlist) {
-	const auto lines = QString::fromUtf8(playlist).split('\n');
+	const auto text = QString::fromUtf8(playlist);
 	auto result = QUrl();
 	auto best = std::numeric_limits<int>::max();
-	const auto resolution = QRegularExpression(u"RESOLUTION=(\\d+)x(\\d+)"_q);
-	for (auto i = 0; i + 1 < lines.size(); ++i) {
-		const auto line = lines[i].trimmed();
-		if (!line.startsWith(u"#EXT-X-STREAM-INF:"_q)
-			|| !line.contains(u"avc1"_q)
-			|| line.contains(u"VIDEO-RANGE=PQ"_q)
-			|| line.contains(u"VIDEO-RANGE=HLG"_q)) {
+	auto previous = QStringView();
+	for (const auto raw : QStringView(text).tokenize(u'\n')) {
+		const auto line = previous;
+		const auto uri = raw.trimmed();
+		previous = uri;
+		if (!line.startsWith(u"#EXT-X-STREAM-INF:")
+			|| !line.contains(u"avc1")
+			|| line.contains(u"VIDEO-RANGE=PQ")
+			|| line.contains(u"VIDEO-RANGE=HLG")) {
 			continue;
 		}
-		const auto match = resolution.match(line);
-		const auto size = std::max(match.captured(1).toInt(), match.captured(2).toInt());
-		const auto uri = lines[i + 1].trimmed();
-		const auto url = base.resolved(QUrl(uri));
-		if (size <= 0 || size > 1920 || uri.startsWith('#') || !Https(url)) {
+		const auto size = HlsResolution(line);
+		if (size <= 0 || size > 1920 || uri.startsWith(u'#')) {
 			continue;
 		}
 		const auto score = size >= 640 ? size - 640 : 10000 - size;
 		if (score < best) {
-			best = score;
-			result = url;
+			const auto url = base.resolved(QUrl(uri.toString()));
+			if (Https(url)) {
+				best = score;
+				result = url;
+			}
 		}
 	}
 	return result;
@@ -148,26 +191,30 @@ QUrl HlsVariant(const QUrl &base, const QByteArray &playlist) {
 std::vector<MotionPart> HlsParts(const QUrl &base, const QByteArray &playlist) {
 	auto result = std::vector<MotionPart>();
 	auto previous = QUrl();
+	auto previousMediaText = QStringView();
+	auto previousMediaUrl = QUrl();
 	auto nextOffset = qint64(0);
 	auto rangeOffset = qint64(-1);
 	auto rangeLength = qint64(-1);
 	auto total = qint64(0);
-	const auto uri = QRegularExpression(u"URI=\"([^\"]+)\""_q);
-	const auto mapRange = QRegularExpression(u"BYTERANGE=\"(\\d+)(?:@(\\d+))?\""_q);
-	for (const auto &raw : QString::fromUtf8(playlist).split('\n')) {
+	static const auto uri = QRegularExpression(u"URI=\"([^\"]+)\""_q);
+	static const auto mapRange = QRegularExpression(u"BYTERANGE=\"(\\d+)(?:@(\\d+))?\""_q);
+	const auto text = QString::fromUtf8(playlist);
+	for (const auto raw : QStringView(text).tokenize(u'\n')) {
 		const auto line = raw.trimmed();
-		if (line.startsWith(u"#EXT-X-KEY:"_q)
-			&& !line.contains(u"METHOD=NONE"_q)) {
+		if (line.startsWith(u"#EXT-X-KEY:")
+			&& !line.contains(u"METHOD=NONE")) {
 			return {};
 		}
 		auto part = MotionPart();
-		if (line.startsWith(u"#EXT-X-MAP:"_q)) {
-			const auto match = uri.match(line);
+		if (line.startsWith(u"#EXT-X-MAP:")) {
+			const auto annotation = line.toString();
+			const auto match = uri.match(annotation);
 			if (!match.hasMatch()) {
 				return {};
 			}
 			part.url = base.resolved(QUrl(match.captured(1)));
-			const auto range = mapRange.match(line);
+			const auto range = mapRange.match(annotation);
 			if (range.hasMatch()) {
 				auto valid = false;
 				part.length = range.captured(1).toLongLong(&valid);
@@ -177,20 +224,31 @@ std::vector<MotionPart> HlsParts(const QUrl &base, const QByteArray &playlist) {
 					if (!valid) return {};
 				}
 			}
-		} else if (line.startsWith(u"#EXT-X-BYTERANGE:"_q)) {
-			const auto range = line.mid(17).split('@');
+		} else if (line.startsWith(u"#EXT-X-BYTERANGE:")) {
+			const auto range = line.mid(17);
+			const auto separator = range.indexOf(u'@');
 			auto ok = false;
-			rangeLength = range[0].toLongLong(&ok);
+			rangeLength = (separator < 0 ? range : range.first(separator)).toLongLong(&ok);
 			if (!ok || rangeLength <= 0) {
 				return {};
 			}
-			rangeOffset = range.size() > 1 ? range[1].toLongLong(&ok) : -1;
+			rangeOffset = -1;
+			if (separator >= 0) {
+				const auto tail = range.sliced(separator + 1);
+				const auto extra = tail.indexOf(u'@');
+				rangeOffset = (extra < 0 ? tail : tail.first(extra)).toLongLong(&ok);
+			}
 			if (!ok || rangeOffset < -1) {
 				return {};
 			}
 			continue;
-		} else if (!line.isEmpty() && !line.startsWith('#')) {
-			part.url = base.resolved(QUrl(line));
+		} else if (!line.isEmpty() && !line.startsWith(u'#')) {
+			// Byte-range playlists commonly use the same resource for every part.
+			if (line != previousMediaText) {
+				previousMediaText = line;
+				previousMediaUrl = base.resolved(QUrl(line.toString()));
+			}
+			part.url = previousMediaUrl;
 			part.length = rangeLength;
 			part.offset = rangeOffset >= 0 ? rangeOffset
 				: part.url == previous ? nextOffset : 0;
@@ -216,42 +274,83 @@ std::vector<MotionPart> HlsParts(const QUrl &base, const QByteArray &playlist) {
 
 QByteArray CanvasRequest(const QString &trackUri) {
 	const auto uri = trackUri.toUtf8();
-	auto inner = QByteArray(1, char(10));
-	Varint(inner, uri.size());
-	inner.append(uri);
-	auto outer = QByteArray(1, char(10));
-	Varint(outer, inner.size());
-	return outer + inner;
+	const auto innerSize = 1 + VarintSize(uri.size()) + uri.size();
+	auto data = QByteArray();
+	data.reserve(1 + VarintSize(innerSize) + innerSize);
+	data.append(char(10));
+	Varint(data, innerSize);
+	data.append(char(10));
+	Varint(data, uri.size());
+	data.append(uri);
+	return data;
 }
 
 QUrl CanvasUrl(const QByteArray &protobuf, const QString &trackUri) {
+	const auto asciiTrack = std::all_of(trackUri.begin(), trackUri.end(), [](QChar c) {
+		return c.unicode() < 0x80;
+	});
+	const auto trackBytes = asciiTrack ? trackUri.toLatin1() : QByteArray();
+	const auto matchesTrack = [&](QByteArrayView uri) {
+		if (asciiTrack) {
+			if (uri == QByteArrayView(trackBytes)) {
+				return true;
+			}
+			if (std::all_of(uri.begin(), uri.end(), [](char c) {
+				return static_cast<unsigned char>(c) < 0x80;
+			})) {
+				return false;
+			}
+		}
+		return QString::fromUtf8(uri) == trackUri;
+	};
 	auto position = qsizetype(0);
-	while (position < protobuf.size()) {
+	const auto input = QByteArrayView(protobuf);
+	while (position < input.size()) {
 		auto field = quint64(0);
-		auto bytes = QByteArray();
-		if (!ReadField(protobuf, position, field, bytes)) {
+		auto bytes = QByteArrayView();
+		if (!ReadField(input, position, field, bytes)) {
 			return {};
 		}
 		if (field != 1 || bytes.isEmpty()) {
 			continue;
 		}
 		auto inner = qsizetype(0);
-		auto uri = QString();
-		auto url = QUrl();
+		auto uri = QByteArrayView();
+		auto url = QByteArrayView();
 		while (inner < bytes.size()) {
-			auto value = QByteArray();
+			auto value = QByteArrayView();
 			if (!ReadField(bytes, inner, field, value)) {
 				return {};
 			}
-			if (field == 2) url = QUrl(QString::fromUtf8(value));
-			if (field == 5) uri = QString::fromUtf8(value);
+			if (field == 2) url = value;
+			if (field == 5) uri = value;
 		}
-		if (uri == trackUri && Https(url)
-			&& url.path().endsWith(u".mp4"_q, Qt::CaseInsensitive)) {
-			return url;
+		if (matchesTrack(uri)) {
+			const auto candidate = QUrl(QString::fromUtf8(url));
+			if (Https(candidate)
+				&& candidate.path().endsWith(u".mp4"_q, Qt::CaseInsensitive)) {
+				return candidate;
+			}
 		}
 	}
 	return {};
+}
+
+TrackMatcher::TrackMatcher(const QString &title, const QString &artist, qint64 duration)
+: _title(ComparableTitle(title))
+, _artist(Normalize(artist))
+, _duration(duration) {
+}
+
+bool TrackMatcher::matches(const QString &title, const QString &artist, qint64 duration) const {
+	if (_duration <= 0 || duration <= 0 || std::abs(_duration - duration) > 5000
+		|| _title.isEmpty() || _artist.isEmpty()) {
+		return false;
+	}
+	const auto key = Normalize(artist);
+	return !key.isEmpty()
+		&& (_artist == key || (_artist.size() >= 4 && key.contains(_artist)))
+		&& _title == ComparableTitle(title);
 }
 
 bool MatchesTrack(
@@ -261,13 +360,8 @@ bool MatchesTrack(
 		const QString &candidateTitle,
 		const QString &candidateArtist,
 		qint64 candidateDuration) {
-	const auto a = Normalize(artist);
-	const auto b = Normalize(candidateArtist);
-	return !a.isEmpty() && !b.isEmpty()
-		&& (a == b || (a.size() >= 4 && b.contains(a)))
-		&& MatchesTitle(title, candidateTitle)
-		&& duration > 0 && candidateDuration > 0
-		&& std::abs(duration - candidateDuration) <= 5000;
+	return TrackMatcher(title, artist, duration).matches(
+		candidateTitle, candidateArtist, candidateDuration);
 }
 
 } // namespace Mokagram::Music::MotionProtocol

@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "mokagram/lang/mokagram_lang.h"
 #include "dialogs/dialogs_widget.h"
+#include "mokagram/appearance/mokagram_appearance.h"
 #include "mokagram/tweaks/mokagram_tweaks.h"
 #include "mokagram/settings/mokagram_settings.h"
 
@@ -70,6 +71,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "dialogs/ui/dialogs_top_bar_suggestion_content.h"
 #include "dialogs/dialogs_inner_widget.h"
 #include "dialogs/dialogs_key.h"
+#include "dialogs/dialogs_loading_skeleton.h"
 #include "dialogs/dialogs_quick_action.h"
 #include "dialogs/dialogs_search_from_controllers.h"
 #include "dialogs/dialogs_top_bar_suggestion.h"
@@ -83,7 +85,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/profile/info_profile_values.h"
 #include "info/info_memento.h"
 #include "inline_bots/bot_attach_web_view.h"
-#include "lang/lang_keys.h"
 #include "main/main_app_config.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
@@ -102,7 +103,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/controls/jump_down_button.h"
 #include "ui/controls/swipe_handler.h"
 #include "ui/effects/ripple_animation.h"
-#include "ui/text/text_utilities.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/buttons.h"
 #include "core/file_utilities.h"
@@ -116,6 +116,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/elastic_scroll.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/widgets/shadow.h"
+#include "ui/widgets/tooltip.h"
 #include "ui/wrap/fade_wrap.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
@@ -326,6 +327,19 @@ Widget::Widget(
 	_scroll->widthValue() | rpl::on_next([=](int width) {
 		_innerList->resizeToWidth(width);
 	}, _innerList->lifetime());
+	if (_layout == Layout::Main) {
+		SetupLoadingSkeleton(
+			_scroll,
+			_inner,
+			&session(),
+			rpl::merge(
+				_search->changes() | rpl::filter([=] {
+					return !_search->getLastText().isEmpty();
+				}) | rpl::to_empty,
+				_openedFolderOrForum.value() | rpl::filter([](bool open) {
+					return open;
+				}) | rpl::to_empty));
+	}
 	_scrollToTop->raise();
 	_lockUnlock->toggle(false, anim::type::instant);
 	_addStory->toggle(false, anim::type::instant);
@@ -596,43 +610,27 @@ Widget::Widget(
 		listScrollUpdated();
 	}, lifetime());
 
-	{
-		// Mokagram: нижний правый угол списка чатов скруглён.
-		// Рисуем поверх списка, геометрию строк не трогаем.
-		const auto corner = Ui::CreateChild<Ui::RpWidget>(this);
-		corner->setAttribute(Qt::WA_TransparentForMouseEvents);
-		const auto radius = [] { return style::ConvertScale(28); };
-		sizeValue(
-		) | rpl::on_next([=](QSize size) {
-			const auto r = radius();
-			corner->setGeometry(size.width() - r, size.height() - r, r, r);
-			corner->raise();
-			corner->show();
-		}, corner->lifetime());
-		corner->paintRequest(
-		) | rpl::on_next([=] {
-			auto p = QPainter(corner);
-			auto hq = PainterHighQualityEnabler(p);
-			const auto r = radius();
-			auto path = QPainterPath();
-			path.addRect(QRectF(0, 0, r, r));
-			auto body = QPainterPath();
-			body.addRoundedRect(QRectF(-r, -r, r * 2, r * 2), r, r);
-			// Цвет угла берём у соседнего пикселя чата справа от угла,
-			// чтобы он совпадал с обоями, а не с windowBg.
-			auto color = QColor(st::windowBg->c);
-			if (const auto top = corner->window()) {
-				const auto at = corner->mapTo(top, QPoint(r, r - 1));
-				const auto image = top->grab(QRect(at, QSize(1, 1)))
-					.toImage();
-				if (!image.isNull()) {
-					color = image.pixelColor(0, 0);
-				}
+	if (Mokagram::Appearance::UseMaterial3()) {
+		// Mokagram: clip the chat list and its children at the lower right.
+		// The parent paints the exposed corner throughout menu transitions.
+		sizeValue() | rpl::on_next([=](QSize size) {
+			const auto radius = std::min({
+				style::ConvertScale(28), size.width(), size.height() });
+			if (radius <= 0) {
+				clearMask();
+				return;
 			}
-			p.setPen(Qt::NoPen);
-			p.setBrush(color);
-			p.drawPath(path.subtracted(body));
-		}, corner->lifetime());
+			auto shape = QPainterPath();
+			shape.moveTo(0, 0);
+			shape.lineTo(size.width(), 0);
+			shape.arcTo(
+				QRectF(size.width() - 2 * radius, size.height() - 2 * radius,
+					2 * radius, 2 * radius),
+				0, -90);
+			shape.lineTo(0, size.height());
+			shape.closeSubpath();
+			setMask(QRegion(shape.toFillPolygon().toPolygon()));
+		}, lifetime());
 	}
 
 	session().data().chatsListChanges(
@@ -832,9 +830,9 @@ Widget::Widget(
 		}, lifetime());
 
 		_childListShown.changes(
-		) | rpl::on_next([=] {
+		) | rpl::on_next([=](float64 shown) {
 			_scroll->setOverscrollBg(overscrollBg());
-			updateControlsGeometry();
+			updateControlsGeometry(shown > 0. && shown < 1.);
 		}, lifetime());
 
 		_childListShown.changes(
@@ -1738,13 +1736,16 @@ void Widget::setupMainMenuToggle() {
 	_mainMenu.toggle->setIsMenuButton(true);
 	_mainMenu.toggle->setAccessibleName(tr::lng_main_menu(tr::now));
 
-	rpl::single(rpl::empty) | rpl::then(
-		controller()->filtersMenuChanged()
+	// Mokagram: a pinned menu already has its own controls.
+	rpl::merge(
+		controller()->filtersMenuChanged(),
+		Mokagram::Settings::BoolValue(u"look.menu_pinned"_q) | rpl::to_empty
 	) | rpl::on_next([=] {
-		const auto filtersHidden = !controller()->filtersWidth();
-		_mainMenu.toggle->setVisible(filtersHidden);
-		_mainMenu.under->setVisible(filtersHidden);
-		_searchForNarrowLayout->setVisible(!filtersHidden);
+		const auto showToggle = !controller()->filtersWidth()
+			&& !Mokagram::Settings::Bool(u"look.menu_pinned"_q);
+		_mainMenu.toggle->setVisible(showToggle);
+		_mainMenu.under->setVisible(showToggle);
+		_searchForNarrowLayout->setVisible(!showToggle);
 		updateControlsGeometry();
 	}, lifetime());
 
@@ -1913,6 +1914,9 @@ void Widget::setupStories() {
 void Widget::setupAddStory() {
 	const auto button = _addStory->entity();
 	button->setAccessibleName(tr::lng_story_add_button(tr::now));
+	Ui::InstallTooltip(button, [] {
+		return tr::lng_story_add_button(tr::now);
+	});
 	button->setClickedCallback([=] {
 		const auto self = session().user();
 		if (Media::Stories::CanPostStory(self)) {
@@ -2216,8 +2220,21 @@ void Widget::toggleFiltersMenu(bool enabled) {
 			&& !searchInPeer());
 		raw->stackUnder(_scroll);
 		raw->resizeToWidth(width());
+		const auto shadow = Mokagram::Appearance::UseMaterial3()
+			? nullptr
+			: Ui::CreateChild<Ui::PlainShadow>(raw);
+		if (shadow) {
+			shadow->show();
+		}
 		inner->sizeValue() | rpl::on_next([=, this](const QSize &s) {
 			raw->resize(s);
+			if (shadow) {
+				shadow->setGeometry(
+					0,
+					s.height() - shadow->height(),
+					s.width(),
+					shadow->height());
+			}
 			updateControlsGeometry();
 		}, _chatFilters->lifetime());
 		updateControlsGeometry();
@@ -2429,7 +2446,8 @@ void Widget::changeOpenedSubsection(
 		FnMut<void()> change,
 		bool fromRight,
 		anim::type animated) {
-	if (isHidden()) {
+	// Mokagram: без анимации снимки обоих списков не нужны.
+	if (isHidden() || anim::Disabled()) {
 		animated = anim::type::instant;
 	}
 	_chatsFilterSlideCanvas = nullptr;
@@ -2762,11 +2780,12 @@ void Widget::startChatsFilterSlide(
 		QPixmap nowCache,
 		bool slideLeft,
 		crl::time duration) {
-	_chatsFilterSlideCanvas = std::make_unique<Ui::RpWidget>(this);
+	_chatsFilterSlideCanvas = base::make_unique_q<Ui::RpWidget>(
+		_scroll.data());
 	const auto canvas = _chatsFilterSlideCanvas.get();
 	canvas->setAttribute(Qt::WA_TransparentForMouseEvents);
 	canvas->setAttribute(Qt::WA_OpaquePaintEvent);
-	canvas->setGeometry(_scroll->geometry());
+	canvas->setGeometry(_scroll->rect());
 	const auto animation
 		= canvas->lifetime().make_state<Window::SlideAnimation>();
 	animation->setDirection(slideLeft
@@ -2864,6 +2883,10 @@ bool Widget::searchHasFocus() const {
 
 Data::Forum *Widget::openedForum() const {
 	return _openedForum;
+}
+
+void Widget::checkActivation() {
+	_inner->checkActivation();
 }
 
 void Widget::jumpToTop(bool belowPinned) {
@@ -3162,11 +3185,15 @@ void Widget::startSlideAnimation(
 
 	_showAnimation = std::make_unique<Window::SlideAnimation>();
 	_showAnimation->setDirection(direction);
+	const auto slideHeight = std::max(
+		oldContentCache.deviceIndependentSize().height(),
+		newContentCache.deviceIndependentSize().height());
 	_showAnimation->setRepaintCallback([=] {
 		if (_shownProgressValue.current() < 1.) {
 			_shownProgressValue = _showAnimation->progress();
 		}
-		update();
+		// Mokagram: нижние панели находятся за границей снимка списка.
+		update(0, 0, width(), int(std::ceil(slideHeight)));
 	});
 	_showAnimation->setFinishedCallback([=] { slideFinished(); });
 	_showAnimation->setPixmaps(oldContentCache, newContentCache);
@@ -4002,7 +4029,8 @@ void Widget::dragEnterEvent(QDragEnterEvent *e) {
 		e->setDropAction(Qt::CopyAction);
 		e->accept();
 		updateDragInScroll(_scroll->geometry().contains(e->pos()));
-	} else if (ComputeMimeDataState(data) != MimeDataState::None) {
+	} else if (Media::Stories::CanDropStoryMedia(session().user(), data)
+		|| ComputeMimeDataState(data) != MimeDataState::None) {
 		e->setDropAction(Qt::CopyAction);
 		e->accept();
 	} else if (data->hasText()
@@ -4058,8 +4086,7 @@ bool Widget::updateStoriesDrag(not_null<QDragMoveEvent*> e) {
 		_stories->dragLeft();
 		return false;
 	}
-	if (!Storage::IsAcceptableStoryDragState(
-			Storage::ComputeMimeDataState(e->mimeData()))) {
+	if (!Media::Stories::CanDropStoryMedia(peer, e->mimeData())) {
 		_stories->dragLeft();
 		return false;
 	}
@@ -4074,8 +4101,7 @@ bool Widget::addStoryDragAccepted(not_null<QDropEvent*> e) const {
 		&& _addStory->geometry().translated(
 			_searchControls->pos()).contains(e->pos())
 		&& Media::Stories::CanPostStory(session().user())
-		&& Storage::IsAcceptableStoryDragState(
-			Storage::ComputeMimeDataState(e->mimeData()));
+		&& Media::Stories::CanDropStoryMedia(session().user(), e->mimeData());
 }
 
 bool Widget::updateAddStoryDrag(not_null<QDragMoveEvent*> e) {
@@ -4167,8 +4193,7 @@ void Widget::dropEvent(QDropEvent *e) {
 			: nullptr;
 		if (peer
 			&& Media::Stories::CanPostStory(peer)
-			&& Storage::IsAcceptableStoryDragState(
-				Storage::ComputeMimeDataState(e->mimeData()))) {
+			&& Media::Stories::CanDropStoryMedia(peer, e->mimeData())) {
 			e->setDropAction(Qt::CopyAction);
 			e->accept();
 			Media::Stories::PostStoryWithMimeData(
@@ -4287,9 +4312,12 @@ void Widget::openChildList(
 		const Window::SectionShow &params) {
 	auto slide = Window::SectionSlideParams();
 	const auto animated = !_childList
-		&& (params.animated == anim::type::normal);
-	if (animated) {
+		&& (params.animated == anim::type::normal)
+		&& !anim::Disabled();
+	if (!_childList) {
 		destroyChildListCanvas();
+	}
+	if (animated) {
 		slide.oldContentCache = Ui::GrabWidget(
 			this,
 			QRect(_narrowWidth, 0, width() - _narrowWidth, height()));
@@ -4349,6 +4377,9 @@ void Widget::openChildList(
 void Widget::closeChildList(anim::type animated) {
 	if (!_childList) {
 		return;
+	}
+	if (anim::Disabled()) {
+		animated = anim::type::instant;
 	}
 	const auto geometry = _childList->geometry();
 	const auto shown = _childListShown.current();
@@ -4890,7 +4921,7 @@ void Widget::updateSearchFromVisibility(bool fast) {
 	}
 }
 
-void Widget::updateControlsGeometry() {
+void Widget::updateControlsGeometry(bool childListAnimating) {
 	if (width() < _narrowWidth) {
 		return;
 	}
@@ -4905,7 +4936,8 @@ void Widget::updateControlsGeometry() {
 		? ((smallw - ratiow) / float64(smallw - _narrowWidth))
 		: 0.;
 
-	auto filterLeft = (controller()->filtersWidth()
+	// Mokagram: give the search field the space freed by the hidden toggle.
+	auto filterLeft = (_mainMenu.toggle->isHidden()
 		? st::dialogsFilterSkip
 		: (st::dialogsFilterPadding.x() + _mainMenu.toggle->width()))
 		+ st::dialogsFilterPadding.x();
@@ -5010,7 +5042,9 @@ void Widget::updateControlsGeometry() {
 		controller()->setConnectingBottomSkip(bottomSkip);
 	}
 
+	const auto wasScrollGeometry = _scroll->geometry();
 	const auto wasScrollTop = _scroll->scrollTop();
+	const auto wasListHeight = _inner->height();
 	const auto newScrollTop = (wasScrollTop == 0)
 		? wasScrollTop
 		: (_topDelta < 0 && wasScrollTop <= 0)
@@ -5086,7 +5120,7 @@ void Widget::updateControlsGeometry() {
 			scrollWidth,
 			scrollHeight);
 		if (_chatsFilterSlideCanvas) {
-			_chatsFilterSlideCanvas->setGeometry(_scroll->geometry());
+			_chatsFilterSlideCanvas->setGeometry(_scroll->rect());
 		}
 		if (scrollHeight != wasScrollHeight) {
 			controller()->floatPlayerAreaUpdated();
@@ -5111,7 +5145,10 @@ void Widget::updateControlsGeometry() {
 	_inner->setNarrowRatio(narrowRatio);
 	if (newScrollTop != wasScrollTop) {
 		_scroll->scrollToY(newScrollTop);
-	} else {
+	} else if (!childListAnimating
+		|| _scroll->geometry() != wasScrollGeometry
+		|| _inner->height() != wasListHeight) {
+		// Mokagram: не повторяем подгрузку строк на каждом кадре без сдвига списка.
 		listScrollUpdated();
 	}
 	if (_scrollToTopIsShown) {
@@ -5252,7 +5289,7 @@ void Widget::paintEvent(QPaintEvent *e) {
 		return;
 	}
 
-	Painter p(this);
+	auto p = QPainter(this);
 	QRect r(e->rect());
 	if (r != rect()) {
 		p.setClipRect(r);
@@ -5286,7 +5323,7 @@ void Widget::paintEvent(QPaintEvent *e) {
 		if (top > aboveBottom) {
 			p.fillRect(0, aboveBottom, width(), top - aboveBottom, bg);
 		}
-		p.drawPixmapLeft(0, top, width(), _widthAnimationCache);
+		Ui::DrawPixmapLeft(p, 0, top, width(), _widthAnimationCache);
 		belowTop = top
 			+ (_widthAnimationCache.height() / style::DevicePixelRatio());
 	}

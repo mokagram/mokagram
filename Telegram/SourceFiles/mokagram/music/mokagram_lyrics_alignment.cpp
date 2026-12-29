@@ -5,6 +5,10 @@
 
 #include "mokagram/asr/mokagram_asr.h"
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+#include "mokagram/music/rust_lyrics_match.h"
+#endif
+
 #include <QtCore/QHash>
 #include <QtCore/QRegularExpression>
 
@@ -19,6 +23,10 @@ constexpr auto kMaxTokens = 4096;
 constexpr auto kMaxGapLines = 2;
 constexpr auto kMaxGapMs = 12000;
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+using Token = RustLyricToken;
+using HeardToken = RustHeardLyricToken;
+#else
 struct Token {
 	int id;
 	int from;
@@ -30,6 +38,7 @@ struct HeardToken {
 	int id;
 	int word;
 };
+#endif
 
 struct Row {
 	int line;
@@ -56,6 +65,21 @@ struct Row {
 [[nodiscard]] std::vector<int> FindMatches(
 		std::span<const Token> source,
 		std::span<const HeardToken> heard) {
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+	auto path = std::make_unique_for_overwrite<std::uint8_t[]>(
+		source.size() * heard.size());
+	auto scores = std::vector<std::int64_t>(heard.size());
+	auto matches = std::vector<int>(source.size(), -1);
+	mokagram_rust_lyrics_find_matches(
+		source.data(),
+		source.size(),
+		heard.data(),
+		heard.size(),
+		path.get(),
+		scores.data(),
+		matches.data());
+	return matches;
+#else
 	enum class Step : uint8 { Up, Left, Match };
 	const auto n = int(source.size());
 	const auto m = int(heard.size());
@@ -92,6 +116,7 @@ struct Row {
 		}
 	}
 	return matches;
+#endif
 }
 
 void FillLineGaps(std::vector<Row> &rows) {

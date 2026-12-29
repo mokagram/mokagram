@@ -347,6 +347,8 @@ private:
 	bool _roundEdges = true;
 
 	rpl::variable<std::optional<QColor>> _edgeColor;
+	// Mokagram: the profile light sweep runs only while entering the page.
+	Ui::Animations::Simple _schemeEntrance;
 	bool _hasGradientBg = false;
 	std::optional<QColor> _solidBg;
 	QImage _cachedGradient;

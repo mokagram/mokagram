@@ -9,7 +9,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/call_delayed.h"
 #include "base/event_filter.h"
-#include "base/random.h"
 #include "base/unique_qptr.h"
 #include "chat_helpers/emoji_suggestions_widget.h"
 #include "chat_helpers/message_field.h"
@@ -33,7 +32,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/controls/emoji_button.h"
 #include "ui/controls/emoji_button_factory.h"
 #include "ui/text/text_utilities.h"
-#include "ui/toast/toast.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
@@ -41,7 +39,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/wrap/fade_wrap.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
-#include "ui/rect.h"
 #include "ui/ui_utility.h"
 #include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
@@ -57,12 +54,19 @@ constexpr auto kWarnTitleLimit = 12;
 constexpr auto kWarnTaskLimit = 24;
 constexpr auto kErrorLimit = 99;
 
-[[nodiscard]] style::InputField ClassicTodoField(style::InputField result) {
-	result.textBg = result.textBgActive = st::windowBgOver;
+[[nodiscard]] style::InputField ClassicTodoTitleField() {
+	auto result = st::createPollField;
+	result.textBg = st::windowBg;
+	result.textBgActive = st::windowBg;
 	result.placeholderFg = st::placeholderFg;
 	result.placeholderFgActive = st::placeholderFgActive;
 	result.border = 0;
-	result.borderRadius = style::ConvertScale(18);
+	result.borderActive = 0;
+	result.borderRadius = 0;
+	result.heightMin = style::ConvertScale(36);
+	result.heightMax = style::ConvertScale(86);
+	const auto vertical = style::ConvertScale(4);
+	result.textMargins = QMargins(0, vertical, 0, vertical);
 	return result;
 }
 
@@ -70,18 +74,35 @@ constexpr auto kErrorLimit = 99;
 	if (Mokagram::Appearance::UseMaterial3()) {
 		return premium ? st::createTodoTitleFieldPremium : st::createTodoTitleField;
 	}
-	static const auto plain = ClassicTodoField(st::createTodoTitleField);
-	static const auto rich = ClassicTodoField(st::createTodoTitleFieldPremium);
-	return premium ? rich : plain;
+	static const auto classic = ClassicTodoTitleField();
+	return classic;
 }
 
 [[nodiscard]] const style::InputField &TodoOptionField(bool premium) {
 	if (Mokagram::Appearance::UseMaterial3()) {
 		return premium ? st::createTodoOptionField : st::createTodoOptionFieldPlain;
 	}
-	static const auto plain = ClassicTodoField(st::createTodoOptionFieldPlain);
-	static const auto rich = ClassicTodoField(st::createTodoOptionField);
+	const auto makeClassic = [](int trailing) {
+		auto result = ClassicTodoTitleField();
+		const auto vertical = style::ConvertScale(11);
+		result.textMargins = QMargins(
+			style::ConvertScale(22), vertical, style::ConvertScale(trailing), vertical);
+		result.heightMax = style::ConvertScale(68);
+		return result;
+	};
+	static const auto plain = makeClassic(40);
+	static const auto rich = makeClassic(68);
 	return premium ? rich : plain;
+}
+
+[[nodiscard]] QMargins TodoTitlePadding() {
+	auto result = st::createPollFieldPadding;
+	if (!Mokagram::Appearance::UseMaterial3()) {
+		const auto vertical = style::ConvertScale(5);
+		result.setTop(vertical);
+		result.setBottom(vertical);
+	}
+	return result;
 }
 
 class Tasks {
@@ -689,7 +710,7 @@ void Tasks::initTaskField(not_null<Task*> task, TextWithEntities text) {
 			_controller,
 			emojiPanel,
 			QPoint(
-				-st::createTodoOptionField.textMargins.right(),
+				-TodoOptionField(true).textMargins.right(),
 				st::createPollOptionEmojiPositionSkip));
 		emojiToggle->shownValue() | rpl::on_next([=](bool shown) {
 			if (!shown) {
@@ -912,7 +933,7 @@ not_null<Ui::InputField*> EditTodoListBox::setupTitle(
 			TodoTitleField(isPremium),
 			Ui::InputField::Mode::MultiLine,
 			tr::lng_todo_create_title_placeholder()),
-		st::createPollFieldPadding);
+		TodoTitlePadding());
 	InitField(getDelegate()->outerContainer(), title, session);
 	title->setMaxLength(_titleLimit + kErrorLimit);
 	title->setSubmitSettings(Ui::InputField::SubmitSettings::Both);
@@ -966,7 +987,7 @@ not_null<Ui::InputField*> EditTodoListBox::setupTitle(
 				- label.width()
 				- st::createPollWarningPosition.x()),
 			(geometry.y()
-				- st::createPollFieldPadding.top()
+				- TodoTitlePadding().top()
 				- st::defaultSubsectionTitlePadding.bottom()
 				- st::defaultSubsectionTitle.style.font->height
 				+ st::defaultSubsectionTitle.style.font->ascent

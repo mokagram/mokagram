@@ -33,7 +33,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/labels.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
-#include "ui/painter.h"
 #include "ui/userpic_view.h"
 #include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
@@ -42,6 +41,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_info.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
+
+#include <QtGui/QPainter>
 
 namespace {
 
@@ -232,7 +233,7 @@ void CommunityIdentityBox::resizeEvent(QResizeEvent *e) {
 void CommunityIdentityBox::paintEvent(QPaintEvent *e) {
 	BoxContent::paintEvent(e);
 
-	auto p = Painter(this);
+	auto p = QPainter(this);
 	const auto origin = _photo->mapTo(this, QPoint());
 	Ui::PaintCommunityUserpicEffect(
 		p,

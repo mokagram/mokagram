@@ -17,7 +17,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/streaming/media_streaming_player.h"
 #include "ui/image/image_prepare.h"
 #include "ui/empty_userpic.h"
-#include "ui/painter.h"
 
 namespace Ui {
 
@@ -99,6 +98,20 @@ QImage VideoUserpicPlayer::frame(
 	if (!paused) {
 		_streamed->markFrameShown();
 	}
+	return result;
+}
+
+QImage VideoUserpicPlayer::coverFrame(int side) {
+	if (!ready()) {
+		return {};
+	}
+	auto request = ::Media::Streaming::FrameRequest();
+	request.outer = QSize(side, side);
+	request.resize = _streamed->player().videoSize().scaled(
+		request.outer,
+		Qt::KeepAspectRatioByExpanding);
+	auto result = _streamed->frame(request);
+	_streamed->markFrameShown();
 	return result;
 }
 

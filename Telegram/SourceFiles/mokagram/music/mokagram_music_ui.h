@@ -85,6 +85,10 @@ void ShowPlayerBox(not_null<Window::SessionController*> controller);
 
 // Полноэкранный плеер поверх окна: открывается по клику на обложку в мини-плеере.
 void ShowFullscreenPlayer(not_null<Window::SessionController*> controller);
+void PlayTyankaHikkaFullscreen(not_null<Window::SessionController*> controller);
+[[nodiscard]] bool OpenArtistLink(
+	not_null<Window::SessionController*> controller,
+	const QString &target);
 void ShowFullscreenPlayerHome(not_null<Window::SessionController*> controller);
 
 // Панель с текстом песни справа от чата. Кнопка в панели плеера переключает её,

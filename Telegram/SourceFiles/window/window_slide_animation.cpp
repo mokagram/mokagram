@@ -197,9 +197,10 @@ void SlideAnimation::start() {
 		std::swap(_cacheUnder, _cacheOver);
 	}
 	const auto fromBottom = (_direction == SlideDirection::FromBottom);
-	const auto curve = fromBottom ? anim::easeOutQuint : transition();
+	// Mokagram: use the same spring for sheets and side panels.
+	const auto &curve = transition();
 	const auto duration = fromBottom
-		? (st::slideDuration * 2)
+		? (st::slideDuration * 3 / 2)
 		: (_duration ? _duration : st::slideDuration);
 	_animation.start(
 		[this] { animationCallback(); },

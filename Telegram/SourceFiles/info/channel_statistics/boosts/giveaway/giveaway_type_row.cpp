@@ -6,13 +6,13 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/channel_statistics/boosts/giveaway/giveaway_type_row.h"
+#include "ui/painter.h"
 
 #include "lang/lang_keys.h"
 #include "ui/effects/credits_graphics.h"
 #include "ui/effects/premium_graphics.h"
 #include "ui/text/text_options.h"
 #include "ui/widgets/checkbox.h"
-#include "ui/painter.h"
 #include "ui/rect.h"
 
 #include "styles/style_boxes.h"
@@ -20,6 +20,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_color_indices.h"
 #include "styles/style_giveaway.h"
 #include "styles/style_statistics.h"
+
+#include <QtGui/QPainter>
 
 namespace Giveaway {
 
@@ -90,7 +92,7 @@ int GiveawayTypeRow::resizeGetHeight(int) {
 }
 
 void GiveawayTypeRow::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 
 	const auto paintOver = (isOver() || isDown()) && !isDisabled();
 	const auto skipRight = _st.photoPosition.x();

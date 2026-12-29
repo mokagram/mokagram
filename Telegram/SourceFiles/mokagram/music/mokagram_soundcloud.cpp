@@ -9,6 +9,10 @@
 #include "mokagram/music/mokagram_soundcloud_login.h"
 #include "mokagram/music/mokagram_youtube_music.h"
 
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+#include "mokagram/music/rust_audio_cache.h"
+#endif
+
 #include "core/application.h"
 #include "rpl/event_stream.h"
 
@@ -26,21 +30,25 @@
 #include <QtCore/QRegularExpression>
 #include <QtCore/QSaveFile>
 #include <QtCore/QStandardPaths>
+#include <QtCore/QStringTokenizer>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
 #include <QtCore/QUrlQuery>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkReply>
 #include <QtNetwork/QNetworkRequest>
+#include <QtNetwork/QNetworkProxy>
 
 #include <map>
 #include <memory>
 #include <array>
 #include <deque>
+#include <list>
 #include <set>
 #include <algorithm>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace Mokagram::Music {
 namespace {
@@ -51,6 +59,7 @@ constexpr auto kHome = "https://soundcloud.com/";
 constexpr auto kPageSize = 20;
 constexpr auto kMaxAudioBytes = 200 * 1024 * 1024; // предел на размер трека
 constexpr auto kMaxImageBytes = 32 * 1024 * 1024;  // предел на размер обложки
+constexpr auto kMaxHlsPlaylistBytes = 2 * 1024 * 1024;
 constexpr auto kMaxHlsSegments = 512;              // предел числа сегментов HLS
 constexpr auto kConcurrentHlsSegments = 3;
 // Кэш обложек в памяти: LRU по числу и по размеру QImage, без полного clear().
@@ -72,7 +81,22 @@ constexpr auto kMaxSyncedPlaylists = 200;
 constexpr auto kMaxPushedLikes = 200; // за один проход отправляем не больше
 constexpr auto kConcurrentImages = 6;
 
-QNetworkAccessManager &Net() {
+QNetworkAccessManager &Net(const QUrl &url) {
+	// Optional local CONNECT proxy for API calls only. Media uses the default route.
+	const auto host = url.host();
+	if (host == u"api-v2.soundcloud.com"_q || host == u"api.soundcloud.com"_q) {
+		static const auto api = []() -> QNetworkAccessManager* {
+			auto file = QFile(cWorkingDir() + u"tdata/moka_soundcloud_proxy_port"_q);
+			if (!file.open(QIODevice::ReadOnly)) return nullptr;
+			const auto port = file.read(16).trimmed().toUShort();
+			if (!port || !file.atEnd()) return nullptr;
+			const auto result = new QNetworkAccessManager();
+			result->setProxy(QNetworkProxy(
+				QNetworkProxy::HttpProxy, u"127.0.0.1"_q, port));
+			return result;
+		}();
+		if (api) return *api;
+	}
 	static auto manager = new QNetworkAccessManager();
 	return *manager;
 }
@@ -102,18 +126,20 @@ QNetworkAccessManager &Net() {
 }
 
 [[nodiscard]] QString ResourceId(const QJsonObject &object, const QString &field) {
-	auto raw = object.value(field).toString();
-	if (raw.isEmpty() && object.value(field).isDouble()) {
-		raw = QString::number(object.value(field).toVariant().toLongLong());
+	const auto value = object.value(field);
+	auto raw = value.toString();
+	if (raw.isEmpty() && value.isDouble()) {
+		raw = QString::number(value.toVariant().toLongLong());
 	}
 	if (raw.isEmpty() && field == u"id"_q) {
 		raw = object.value("urn").toString();
 	}
-	const auto match = QRegularExpression(u"(?:^|:)([0-9]+)$"_q).match(raw);
+	static const auto pattern = QRegularExpression(u"(?:^|:)([0-9]+)$"_q);
+	const auto match = pattern.match(raw);
 	if (!match.hasMatch()) {
 		return QString();
 	}
-	const auto number = match.captured(1).toULongLong();
+	const auto number = match.capturedView(1).toULongLong();
 	return number ? QString::number(number) : QString();
 }
 
@@ -194,7 +220,7 @@ QNetworkReply *Get(
 		QNetworkRequest::RedirectPolicyAttribute,
 		QNetworkRequest::NoLessSafeRedirectPolicy);
 	request.setTransferTimeout(timeoutMs);
-	const auto reply = Net().get(request);
+	const auto reply = Net(url).get(request);
 	if (limit > 0) {
 		// Слишком большие ответы обрываем: readAll() не должен собирать гигабайты.
 		reply->setReadBufferSize(limit + 1);
@@ -262,18 +288,27 @@ void EnsureClientId(Fn<void(bool)> done, bool force = false) {
 		done(true);
 		return;
 	}
-	FetchClientId([=](QString id) {
-		if (id.isEmpty()) {
-			done(false);
-			return;
+	// The cold/refresh path is shared by concurrent metadata and playback
+	// requests. Fetch and store the new ID only once for this group.
+	static auto waiters = std::vector<Fn<void(bool)>>();
+	waiters.push_back(std::move(done));
+	if (waiters.size() != 1) {
+		return;
+	}
+	FetchClientId([](QString id) {
+		const auto ok = !id.isEmpty();
+		if (ok) {
+			ClientId() = id;
+			QDir().mkpath(CacheDir());
+			auto file = QFile(ClientIdFile());
+			if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+				file.write(id.toUtf8());
+			}
 		}
-		ClientId() = id;
-		QDir().mkpath(CacheDir());
-		auto file = QFile(ClientIdFile());
-		if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-			file.write(id.toUtf8());
+		const auto callbacks = std::exchange(waiters, {});
+		for (const auto &callback : callbacks) {
+			callback(ok);
 		}
-		done(true);
 	});
 }
 
@@ -331,9 +366,15 @@ void ApiGet(
 		QObject::connect(reply, &QNetworkReply::finished, [=] {
 			const auto status = reply->attribute(
 				QNetworkRequest::HttpStatusCodeAttribute).toInt();
-			const auto data = reply->readAll();
 			const auto error = reply->error();
 			reply->deleteLater();
+			if (status == 403
+				&& reply->rawHeader("Server").toLower() == "cloudfront"
+				&& reply->header(QNetworkRequest::ContentTypeHeader)
+					.toString().startsWith(u"text/html"_q)) {
+				done({}, u"SoundCloud: HTTP 403 (CloudFront)"_q);
+				return;
+			}
 			// Токен входа протух: поиск и стрим работают и без него, поэтому
 			// сразу повторяем без токена, а client_id трогаем только если и так отказ.
 			if ((status == 401 || status == 403)
@@ -358,7 +399,7 @@ void ApiGet(
 			if (status == 401) {
 				auto message = QString::fromUtf8(Mokagram::Lang::Tr(
 					"SoundCloud отклонил токен авторизации (HTTP 401)."));
-				const auto detail = ApiErrorDetail(data);
+				const auto detail = ApiErrorDetail(reply->readAll());
 				if (!detail.isEmpty()) message += u" "_q + detail;
 				done({}, std::move(message));
 				return;
@@ -366,7 +407,7 @@ void ApiGet(
 			if (status == 403) {
 				auto message = QString::fromUtf8(Mokagram::Lang::Tr(
 					"SoundCloud запретил запрос (HTTP 403)."));
-				const auto detail = ApiErrorDetail(data);
+				const auto detail = ApiErrorDetail(reply->readAll());
 				if (!detail.isEmpty()) message += u" "_q + detail;
 				done({}, std::move(message));
 				return;
@@ -381,7 +422,7 @@ void ApiGet(
 					reply->errorString()).arg(status));
 				return;
 			}
-			done(data, QString());
+			done(reply->readAll(), QString());
 		});
 	};
 	if (officialApi) {
@@ -414,8 +455,8 @@ struct TrackStream {
 	std::tuple<int, bool, bool> rank;
 };
 
-[[nodiscard]] std::vector<TrackStream> ParseStreams(const QJsonObject &object) {
-	auto result = std::vector<TrackStream>();
+template <typename Callback>
+void ForEachStream(const QJsonObject &object, Callback callback) {
 	for (const auto &value : object.value("media").toObject()
 			.value("transcodings").toArray()) {
 		const auto item = value.toObject();
@@ -434,7 +475,7 @@ struct TrackStream {
 		}
 		const auto url = item.value("url").toString();
 		if (SafeMediaUrl(QUrl(url))) {
-			result.push_back({
+			callback(TrackStream{
 				.url = url,
 				.extension = aac ? u"m4a"_q : u"mp3"_q,
 				.hls = hls,
@@ -442,10 +483,28 @@ struct TrackStream {
 			});
 		}
 	}
+}
+
+[[nodiscard]] std::vector<TrackStream> ParseStreams(const QJsonObject &object) {
+	auto result = std::vector<TrackStream>();
+	ForEachStream(object, [&](TrackStream stream) {
+		result.push_back(std::move(stream));
+	});
 	std::stable_sort(result.begin(), result.end(), [](const TrackStream &a, const TrackStream &b) {
 		return a.rank > b.rank;
 	});
 	return result;
+}
+
+[[nodiscard]] std::optional<TrackStream> BestStream(const QJsonObject &object) {
+	auto best = std::optional<TrackStream>();
+	ForEachStream(object, [&](TrackStream stream) {
+		// The first variant wins a rank tie, just as in the stable sort.
+		if (!best || stream.rank > best->rank) {
+			best = std::move(stream);
+		}
+	});
+	return best;
 }
 
 [[nodiscard]] Track ParseTrack(const QJsonObject &object) {
@@ -480,20 +539,20 @@ struct TrackStream {
 	{
 		// tag_list: слова через пробел, составные теги в кавычках.
 		const auto raw = object.value("tag_list").toString();
-		auto match = QRegularExpression(u"\"([^\"]+)\"|(\\S+)"_q).globalMatch(raw);
-		while (match.hasNext()) {
+		static const auto pattern = QRegularExpression(u"\"([^\"]+)\"|(\\S+)"_q);
+		auto match = pattern.globalMatch(raw);
+		while (result.tags.size() < 12 && match.hasNext()) {
 			const auto m = match.next();
 			const auto tag = (m.captured(1).isEmpty() ? m.captured(2) : m.captured(1)).toLower();
-			if (!tag.isEmpty() && result.tags.size() < 12) {
+			if (!tag.isEmpty()) {
 				result.tags.push_back(tag);
 			}
 		}
 	}
-	const auto streams = ParseStreams(object);
-	if (!streams.empty()) {
-		result.transcodingUrl = streams.front().url;
-		result.extension = streams.front().extension;
-		result.hls = streams.front().hls;
+	if (const auto stream = BestStream(object)) {
+		result.transcodingUrl = stream->url;
+		result.extension = stream->extension;
+		result.hls = stream->hls;
 	} else if (const auto full = object.value("full_duration").toInt(); full > 0) {
 		// SoundCloud отдаёт длительность превью в duration для закрытых треков.
 		result.durationMs = full;
@@ -552,32 +611,47 @@ struct TrackStream {
 		result.avatarUrl.clear();
 	}
 	result.bannerUrl = ArtistBannerUrl(object);
+	result.description = object.value("description").toString().trimmed();
+	result.verified = object.value("verified").toBool();
+	const auto followers = object.value("followers_count");
+	if (followers.isDouble()) result.subscribers = QString::number(followers.toInteger());
+	const auto link = QUrl(object.value("permalink_url").toString());
+	if (link.scheme() == u"https"_q && link.host() == u"soundcloud.com"_q) {
+		result.permalink = link.toString();
+	}
 	return result;
 }
 
-[[nodiscard]] std::map<QString, ArtistInfo> &ArtistInfoCache() {
-	static auto result = std::map<QString, ArtistInfo>();
+struct CachedArtistInfo {
+	ArtistInfo info;
+	std::list<QString>::iterator position;
+};
+
+[[nodiscard]] std::map<QString, CachedArtistInfo> &ArtistInfoCache() {
+	static auto result = std::map<QString, CachedArtistInfo>();
 	return result;
 }
-[[nodiscard]] std::deque<QString> &ArtistInfoOrder() {
-	static auto result = std::deque<QString>();
+[[nodiscard]] std::list<QString> &ArtistInfoOrder() {
+	static auto result = std::list<QString>();
 	return result;
 }
-void TouchArtistInfo(const QString &id) {
+void TouchArtistInfo(const CachedArtistInfo &entry) {
 	auto &order = ArtistInfoOrder();
-	const auto i = std::find(order.begin(), order.end(), id);
-	if (i != order.end()) {
-		order.erase(i);
-	}
-	order.push_back(id);
+	order.splice(order.end(), order, entry.position);
 }
 void InsertArtistInfo(const QString &id, ArtistInfo info) {
 	auto &cache = ArtistInfoCache();
-	cache[id] = std::move(info);
-	TouchArtistInfo(id);
-	while (ArtistInfoOrder().size() > kArtistInfoCacheCount) {
-		cache.erase(ArtistInfoOrder().front());
-		ArtistInfoOrder().pop_front();
+	if (const auto i = cache.find(id); i != cache.end()) {
+		i->second.info = std::move(info);
+		TouchArtistInfo(i->second);
+		return;
+	}
+	auto &order = ArtistInfoOrder();
+	const auto position = order.insert(order.end(), id);
+	cache.emplace(id, CachedArtistInfo{ std::move(info), position });
+	if (order.size() > kArtistInfoCacheCount) {
+		cache.erase(order.front());
+		order.pop_front();
 	}
 }
 
@@ -663,21 +737,42 @@ void TrimAudioCache(const QString &protectPath) {
 	const auto dir = QDir(CacheDir());
 	const auto files = dir.entryInfoList(
 		{ u"*.m4a"_q, u"*.mp3"_q, u"yt-*.webm"_q }, QDir::Files, QDir::Time);
+	const auto protectedFile = [&](const QString &path) {
+		return path == protectPath || PendingAudioFiles().contains(path);
+	};
+#ifdef MOKAGRAM_EXPERIMENTAL_RUST_PLAYER
+	auto entries = std::vector<RustAudioCacheEntry>();
+	entries.reserve(files.size());
+	for (const auto &file : files) {
+		entries.push_back({
+			file.size(),
+			std::uint8_t(protectedFile(file.absoluteFilePath())),
+			0,
+		});
+	}
+	AudioCacheNeedsTrim() = mokagram_rust_trim_audio_cache(
+		entries.data(),
+		entries.size(),
+		kAudioCacheBytes,
+		kAudioCacheFiles) != 0;
+	auto entry = entries.cbegin();
+	for (const auto &file : files) {
+		if ((entry++)->shouldDelete) {
+			QFile::remove(file.absoluteFilePath());
+		}
+	}
+#else
 	auto total = qint64(0);
 	auto count = 0;
-	const auto protectedFile = [&](const QFileInfo &file) {
-		return file.absoluteFilePath() == protectPath
-			|| PendingAudioFiles().contains(file.absoluteFilePath());
-	};
 	for (const auto &file : files) {
-		if (protectedFile(file)) {
+		if (protectedFile(file.absoluteFilePath())) {
 			total += file.size();
 			++count;
 		}
 	}
 	AudioCacheNeedsTrim() = total > kAudioCacheBytes || count > kAudioCacheFiles;
 	for (const auto &file : files) {
-		if (protectedFile(file)) {
+		if (protectedFile(file.absoluteFilePath())) {
 			continue;
 		}
 		if (count < kAudioCacheFiles
@@ -688,64 +783,239 @@ void TrimAudioCache(const QString &protectPath) {
 		}
 		QFile::remove(file.absoluteFilePath());
 	}
+#endif
 }
 
-void FinishFile(
-		QString path,
-		std::vector<QByteArray> parts,
-		AudioFileDone done) {
-	AudioCacheWorker().async([path = std::move(path), parts = std::move(parts),
-			done = std::move(done)] {
-		QDir().mkpath(QFileInfo(path).absolutePath());
-		auto file = QSaveFile(path);
-		if (file.open(QIODevice::WriteOnly)) {
-			const auto written = std::all_of(parts.begin(), parts.end(), [&](const QByteArray &part) {
-				return file.write(part) == part.size();
-			});
-			if (written && file.commit()) {
-				PostAudioFileResult(path, {}, done);
-				return;
+constexpr auto kProgressiveAudioChunk = 256 * 1024;
+
+struct ProgressiveAudioDownload {
+	QNetworkReply *reply = nullptr;
+	QString path;
+	AudioFileDone done;
+	qint64 bytes = 0;
+	bool writing = false;
+	// Only touched by AudioCacheWorker; finalized there on every path.
+	std::unique_ptr<QSaveFile> file;
+};
+
+enum class ProgressiveAudioResult {
+	Complete,
+	NetworkError,
+	WriteError,
+};
+
+void FinishProgressiveAudio(
+		const std::shared_ptr<ProgressiveAudioDownload> &job,
+		ProgressiveAudioResult result) {
+	auto done = std::exchange(job->done, {});
+	if (result != ProgressiveAudioResult::Complete && !job->reply->isFinished()) {
+		job->reply->abort();
+	}
+	job->reply->deleteLater();
+	AudioCacheWorker().async([job, result, done = std::move(done)] {
+		auto file = std::move(job->file);
+		if (result == ProgressiveAudioResult::Complete && file && file->commit()) {
+			PostAudioFileResult(job->path, {}, done);
+			return;
+		}
+		file.reset();
+		const auto error = (result == ProgressiveAudioResult::NetworkError)
+			? Mokagram::Lang::Tr("сбой загрузки трека")
+			: Mokagram::Lang::Tr("не удалось записать файл");
+		PostAudioFileResult({}, QString::fromUtf8(error), done);
+	});
+}
+
+void PumpProgressiveAudio(const std::shared_ptr<ProgressiveAudioDownload> &job) {
+	if (!job->done || job->writing) {
+		return;
+	}
+	const auto reply = job->reply;
+	if (reply->error() != QNetworkReply::NoError) {
+		FinishProgressiveAudio(job, ProgressiveAudioResult::NetworkError);
+		return;
+	}
+	if (!reply->bytesAvailable()) {
+		if (reply->isFinished()) {
+			FinishProgressiveAudio(job, job->bytes
+				? ProgressiveAudioResult::Complete
+				: ProgressiveAudioResult::NetworkError);
+		}
+		return;
+	}
+	auto chunk = reply->read(kProgressiveAudioChunk);
+	if (chunk.isEmpty() || chunk.size() > kMaxAudioBytes - job->bytes) {
+		FinishProgressiveAudio(job, ProgressiveAudioResult::NetworkError);
+		return;
+	}
+	job->bytes += chunk.size();
+	job->writing = true;
+	// Leave at most one write in flight. The reply stops reading while the
+	// worker is busy and its small unread buffer is full.
+	AudioCacheWorker().async([job, chunk = std::move(chunk)] {
+		if (!job->file) {
+			QDir().mkpath(QFileInfo(job->path).absolutePath());
+			auto file = std::make_unique<QSaveFile>(job->path);
+			if (file->open(QIODevice::WriteOnly)) {
+				job->file = std::move(file);
 			}
 		}
-		crl::on_main([done] {
-			done({}, QString::fromUtf8(Mokagram::Lang::Tr("не удалось записать файл")));
+		const auto written = job->file
+			&& (job->file->write(chunk) == chunk.size());
+		crl::on_main([job, written] {
+			job->writing = false;
+			if (written) {
+				PumpProgressiveAudio(job);
+			} else {
+				FinishProgressiveAudio(job, ProgressiveAudioResult::WriteError);
+			}
 		});
 	});
+}
+
+void DownloadProgressiveAudio(
+		const QString &url,
+		const QString &path,
+		AudioFileDone done) {
+	const auto reply = Get(QUrl(url), kMaxAudioBytes);
+	reply->setReadBufferSize(kProgressiveAudioChunk);
+	const auto job = std::make_shared<ProgressiveAudioDownload>();
+	job->reply = reply;
+	job->path = path;
+	job->done = std::move(done);
+	const auto pump = [job] { PumpProgressiveAudio(job); };
+	QObject::connect(reply, &QNetworkReply::readyRead, reply, pump);
+	QObject::connect(reply, &QNetworkReply::finished, reply, pump);
+	pump();
 }
 
 struct HlsDownload {
 	QString path;
 	QStringList urls;
-	std::vector<QByteArray> parts;
 	Fn<void(const QString &, const QString &)> done;
+	std::array<QByteArray, kConcurrentHlsSegments> parts;
+	std::array<QNetworkReply*, kConcurrentHlsSegments> replies{};
 	qsizetype next = 0;
-	qsizetype received = 0;
+	qsizetype written = 0;
 	qint64 bytes = 0;
+	bool writing = false;
+	// Only touched by AudioCacheWorker; finalized there on every path.
+	std::unique_ptr<QSaveFile> file;
 };
+
+enum class HlsResult {
+	Complete,
+	NetworkError,
+	WriteError,
+};
+
+void FinishHls(
+		const std::shared_ptr<HlsDownload> &job,
+		HlsResult result) {
+	auto done = std::exchange(job->done, {});
+	for (auto &reply : job->replies) {
+		if (const auto pending = std::exchange(reply, nullptr)) {
+			pending->abort();
+		}
+	}
+	AudioCacheWorker().async([job, result, done = std::move(done)] {
+		auto file = std::move(job->file);
+		if (result == HlsResult::Complete && file && file->commit()) {
+			PostAudioFileResult(job->path, {}, done);
+			return;
+		}
+		file.reset();
+		const auto error = (result == HlsResult::NetworkError)
+			? Mokagram::Lang::Tr("сбой загрузки сегмента")
+			: Mokagram::Lang::Tr("не удалось записать файл");
+		PostAudioFileResult({}, QString::fromUtf8(error), done);
+	});
+}
+
+void PumpHls(const std::shared_ptr<HlsDownload> &job);
 
 void DownloadHlsSegment(const std::shared_ptr<HlsDownload> &job) {
 	const auto index = job->next++;
+	const auto slot = index % kConcurrentHlsSegments;
 	const auto reply = Get(QUrl(job->urls[index]), kMaxAudioBytes);
-	QObject::connect(reply, &QNetworkReply::finished, [=] {
+	job->replies[slot] = reply;
+	QObject::connect(reply, &QNetworkReply::finished, reply, [=] {
+		job->replies[slot] = nullptr;
 		reply->deleteLater();
 		if (!job->done) {
 			return;
 		}
-		auto part = reply->readAll();
-		job->bytes += part.size();
+		const auto available = reply->bytesAvailable();
 		if (reply->error() != QNetworkReply::NoError
-			|| part.isEmpty()
-			|| job->bytes > kMaxAudioBytes) {
-			const auto done = std::exchange(job->done, {});
-			done({}, QString::fromUtf8(Mokagram::Lang::Tr("сбой загрузки сегмента")));
+			|| available <= 0
+			|| available > kMaxAudioBytes - job->bytes) {
+			FinishHls(job, HlsResult::NetworkError);
 			return;
 		}
-		job->parts[index] = std::move(part);
-		if (++job->received == job->urls.size()) {
-			FinishFile(job->path, std::move(job->parts), std::exchange(job->done, {}));
-		} else if (job->next < job->urls.size()) {
-			DownloadHlsSegment(job);
+		auto part = reply->readAll();
+		if (part.isEmpty() || part.size() > kMaxAudioBytes - job->bytes) {
+			FinishHls(job, HlsResult::NetworkError);
+			return;
 		}
+		job->bytes += part.size();
+		job->parts[slot] = std::move(part);
+		PumpHls(job);
+	});
+}
+
+void PumpHls(const std::shared_ptr<HlsDownload> &job) {
+	if (!job->done || job->writing) {
+		return;
+	}
+	if (job->written == job->urls.size()) {
+		FinishHls(job, HlsResult::Complete);
+		return;
+	}
+	// Include pending writes in the window so a slow early segment or disk
+	// cannot accumulate completed responses ahead of the write position.
+	while (job->next < job->urls.size()
+		&& job->next - job->written < kConcurrentHlsSegments) {
+		DownloadHlsSegment(job);
+	}
+	auto parts = std::array<QByteArray, kConcurrentHlsSegments>();
+	auto count = qsizetype(0);
+	for (auto i = job->written; i < job->next; ++i) {
+		auto &part = job->parts[i % kConcurrentHlsSegments];
+		if (part.isEmpty()) {
+			break;
+		}
+		parts[count++] = std::exchange(part, {});
+	}
+	if (!count) {
+		return;
+	}
+	job->writing = true;
+	AudioCacheWorker().async([job, parts = std::move(parts), count] {
+		if (!job->file) {
+			QDir().mkpath(QFileInfo(job->path).absolutePath());
+			auto file = std::make_unique<QSaveFile>(job->path);
+			if (file->open(QIODevice::WriteOnly)) {
+				job->file = std::move(file);
+			}
+		}
+		const auto written = job->file && std::all_of(
+			parts.cbegin(),
+			parts.cbegin() + count,
+			[&](const QByteArray &part) {
+				return job->file->write(part) == part.size();
+			});
+		crl::on_main([job, count, written] {
+			job->writing = false;
+			if (!job->done) {
+				return;
+			}
+			if (written) {
+				job->written += count;
+				PumpHls(job);
+			} else {
+				FinishHls(job, HlsResult::WriteError);
+			}
+		});
 	});
 }
 
@@ -754,56 +1024,59 @@ void DownloadHls(
 		const QString &playlistUrl,
 		const QString &path,
 		Fn<void(const QString &, const QString &)> done) {
-	const auto reply = Get(QUrl(playlistUrl), kMaxAudioBytes);
+	const auto reply = Get(QUrl(playlistUrl), kMaxHlsPlaylistBytes);
+	QObject::connect(reply, &QNetworkReply::readyRead, reply, [=] {
+		if (reply->bytesAvailable() > kMaxHlsPlaylistBytes) {
+			reply->abort();
+		}
+	});
 	QObject::connect(reply, &QNetworkReply::finished, [=] {
-		const auto text = QString::fromUtf8(reply->readAll());
 		const auto base = reply->url();
-		const auto failed = (reply->error() != QNetworkReply::NoError);
+		const auto failed = (reply->error() != QNetworkReply::NoError)
+			|| (reply->bytesAvailable() > kMaxHlsPlaylistBytes);
 		reply->deleteLater();
 		if (failed) {
 			done({}, QString::fromUtf8(Mokagram::Lang::Tr("не загрузился плейлист")));
 			return;
 		}
+		const auto text = QString::fromUtf8(reply->readAll());
+		static const auto mapUri = QRegularExpression(u"URI=\"([^\"]+)\""_q);
 		auto parts = QStringList();
-		for (const auto &raw : text.split('\n')) {
+		for (const auto raw : QStringView(text).tokenize(u'\n')) {
 			const auto line = raw.trimmed();
-			if (line.startsWith(u"#EXT-X-MAP:"_q)) {
-				const auto found = QRegularExpression(
-					u"URI=\"([^\"]+)\""_q).match(line);
+			auto uri = QString();
+			if (line.startsWith(u"#EXT-X-MAP:")) {
+				const auto found = mapUri.match(line.toString());
 				if (found.hasMatch()) {
-					parts.push_back(base.resolved(
-						QUrl(found.captured(1))).toString());
+					uri = found.captured(1);
 				}
-			} else if (!line.isEmpty() && !line.startsWith('#')) {
-				parts.push_back(base.resolved(QUrl(line)).toString());
+			} else if (!line.isEmpty() && !line.startsWith(u'#')) {
+				uri = line.toString();
 			}
+			if (uri.isEmpty()) {
+				continue;
+			}
+			if (parts.size() >= kMaxHlsSegments) {
+				done({}, QString::fromUtf8(Mokagram::Lang::Tr("слишком большой плейлист")));
+				return;
+			}
+			// Ссылки в плейлисте могли указать куда угодно: проверяем каждую.
+			const auto part = base.resolved(QUrl(uri));
+			if (!SafeMediaUrl(part)) {
+				done({}, QString::fromUtf8(Mokagram::Lang::Tr("плейлист ведёт на чужой сервер")));
+				return;
+			}
+			parts.push_back(part.toString());
 		}
 		if (parts.isEmpty()) {
 			done({}, QString::fromUtf8(Mokagram::Lang::Tr("пустой плейлист")));
 			return;
 		}
-		// Ссылки в плейлисте могли указать куда угодно: проверяем каждую.
-		for (const auto &part : parts) {
-			if (!SafeMediaUrl(QUrl(part))) {
-				done({}, QString::fromUtf8(Mokagram::Lang::Tr("плейлист ведёт на чужой сервер")));
-				return;
-			}
-		}
-		if (parts.size() > kMaxHlsSegments) {
-			done({}, QString::fromUtf8(Mokagram::Lang::Tr("слишком большой плейлист")));
-			return;
-		}
 		const auto job = std::make_shared<HlsDownload>();
 		job->path = path;
-		job->parts.resize(parts.size());
 		job->urls = std::move(parts);
 		job->done = done;
-		const auto concurrent = std::min<qsizetype>(
-			kConcurrentHlsSegments,
-			job->urls.size());
-		for (auto i = qsizetype(0); i != concurrent; ++i) {
-			DownloadHlsSegment(job);
-		}
+		PumpHls(job);
 	});
 }
 
@@ -811,87 +1084,126 @@ void DownloadHls(
 
 namespace {
 
-using ImageCallbacks = std::map<QString, std::vector<Fn<void(QImage)>>>;
+using ImageQueue = std::list<QString>;
 
-[[nodiscard]] std::deque<QString> &QueuedImages() {
-	static auto result = std::deque<QString>();
+struct PendingImageRequest {
+	std::vector<Fn<void(QImage)>> callbacks;
+	std::optional<ImageQueue::iterator> queuedNormal;
+};
+
+[[nodiscard]] ImageQueue &QueuedImages() {
+	static auto result = ImageQueue();
 	return result;
 }
 
-int &ActiveImageRequests() {
-	static auto result = 0;
+[[nodiscard]] ImageQueue &QueuedPlaybackImages() {
+	static auto result = ImageQueue();
 	return result;
 }
 
-[[nodiscard]] std::map<QString, QImage> &ImageCache() {
-	static auto result = std::map<QString, QImage>();
-	return result;
-}
-
-// Порядок обращений к кэшу обложек: конец deque = недавно использованный.
-[[nodiscard]] std::deque<QString> &ImageOrder() {
-	static auto result = std::deque<QString>();
-	return result;
-}
-
-qint64 &ImageCacheBytes() {
-	static auto result = qint64(0);
-	return result;
-}
-
-void TouchImage(const QString &url) {
-	auto &order = ImageOrder();
-	const auto i = std::find(order.begin(), order.end(), url);
-	if (i != order.end()) {
-		order.erase(i);
+struct ImageLoadSlots {
+	[[nodiscard]] bool canStart(bool playback) const {
+		// Keep one slot available for the playing track even if browse requests
+		// are all waiting on the network, image decoding, or a retry.
+		return active < kConcurrentImages
+			&& (playback || browsing < kConcurrentImages - 1);
 	}
-	order.push_back(url);
+
+	void started(bool playback) {
+		++active;
+		if (!playback) ++browsing;
+	}
+
+	void finished(bool playback) {
+		--active;
+		if (!playback) --browsing;
+	}
+
+	int active = 0;
+	int browsing = 0;
+};
+
+ImageLoadSlots &ActiveImageRequests() {
+	static auto result = ImageLoadSlots();
+	return result;
 }
 
-void TrimImageCache() {
-	auto &cache = ImageCache();
-	auto &order = ImageOrder();
-	while (!order.empty()
-		&& (order.size() > kImageCacheCount
-			|| ImageCacheBytes() > kImageCacheBytes)) {
-		const auto url = std::move(order.front());
-		order.pop_front();
-		if (const auto i = cache.find(url); i != cache.end()) {
-			ImageCacheBytes() -= i->second.sizeInBytes();
-			cache.erase(i);
+// Keep each entry's recency position so a hit does not scan or move the
+// rest of the cache. Eviction still observes both count and byte limits.
+template <typename Key>
+class ArtworkCache final {
+public:
+	ArtworkCache(size_t maxCount, qint64 maxBytes)
+	: _maxCount(maxCount)
+	, _maxBytes(maxBytes) {
+	}
+
+	[[nodiscard]] QImage get(const Key &key) {
+		const auto i = _items.find(key);
+		if (i == _items.end()) {
+			return QImage();
+		}
+		touch(i->second);
+		return i->second.image;
+	}
+
+	void put(const Key &key, QImage image) {
+		const auto [i, inserted] = _items.try_emplace(key);
+		auto &entry = i->second;
+		if (inserted) {
+			entry.position = _order.insert(_order.end(), key);
+		} else {
+			touch(entry);
+		}
+		_bytes -= entry.image.sizeInBytes();
+		entry.image = std::move(image);
+		_bytes += entry.image.sizeInBytes();
+		while (_items.size() > _maxCount || _bytes > _maxBytes) {
+			const auto eldest = _items.find(_order.front());
+			_bytes -= eldest->second.image.sizeInBytes();
+			_items.erase(eldest);
+			_order.pop_front();
 		}
 	}
-}
 
-void InsertImage(const QString &url, QImage image) {
-	auto &cache = ImageCache();
-	if (const auto i = cache.find(url); i != cache.end()) {
-		ImageCacheBytes() -= i->second.sizeInBytes();
-		i->second = std::move(image);
-	} else {
-		cache.emplace(url, std::move(image));
+private:
+	struct Entry {
+		QImage image;
+		typename std::list<Key>::iterator position;
+	};
+
+	void touch(const Entry &entry) {
+		_order.splice(_order.end(), _order, entry.position);
 	}
-	ImageCacheBytes() += cache[url].sizeInBytes();
-	TouchImage(url);
-	TrimImageCache();
+
+	const size_t _maxCount;
+	const qint64 _maxBytes;
+	qint64 _bytes = 0;
+	std::list<Key> _order;
+	std::map<Key, Entry> _items;
+};
+
+[[nodiscard]] ArtworkCache<QString> &ImageCache() {
+	static auto result = ArtworkCache<QString>(kImageCacheCount, kImageCacheBytes);
+	return result;
 }
 
-[[nodiscard]] ImageCallbacks &PendingImages() {
-	static auto result = ImageCallbacks();
+[[nodiscard]] std::map<QString, PendingImageRequest> &PendingImages() {
+	static auto result = std::map<QString, PendingImageRequest>();
 	return result;
 }
 
 void StartQueuedImageLoads();
 
-void FinishImageRequest(const QString &url, QImage image) {
+void FinishImageRequest(const QString &url, QImage image, bool playback) {
 	if (!image.isNull()) {
-		InsertImage(url, image);
+		ImageCache().put(url, image);
 	}
-	ActiveImageRequests() = std::max(ActiveImageRequests() - 1, 0);
+	ActiveImageRequests().finished(playback);
 	auto callbacks = std::vector<Fn<void(QImage)>>();
 	auto &pending = PendingImages();
 	if (const auto i = pending.find(url); i != pending.end()) {
-		callbacks = std::move(i->second);
+		callbacks = std::move(i->second.callbacks);
 		pending.erase(i);
 	}
 	StartQueuedImageLoads();
@@ -900,122 +1212,98 @@ void FinishImageRequest(const QString &url, QImage image) {
 	}
 }
 
-void LoadImageAttempt(const QString &url, int attempt) {
-	if (attempt == 0) ++ActiveImageRequests();
+void LoadImageAttempt(const QString &url, int attempt, bool playback) {
+	if (attempt == 0) ActiveImageRequests().started(playback);
 	const auto reply = Get(QUrl(url), kMaxImageBytes, QString(), 5000);
 	QObject::connect(reply, &QNetworkReply::finished, [=] {
 		auto bytes = reply->readAll();
 		reply->deleteLater();
 		// A slot covers the network request, decoding and any delayed retry.
-		crl::async([url, attempt, bytes = std::move(bytes)] {
+		crl::async([url, attempt, playback, bytes = std::move(bytes)] {
 			auto image = QImage::fromData(bytes);
-			crl::on_main([url, attempt, image = std::move(image)]() mutable {
+			crl::on_main([url, attempt, playback, image = std::move(image)]() mutable {
 				if (image.isNull() && attempt == 0) {
-					QTimer::singleShot(400, QCoreApplication::instance(), [url] {
-						LoadImageAttempt(url, 1);
+					QTimer::singleShot(400, QCoreApplication::instance(), [url, playback] {
+						LoadImageAttempt(url, 1, playback);
 					});
 					return;
 				}
-				FinishImageRequest(url, std::move(image));
+				FinishImageRequest(url, std::move(image), playback);
 			});
 		});
 	});
 }
 
 void StartQueuedImageLoads() {
-	auto &queue = QueuedImages();
-	while (ActiveImageRequests() < kConcurrentImages && !queue.empty()) {
+	auto &normal = QueuedImages();
+	auto &playback = QueuedPlaybackImages();
+	while (!normal.empty() || !playback.empty()) {
+		const auto priority = !playback.empty();
+		if (!ActiveImageRequests().canStart(priority)) {
+			break;
+		}
+		auto &queue = priority ? playback : normal;
 		auto url = std::move(queue.front());
 		queue.pop_front();
-		if (PendingImages().find(url) == PendingImages().end()) {
+		auto &pending = PendingImages();
+		const auto i = pending.find(url);
+		if (i == pending.end()) {
 			continue;
 		}
-		LoadImageAttempt(url, 0);
+		i->second.queuedNormal.reset();
+		LoadImageAttempt(url, 0, priority);
 	}
 }
 
-} // namespace
-
-void LoadImage(const QString &url, Fn<void(QImage)> done) {
-	const auto &cache = ImageCache();
-	if (const auto i = cache.find(url); i != cache.end()) {
-		TouchImage(url);
-		done(i->second);
+void LoadImageWithPriority(const QString &url, Fn<void(QImage)> done, bool playback) {
+	if (auto cached = ImageCache().get(url); !cached.isNull()) {
+		done(std::move(cached));
 		return;
 	}
 	if (url.isEmpty() || !SafeMediaUrl(QUrl(url))) {
 		done(QImage());
 		return;
 	}
-	auto &pending = PendingImages();
-	if (const auto i = pending.find(url); i != pending.end()) {
-		i->second.push_back(std::move(done));
+	const auto [i, inserted] = PendingImages().try_emplace(url);
+	auto &request = i->second;
+	request.callbacks.push_back(std::move(done));
+	if (!inserted) {
+		if (playback && request.queuedNormal) {
+			auto &queue = QueuedPlaybackImages();
+			queue.splice(queue.end(), QueuedImages(), *request.queuedNormal);
+			request.queuedNormal.reset();
+			StartQueuedImageLoads();
+		}
 		return;
 	}
-	pending[url].push_back(std::move(done));
-	QueuedImages().push_back(url);
+	if (playback) {
+		QueuedPlaybackImages().push_back(url);
+	} else {
+		auto &queue = QueuedImages();
+		request.queuedNormal = queue.insert(queue.end(), url);
+	}
 	StartQueuedImageLoads();
 }
 
+} // namespace
+
+void LoadImage(const QString &url, Fn<void(QImage)> done) {
+	LoadImageWithPriority(url, std::move(done), false);
+}
+
+void LoadPlaybackImage(const QString &url, Fn<void(QImage)> done) {
+	LoadImageWithPriority(url, std::move(done), true);
+}
+
 namespace {
-std::map<uint64, QImage> &Covers() {
-	static auto result = std::map<uint64, QImage>();
+ArtworkCache<uint64> &Covers() {
+	static auto result = ArtworkCache<uint64>(kCoverCacheCount, kCoverCacheBytes);
 	return result;
-}
-std::deque<uint64> &CoverOrder() {
-	static auto result = std::deque<uint64>();
-	return result;
-}
-qint64 &CoversBytes() {
-	static auto result = qint64(0);
-	return result;
-}
-void TrimCovers() {
-	auto &covers = Covers();
-	auto &order = CoverOrder();
-	while (!order.empty()
-		&& (order.size() > kCoverCacheCount
-			|| CoversBytes() > kCoverCacheBytes)) {
-		const auto id = order.front();
-		order.pop_front();
-		if (const auto i = covers.find(id); i != covers.end()) {
-			CoversBytes() -= i->second.sizeInBytes();
-			covers.erase(i);
-		}
-	}
-}
-void InsertCover(uint64 documentId, QImage image) {
-	auto &covers = Covers();
-	if (const auto i = covers.find(documentId); i != covers.end()) {
-		CoversBytes() -= i->second.sizeInBytes();
-		i->second = std::move(image);
-	} else {
-		covers.emplace(documentId, std::move(image));
-	}
-	CoversBytes() += covers[documentId].sizeInBytes();
-	auto &order = CoverOrder();
-	const auto j = std::find(order.begin(), order.end(), documentId);
-	if (j != order.end()) {
-		order.erase(j);
-	}
-	order.push_back(documentId);
-	TrimCovers();
 }
 } // namespace
 
 QImage CoverForDocument(uint64 documentId) {
-	const auto &covers = Covers();
-	const auto i = covers.find(documentId);
-	if (i == covers.end()) {
-		return QImage();
-	}
-	auto &order = CoverOrder();
-	const auto j = std::find(order.begin(), order.end(), documentId);
-	if (j != order.end()) {
-		order.erase(j);
-		order.push_back(documentId);
-	}
-	return i->second;
+	return Covers().get(documentId);
 }
 
 namespace {
@@ -1026,7 +1314,7 @@ rpl::event_stream<> &CoversStream() {
 } // namespace
 
 void SetCover(uint64 documentId, QImage image) {
-	InsertCover(documentId, std::move(image));
+	Covers().put(documentId, std::move(image));
 	CoversStream().fire({});
 }
 
@@ -1041,10 +1329,24 @@ uint64 DocumentIdForTrack(const QString &trackId) {
 	if (!id && trackId.startsWith(u"yt:"_q)) {
 		// У ролика YouTube Music нет числового SoundCloud id: берём
 		// устойчивый хеш, чтобы документ и обложка были одни на трек.
-		auto hash = 1469598103934665603ULL;
-		for (const auto byte : trackId.toUtf8()) {
-			hash ^= uchar(byte);
+		constexpr auto kHashOffset = 1469598103934665603ULL;
+		auto hash = kHashOffset;
+		const auto addByte = [&](uchar byte) {
+			hash ^= byte;
 			hash *= 1099511628211ULL;
+		};
+		// YouTube video IDs are ASCII. Avoid building a UTF-8 array for them,
+		// but preserve the byte hash for other IDs accepted by this helper.
+		for (const auto ch : QStringView(trackId)) {
+			const auto code = ch.unicode();
+			if (code > 0x7F) {
+				hash = kHashOffset;
+				for (const auto byte : trackId.toUtf8()) {
+					addByte(uchar(byte));
+				}
+				break;
+			}
+			addByte(uchar(code));
 		}
 		id = hash & kIdMask;
 	}
@@ -1255,8 +1557,8 @@ void LoadArtistInfo(
 	}
 	if (const auto i = ArtistInfoCache().find(userId);
 		!refresh && i != ArtistInfoCache().end()) {
-		TouchArtistInfo(userId);
-		done(i->second);
+		TouchArtistInfo(i->second);
+		done(i->second.info);
 		return;
 	}
 	auto &pending = PendingArtistInfo();
@@ -1280,6 +1582,30 @@ void LoadArtistInfo(
 			for (const auto &callback : callbacks) {
 				callback(info);
 			}
+		});
+}
+
+void LoadArtistLinks(const QString &userId, Fn<void(QStringList)> done) {
+	if (!ValidTrackId(userId)) {
+		done({});
+		return;
+	}
+	ApiGet(QString::fromLatin1(kApi) + u"/users/"_q + userId + u"/web-profiles"_q,
+		QUrlQuery(), [=](QByteArray data, QString error) {
+			auto links = QStringList();
+			if (error.isEmpty()) {
+				const auto doc = QJsonDocument::fromJson(data);
+				const auto profiles = doc.isArray()
+					? doc.array() : doc.object().value("collection").toArray();
+				for (const auto &item : profiles) {
+					const auto url = QUrl(item.toObject().value("url").toString(), QUrl::StrictMode);
+					if (url.scheme() != u"https"_q || !url.isValid()
+						|| url.host().isEmpty() || !url.userInfo().isEmpty()) continue;
+					if (!links.contains(url.toString())) links.push_back(url.toString());
+					if (links.size() == 10) break;
+				}
+			}
+			done(std::move(links));
 		});
 }
 
@@ -1394,8 +1720,7 @@ void SearchLimited(
 
 namespace {
 
-[[nodiscard]] QString AlbumArtworkKey(const QString &url) {
-	const auto parsed = QUrl(url);
+[[nodiscard]] QString AlbumArtworkKey(const QUrl &parsed) {
 	const auto path = parsed.path();
 	static const auto variant = QRegularExpression(
 		u"-(?:large|original|small|tiny|badge|crop|mini|t[0-9]+x[0-9]+)\\.[^.]+$"_q);
@@ -1405,8 +1730,15 @@ namespace {
 		: parsed.adjusted(QUrl::RemoveQuery | QUrl::RemoveFragment).toString();
 }
 
-[[nodiscard]] bool IsAlbumBackdrop(const QString &url, const QString &primaryKey) {
-	return SafeMediaUrl(QUrl(url)) && AlbumArtworkKey(url) != primaryKey;
+[[nodiscard]] bool IsAlbumBackdrop(
+		const QString &url,
+		const QString &primaryUrl,
+		const QString &primaryKey) {
+	if (url.isEmpty() || url == primaryUrl) {
+		return false;
+	}
+	const auto parsed = QUrl(url);
+	return SafeMediaUrl(parsed) && AlbumArtworkKey(parsed) != primaryKey;
 }
 
 [[nodiscard]] Album ParseAlbum(const QJsonObject &object) {
@@ -1438,17 +1770,19 @@ namespace {
 	} else if (type == u"album"_q || (type.isEmpty() && object.value("is_album").toBool())) {
 		result.releaseKind = ReleaseKind::Album;
 	}
+	result.releaseDate = object.value("release_date").toString().left(10);
+	if (result.releaseDate.isEmpty()) result.releaseDate = object.value("created_at").toString().left(10);
 	result.releaseYear = object.value("release_year").toInt();
 	if (result.releaseYear <= 0) {
 		const auto releaseDate = object.value("release_date").toString();
 		result.releaseYear = releaseDate.left(4).toInt();
 	}
-	const auto primaryKey = AlbumArtworkKey(result.artworkUrl);
+	const auto primaryKey = AlbumArtworkKey(QUrl(result.artworkUrl));
 	auto complete = tracks.size() >= result.trackCount;
 	for (const auto &value : tracks) {
 		const auto track = value.toObject();
 		const auto url = track.value("artwork_url").toString();
-		if (IsAlbumBackdrop(url, primaryKey)) {
+		if (IsAlbumBackdrop(url, result.artworkUrl, primaryKey)) {
 			result.backdropArtworkUrl = url;
 			return result;
 		}
@@ -1542,14 +1876,15 @@ void LoadArtistAlbumsPage(
 // Подгружает треки по id пачками по 50 и дописывает в found.
 void HydrateTracks(
 		std::shared_ptr<std::map<QString, Track>> found,
-		QStringList missing,
+		const QStringList &missing,
+		qsizetype offset,
 		Fn<void(QString)> done) {
-	if (missing.isEmpty()) {
+	if (offset == missing.size()) {
 		done(QString());
 		return;
 	}
-	const auto chunk = missing.mid(0, 50);
-	missing = missing.mid(chunk.size());
+	const auto chunk = missing.mid(offset, 50);
+	const auto next = offset + chunk.size();
 	auto q = QUrlQuery();
 	q.addQueryItem(u"ids"_q, chunk.join(','));
 	ApiGet(
@@ -1573,7 +1908,7 @@ void HydrateTracks(
 					(*found)[track.id] = std::move(track);
 				}
 			}
-			HydrateTracks(found, missing, done);
+			HydrateTracks(found, missing, next, done);
 		});
 }
 
@@ -1811,6 +2146,17 @@ void TrackAlbums(
 		[=](std::vector<Album> albums, QString) { done(std::move(albums)); });
 }
 
+void TrackPlaylists(
+		const QString &trackId,
+		Fn<void(std::vector<Album>)> done) {
+	auto q = QUrlQuery();
+	q.addQueryItem(u"limit"_q, u"10"_q);
+	AlbumsRequest(
+		u"/tracks/"_q + trackId + u"/playlists"_q,
+		q,
+		[=](std::vector<Album> albums, QString) { done(std::move(albums)); });
+}
+
 void AlbumTracks(
 		const QString &albumId,
 		Fn<void(std::vector<Track>, QString error)> done) {
@@ -1843,19 +2189,25 @@ void AlbumTracks(
 				const auto id = QString::number(
 					object.value("id").toVariant().toLongLong());
 				order.push_back(id);
-				auto track = ParseTrack(object);
 				if (id == u"0"_q) {
 					continue;
 				}
-				if (track.transcodingUrl.isEmpty()) {
+				if (object.value("title").toString().isEmpty()) {
+					// The collection often contains ID-only stubs. Only the
+					// presence of a stream matters until those rows are hydrated.
+					if (!BestStream(object)) {
+						missing.push_back(id);
+					}
+					continue;
+				}
+				auto track = ParseTrack(object);
+				track.unavailable = track.transcodingUrl.isEmpty();
+				if (track.unavailable) {
 					missing.push_back(id);
 				}
-				if (!track.title.isEmpty()) {
-					track.unavailable = track.transcodingUrl.isEmpty();
-					(*found)[id] = std::move(track);
-				}
+				(*found)[id] = std::move(track);
 			}
-			HydrateTracks(found, missing, [=](QString error) {
+			HydrateTracks(found, missing, 0, [=](QString error) {
 				if (!error.isEmpty()) {
 					done({}, error);
 					return;
@@ -1876,13 +2228,14 @@ void LoadAlbumBackdrop(const Album &album, Fn<void(QString)> done) {
 		done(album.backdropArtworkUrl.value_or(QString()));
 		return;
 	}
-	AlbumTracks(album.id, [=, primaryKey = AlbumArtworkKey(album.artworkUrl)](
+	AlbumTracks(album.id, [=, primaryUrl = album.artworkUrl,
+			primaryKey = AlbumArtworkKey(QUrl(album.artworkUrl))](
 			std::vector<Track> tracks,
 			QString error) {
 		if (error.isEmpty()) {
 			for (const auto &track : tracks) {
 				if (track.artworkUrl != track.artistArtworkUrl
-					&& IsAlbumBackdrop(track.artworkUrl, primaryKey)) {
+					&& IsAlbumBackdrop(track.artworkUrl, primaryUrl, primaryKey)) {
 					done(track.artworkUrl);
 					return;
 				}
@@ -1926,8 +2279,9 @@ void LoadCachedAudio(
 				}
 				AudioCacheWorker().async([path, finish] {
 					TouchCacheFile(path);
-					TrimAudioCache(path);
+					// The lease keeps the new file alive while the UI starts playback.
 					PostAudioFileResult(path, {}, finish);
+					TrimAudioCache(path);
 				});
 			});
 		});
@@ -2003,19 +2357,7 @@ void DownloadStream(const Track &track, AudioFileDone done) {
 			DownloadHls(url, path, done);
 			return;
 		}
-		const auto reply = Get(QUrl(url), kMaxAudioBytes);
-		QObject::connect(reply, &QNetworkReply::finished, [=] {
-			auto bytes = reply->readAll();
-			const auto failed = (reply->error() != QNetworkReply::NoError);
-			reply->deleteLater();
-			if (failed || bytes.isEmpty()) {
-				done({}, QString::fromUtf8(Mokagram::Lang::Tr("сбой загрузки трека")));
-				return;
-			}
-			auto parts = std::vector<QByteArray>();
-			parts.push_back(std::move(bytes));
-			FinishFile(path, std::move(parts), done);
-		});
+		DownloadProgressiveAudio(url, path, done);
 	});
 }
 
@@ -2259,7 +2601,7 @@ void FetchUser(Fn<void(QString)> done) {
 
 struct SyncState {
 	std::vector<Track> remote;
-	std::vector<QString> pushed;
+	std::set<QString> remoteIds;
 	QString next;
 	int pages = 0;
 	int imported = 0;
@@ -2822,8 +3164,8 @@ void SetTrackLiked(const QString &trackId, bool liked, bool refreshed) {
 		QNetworkRequest::NoLessSafeRedirectPolicy);
 	request.setTransferTimeout(20000);
 	const auto reply = liked
-		? Net().post(request, QByteArray())
-		: Net().deleteResource(request);
+		? Net(request.url()).post(request, QByteArray())
+		: Net(request.url()).deleteResource(request);
 	QObject::connect(reply, &QNetworkReply::finished, reply, [=] {
 		const auto status = reply->attribute(
 			QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -2866,8 +3208,8 @@ void SetTrackLiked(const QString &trackId, bool liked, bool refreshed) {
 			legacyRequest.setRawHeader("Referer", "https://soundcloud.com/");
 			legacyRequest.setTransferTimeout(20000);
 			const auto legacyReply = liked
-				? Net().put(legacyRequest, QByteArray())
-				: Net().deleteResource(legacyRequest);
+				? Net(legacyRequest.url()).put(legacyRequest, QByteArray())
+				: Net(legacyRequest.url()).deleteResource(legacyRequest);
 			QObject::connect(legacyReply, &QNetworkReply::finished, legacyReply, [=] {
 				const auto legacyStatus = legacyReply->attribute(
 					QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -2919,21 +3261,15 @@ void SyncLikes(
 					page.tracks,
 					false);
 				for (auto &track : page.tracks) {
-					state->remote.push_back(std::move(track));
+					if (state->remoteIds.insert(track.id).second) {
+						state->remote.push_back(std::move(track));
+					}
 				}
 				state->next = page.next;
 			}
 			if (!state->next.isEmpty() && state->pages < kMaxLikesPages) {
 				(*load)();
 				return;
-			}
-			// 1) Лайки из аккаунта — в локальные.
-			auto remoteIds = std::set<QString>();
-			auto remoteTracks = std::vector<Track>();
-			for (const auto &track : state->remote) {
-				if (remoteIds.insert(track.id).second) {
-					remoteTracks.push_back(track);
-				}
 			}
 			if (!state->error.isEmpty()) {
 				if (!refreshed && state->error.contains(u"HTTP 401"_q)) {
@@ -2952,9 +3288,10 @@ void SyncLikes(
 				}
 				return;
 			}
+			// 1) Лайки из аккаунта в локальные, без повторного копирования.
 			const auto complete = state->next.isEmpty();
 			const auto imported = state->imported
-				+ ::Mokagram::Music::MergeRemoteLikes(remoteTracks, complete);
+				+ ::Mokagram::Music::MergeRemoteLikes(state->remote, complete);
 			NotifyLikesChanged();
 			// 2) Локальные лайки, которых нет в аккаунте, — в аккаунт.
 			auto pushed = 0;
@@ -2965,7 +3302,7 @@ void SyncLikes(
 				if (pushed >= kMaxPushedLikes) {
 					break;
 				}
-				if (track.id.isEmpty() || remoteIds.contains(track.id)) {
+				if (!ValidTrackId(track.id) || state->remoteIds.contains(track.id)) {
 					continue;
 				}
 				SetTrackLiked(track.id, true);

@@ -10,12 +10,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "countries/countries_instance.h" // Countries::ValidPhoneCode
 #include "lang/lang_keys.h"
 
+#include "ui/widgets/fields/field_appearance.h"
 #include "styles/style_widgets.h"
 
 #include <QtCore/QRegularExpression>
 
 namespace Ui {
 namespace {
+
+// Mokagram: align the link prefix and editable text inside rounded fields.
+[[nodiscard]] QMargins LinkMargins(const style::InputField &st) {
+	auto result = st.textMargins;
+	if (MokagramStyle::UseMaterial3() && details::UsesMaterialFieldDefaults(st)) {
+		const auto &insets = st::defaultInputField.textMargins;
+		result.setLeft(std::max(result.left(), insets.left()));
+		result.setRight(std::max(result.right(), insets.right()));
+	}
+	return result;
+}
 
 constexpr auto kMaxUsernameLength = 32;
 
@@ -296,7 +308,9 @@ UsernameInput::UsernameInput(
 void UsernameInput::setLinkPlaceholder(const QString &placeholder) {
 	_linkPlaceholder = placeholder;
 	if (!_linkPlaceholder.isEmpty()) {
-		setTextMargins(style::margins(_st.textMargins.left() + _st.style.font->width(_linkPlaceholder), _st.textMargins.top(), _st.textMargins.right(), _st.textMargins.bottom()));
+		auto margins = LinkMargins(_st);
+		margins.setLeft(margins.left() + _st.style.font->width(_linkPlaceholder));
+		setTextMargins(margins);
 		setPlaceholderHidden(true);
 	}
 }
@@ -309,7 +323,10 @@ void UsernameInput::paintAdditionalPlaceholder(QPainter &p) {
 	if (!_linkPlaceholder.isEmpty()) {
 		p.setFont(_st.style.font);
 		p.setPen(_st.placeholderFg);
-		p.drawText(QRect(_st.textMargins.left(), _st.textMargins.top(), width(), height() - _st.textMargins.top() - _st.textMargins.bottom()), _linkPlaceholder, style::al_topleft);
+		p.drawText(
+			rect().marginsRemoved(LinkMargins(_st)),
+			_linkPlaceholder,
+			style::al_topleft);
 	}
 }
 

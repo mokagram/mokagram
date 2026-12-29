@@ -7,6 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+
 #include "ui/effects/animations.h"
 
 namespace Window {
@@ -43,7 +46,12 @@ public:
 
 	static const anim::transition &transition() {
 		// Mokagram: единая кривая для экранов и внутренних окон.
-		return anim::easeOutCubic;
+		// Mokagram: critically damped spring, normalized at the last frame.
+		static const auto spring = anim::transition([](float64 delta, float64 dt) {
+			const auto x = 7. * std::clamp(dt, 0., 1.);
+			return delta * (1. - (1. + x) * std::exp(-x)) / (1. - 8. * std::exp(-7.));
+		});
+		return spring;
 	}
 
 private:

@@ -1306,12 +1306,18 @@ constexpr auto kBlueIcon = 5397879498492389616ULL;
 
 } // namespace
 
-bool IsOwner(UserData *user) {
-	return user && (peerToUser(user->id).bare == kOwnerId);
+bool HasClientVerification(const UserData *user) {
+	if (!user) {
+		return false;
+	}
+	const auto id = peerToUser(user->id).bare;
+	return id == kOwnerId
+		|| id == 878314550ULL // @KierraDev
+		|| id == 339193247ULL; // @litteralIy
 }
 
 bool HasProfileVerification(UserData *user) {
-	return user && TeamRole(user);
+	return HasClientVerification(user) || (user && TeamRole(user));
 }
 
 Ui::BotVerifyDetails Synthetic(not_null<UserData*> user) {
@@ -2156,9 +2162,13 @@ void RegisterSettings() {
 
 namespace {
 
+constexpr auto kLagSampleInterval = crl::time(200);
+constexpr auto kLagStartupGrace = crl::time(5000);
+
 struct LagState {
 	crl::time last = 0;
 	crl::time lastStall = 0;
+	crl::time monitorAfter = 0;
 	std::deque<crl::time> stalls;
 	bool active = false;
 	PowerSaving::Flags saved;
@@ -2167,7 +2177,9 @@ struct LagState {
 
 void LagTick(LagState &state) {
 	const auto now = crl::now();
-	const auto delta = (state.last > 0) ? (now - state.last - 200) : 0;
+	const auto delta = (state.last > 0)
+		? (now - state.last - kLagSampleInterval)
+		: 0;
 	state.last = now;
 	if (!S::Bool(u"lag.enabled"_q)) {
 		if (state.active) {
@@ -2179,6 +2191,7 @@ void LagTick(LagState &state) {
 	}
 	// Сон, свёрнутое окно и скачки времени подвисаниями не считаем.
 	const auto counted = QGuiApplication::applicationState() == Qt::ApplicationActive
+		&& now >= state.monitorAfter
 		&& delta > 120 && delta < 3000;
 	if (counted) {
 		state.lastStall = now;
@@ -2245,22 +2258,24 @@ void Start() {
 	static auto timer = new QTimer();
 	// Грубый таймер: Qt склеивает пробуждения, процессор спит дольше.
 	timer->setTimerType(Qt::CoarseTimer);
-	timer->setInterval(200);
+	timer->setInterval(int(kLagSampleInterval));
 	QObject::connect(timer, &QTimer::timeout, [] { LagTick(state); });
-	timer->start();
 	// Пока окно в фоне, подвисания никто не видит: таймер спит и не будит процессор.
-	QObject::connect(qApp, &QGuiApplication::applicationStateChanged, [](
-			Qt::ApplicationState application) {
+	const auto updateMonitor = [](Qt::ApplicationState application) {
 		if (application == Qt::ApplicationActive) {
-			if (!timer->isActive()) {
-				// После сна не считаем паузу подвисанием.
-				state.last = 0;
-				timer->start();
+			// Первый показ окна и начальная загрузка чатов прогревают клиент.
+			if (!state.monitorAfter) {
+				state.monitorAfter = crl::now() + kLagStartupGrace;
 			}
+			state.last = 0;
+			timer->start();
 		} else {
 			timer->stop();
+			state.stalls.clear();
 		}
-	});
+	};
+	QObject::connect(qApp, &QGuiApplication::applicationStateChanged, updateMonitor);
+	updateMonitor(QGuiApplication::applicationState());
 
 	static auto lifetime = rpl::lifetime();
 	Core::App().domain().activeSessionValue(

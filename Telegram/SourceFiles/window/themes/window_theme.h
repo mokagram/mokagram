@@ -95,6 +95,7 @@ void KeepFromEditor(
 	const ParsedTheme &themeParsed,
 	const QImage &background);
 QString NightThemePath();
+[[nodiscard]] QString ThemeReadPath(const QString &path);
 [[nodiscard]] bool IsNightMode();
 void SetNightModeValue(bool nightMode);
 [[nodiscard]] rpl::producer<bool> IsNightModeValue();

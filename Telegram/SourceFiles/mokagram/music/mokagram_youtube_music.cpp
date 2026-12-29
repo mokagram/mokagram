@@ -8,35 +8,47 @@
 #include "mokagram/music/mokagram_soundcloud.h"
 
 #include <QtCore/QCoreApplication>
+#include <QtCore/QCryptographicHash>
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
+#include <QtCore/QDirIterator>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QJsonParseError>
+#include <QtCore/QPointer>
 #include <QtCore/QProcess>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTemporaryDir>
 #include <QtCore/QSet>
+#include <QtCore/QSettings>
 #include <QtCore/QTimer>
 #include <QtCore/QUrlQuery>
+#include <QtGui/QImage>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkReply>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <deque>
 #include <map>
+#include <optional>
+#include <utility>
+#include <vector>
 
 namespace Mokagram::Music {
 namespace {
 
 constexpr auto kOrigin = "https://music.youtube.com";
 constexpr auto kSongFilter = "Eg-KAQwIARAAGAAgACgAMABqChAEEAMQCRAFEAo%3D";
+constexpr auto kVideoFilter = "EgWKAQIQAWoMEA4QChADEAQQCRAF";
+constexpr auto kVideoCacheDays = 7;
+constexpr auto kVideoLimit = 200 * 1024 * 1024;
 constexpr auto kResponseLimit = 4 * 1024 * 1024;
 constexpr auto kAudioLimit = 100 * 1024 * 1024;
 constexpr auto kAudioExtensions = { "m4a", "webm" };
@@ -101,6 +113,27 @@ void CatalogRequest(
 	});
 }
 
+struct CatalogConfigWaiter {
+	Fn<void(CatalogConfig)> done;
+	Fn<void(QString)> failed;
+};
+
+std::vector<CatalogConfigWaiter> &PendingCatalogConfig() {
+	static auto pending = std::vector<CatalogConfigWaiter>();
+	return pending;
+}
+
+void CompleteCatalogConfig(CatalogConfig config, const QString &error = {}) {
+	auto pending = std::exchange(PendingCatalogConfig(), {});
+	for (const auto &waiter : pending) {
+		if (!error.isEmpty() && waiter.failed) {
+			waiter.failed(error);
+		} else {
+			waiter.done(config);
+		}
+	}
+}
+
 void LoadCatalogConfig(
 		Fn<void(CatalogConfig)> done,
 		Fn<void(QString)> failed = nullptr) {
@@ -109,6 +142,9 @@ void LoadCatalogConfig(
 		done(Config());
 		return;
 	}
+	auto &pending = PendingCatalogConfig();
+	pending.push_back({ std::move(done), std::move(failed) });
+	if (pending.size() != 1) return;
 	CatalogRequest(QUrl(QString::fromLatin1(kOrigin) + u"/?hl=en"_q), {}, [=](QByteArray page) {
 		const auto html = QString::fromUtf8(page);
 		const auto field = [&](const QString &name) {
@@ -119,11 +155,7 @@ void LoadCatalogConfig(
 		const auto name = field(u"INNERTUBE_CLIENT_NAME"_q);
 		const auto version = field(u"INNERTUBE_CLIENT_VERSION"_q);
 		if (key.isEmpty() || name.isEmpty() || version.isEmpty()) {
-			if (failed) {
-				failed(u"Could not parse YouTube Music client configuration."_q);
-			} else {
-				done({});
-			}
+			CompleteCatalogConfig({}, u"Could not parse YouTube Music client configuration."_q);
 			return;
 		}
 		Config() = {
@@ -136,8 +168,10 @@ void LoadCatalogConfig(
 			},
 			.expires = now + 6 * 60 * 60,
 		};
-		done(Config());
-	}, failed);
+		CompleteCatalogConfig(Config());
+	}, [](QString error) {
+		CompleteCatalogConfig({}, error);
+	});
 }
 
 [[nodiscard]] QString MatchText(QString text) {
@@ -146,10 +180,27 @@ void LoadCatalogConfig(
 }
 
 [[nodiscard]] int ReadSeconds(const QString &value) {
-	static const auto duration = QRegularExpression(u"^(?:(\\d{1,3}):)?(\\d{1,3}):([0-5]\\d)$"_q);
-	const auto match = duration.match(value);
-	return match.hasMatch()
-		? match.captured(1).toInt() * 3600 + match.captured(2).toInt() * 60 + match.captured(3).toInt()
+	// Match the old h:mm:ss/m:ss grammar and its optional final newline.
+	const auto end = value.size() - (value.endsWith(u'\n') ? 1 : 0);
+	auto sections = 0;
+	auto preceding = 0;
+	auto digits = 0;
+	auto number = 0;
+	for (auto i = qsizetype(0); i < end; ++i) {
+		const auto unit = value.at(i).unicode();
+		if (unit == u':' && digits && sections < 2) {
+			preceding = preceding * 60 + number;
+			++sections;
+			digits = number = 0;
+		} else if (unit >= u'0' && unit <= u'9' && digits < 3) {
+			number = number * 10 + (unit - u'0');
+			++digits;
+		} else {
+			return 0;
+		}
+	}
+	return (sections && digits == 2 && number < 60)
+		? preceding * 60 + number
 		: 0;
 }
 
@@ -158,7 +209,10 @@ void LoadCatalogConfig(
 	static const auto pattern = QRegularExpression(
 		u"^(?:(\\d+|\\d{1,3}(?:,\\d{3})+)"
 		u"|(\\d+(?:\\.\\d+)?)([KMB]))\\s+plays?$"_q);
-	const auto match = pattern.match(text.trimmed());
+	const auto trimmed = QStringView(text).trimmed();
+	// Most runs contain credits or a duration, not a playback count.
+	if (!trimmed.endsWith(u"play") && !trimmed.endsWith(u"plays")) return 0;
+	const auto match = pattern.matchView(trimmed);
 	if (!match.hasMatch()) {
 		return 0;
 	}
@@ -171,37 +225,147 @@ void LoadCatalogConfig(
 	return (count < double(std::numeric_limits<qint64>::max())) ? qint64(count) : 0;
 }
 
-[[nodiscard]] QString VideoType(const QJsonObject &object) {
-	return object.value("navigationEndpoint").toObject()
-		.value("watchEndpoint").toObject()
-		.value("watchEndpointMusicSupportedConfigs").toObject()
+[[nodiscard]] QString WatchVideoType(const QJsonObject &watch) {
+	return watch.value("watchEndpointMusicSupportedConfigs").toObject()
 		.value("watchEndpointMusicConfig").toObject()
 		.value("musicVideoType").toString();
+}
+
+[[nodiscard]] QString VideoType(const QJsonObject &object) {
+	return WatchVideoType(object.value("navigationEndpoint").toObject()
+		.value("watchEndpoint").toObject());
+}
+
+[[nodiscard]] QJsonObject PlayWatchEndpoint(const QJsonObject &row) {
+	return row.value("overlay").toObject()
+		.value("musicItemThumbnailOverlayRenderer").toObject()
+		.value("content").toObject().value("musicPlayButtonRenderer").toObject()
+		.value("playNavigationEndpoint").toObject().value("watchEndpoint").toObject();
+}
+
+[[nodiscard]] bool IsYouTubeIdChar(QChar ch) {
+	const auto c = ch.unicode();
+	return (c >= u'A' && c <= u'Z')
+		|| (c >= u'a' && c <= u'z')
+		|| (c >= u'0' && c <= u'9')
+		|| c == u'_' || c == u'-';
+}
+
+[[nodiscard]] bool ValidVideoId(const QString &id) {
+	// Preserve the regular expression's acceptance of one terminal LF.
+	const auto size = id.size() - (id.endsWith(u'\n') ? 1 : 0);
+	if (size != 11) return false;
+	for (auto i = qsizetype(0); i != size; ++i) {
+		if (!IsYouTubeIdChar(id.at(i))) return false;
+	}
+	return true;
+}
+
+[[nodiscard]] QString RowVideoId(const QJsonObject &row);
+[[nodiscard]] QString NativeText(const QJsonObject &object);
+
+// Keep word boundaries: a track named "3 бара" must not match "13 бара".
+[[nodiscard]] QString ClipWords(QString text) {
+	static const auto separators = QRegularExpression(u"[^\\p{L}\\p{N}]+"_q);
+	return text.normalized(QString::NormalizationForm_KC).toCaseFolded()
+		.replace(u'ё', u'е').replace(separators, u" "_q).trimmed();
+}
+
+[[nodiscard]] bool ContainsClipWords(const QString &text, const QString &phrase) {
+	return !phrase.isEmpty() && (u' ' + text + u' ').contains(u' ' + phrase + u' ');
+}
+
+[[nodiscard]] bool AlternateClipTitle(const QString &name, const QString &title) {
+	static const auto alternate = QRegularExpression(
+		u"(?:^| )(lyrics?|lyric video|visuali[sz]er|reaction|reacts|instrumental|karaoke|"
+		u"remix|cover|slowed|reverb|sp(?:ed|eed) up|nightcore|live|tour version|acoustic|"
+		u"breakdown|fan made|audio only|official audio|snippet|teaser|"
+		u"караоке|реакция|смотрит|разбор|инструментал|ремикс|кавер|текст песни|"
+		u"официальное аудио|минус|концерт|акустическая версия|недо клип|"
+		u"под песню|фан клип|тизер|пародия|неофициальн(?:ый|ое)|not official|unofficial)(?: |$)"_q);
+	auto qualifiers = u' ' + ClipWords(name) + u' ';
+	qualifiers.replace(u' ' + ClipWords(title) + u' ', u" "_q);
+	return alternate.match(qualifiers).hasMatch();
+}
+
+[[nodiscard]] bool MatchesPrefixedVideoTitle(
+		const QString &name,
+		const QString &artist,
+		const QString &title,
+		const QStringList &artists) {
+	for (auto i = qsizetype(1); i + 1 < name.size(); ++i) {
+		const auto unit = name.at(i);
+		if ((unit == u'-' || unit == u'\u2013' || unit == u'\u2014')
+			&& name.at(i - 1).isSpace()
+			&& name.at(i + 1).isSpace()
+			&& MatchText(name.mid(i + 1)) == title) {
+			const auto prefix = ClipWords(name.left(i));
+			return MatchText(prefix) == artist || (!artists.empty()
+				&& std::ranges::all_of(artists, [&](const QString &credit) {
+					return ContainsClipWords(prefix, credit);
+				}));
+		}
+	}
+	return false;
 }
 
 struct Match {
 	QString id;
 	int delta = 13;
+	QString prefixedId;
+	int prefixedDelta = std::numeric_limits<int>::max();
 };
 
-void FindSong(const QJsonValue &value, const QString &title, const QString &artist, int seconds, Match &best) {
+void FindTrack(
+		const QJsonValue &value,
+		const QString &title,
+		const QString &artist,
+		int seconds,
+		bool video,
+		Match &best,
+		const QString &rawTitle,
+		const QStringList &videoArtists) {
 	if (best.delta == 0) return;
 	if (value.isArray()) {
-		for (const auto &child : value.toArray()) FindSong(child, title, artist, seconds, best);
+		for (const auto &child : value.toArray()) {
+			FindTrack(child, title, artist, seconds, video, best, rawTitle, videoArtists);
+			if (best.delta == 0) return;
+		}
 		return;
 	}
+	if (!value.isObject()) return;
 	const auto object = value.toObject();
 	const auto row = object.value("musicResponsiveListItemRenderer").toObject();
 	if (row.isEmpty()) {
 		for (auto i = object.constBegin(); i != object.constEnd(); ++i) {
-			FindSong(i.value(), title, artist, seconds, best);
+			FindTrack(i.value(), title, artist, seconds, video, best, rawTitle, videoArtists);
+			if (best.delta == 0) return;
 		}
 		return;
 	}
-	static const auto videoId = QRegularExpression(u"^[A-Za-z0-9_-]{11}$"_q);
-	const auto id = row.value("playlistItemData").toObject().value("videoId").toString();
-	const auto type = VideoType(row);
-	if (!videoId.match(id).hasMatch() || (!type.isEmpty() && type != u"MUSIC_VIDEO_TYPE_ATV"_q)) return;
+	auto id = video
+		? RowVideoId(row)
+		: row.value("playlistItemData").toObject().value("videoId").toString();
+	const auto expectedType = video ? u"MUSIC_VIDEO_TYPE_OMV"_q : u"MUSIC_VIDEO_TYPE_ATV"_q;
+	const auto linkedVideoType = u"MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"_q;
+	const auto allowed = [&](const QString &t) {
+		return t == expectedType || (video && t == linkedVideoType);
+	};
+	auto type = VideoType(row);
+	if (video) {
+		const auto watch = PlayWatchEndpoint(row);
+		if (const auto playId = watch.value("videoId").toString(); !playId.isEmpty()) {
+			id = playId;
+		}
+		if (const auto playType = WatchVideoType(watch); !playType.isEmpty()) {
+			type = playType;
+		}
+		if (row.value("musicItemRendererDisplayPolicy").toString()
+			== u"MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT"_q) {
+			return;
+		}
+	}
+	if (!ValidVideoId(id) || (!type.isEmpty() && !allowed(type))) return;
 	const auto columns = row.value("flexColumns").toArray();
 	if (columns.size() < 2) return;
 	const auto runs = [&](int index) {
@@ -211,42 +375,94 @@ void FindSong(const QJsonValue &value, const QString &title, const QString &arti
 	auto name = QString();
 	for (const auto &entry : runs(0)) {
 		const auto run = entry.toObject();
-		const auto type = VideoType(run);
-		if (!type.isEmpty() && type != u"MUSIC_VIDEO_TYPE_ATV"_q) return;
+		const auto runType = VideoType(run);
+		if (!runType.isEmpty() && !allowed(runType)) return;
+		if (type.isEmpty()) type = runType;
 		name += run.value("text").toString();
 	}
-	if (MatchText(name) != title) return;
+	if (video) {
+		if (!allowed(type) || AlternateClipTitle(name, rawTitle)) return;
+		static const auto suffix = QRegularExpression(
+			u"\\s*[\\[(]official (?:music )?video[\\])]\\s*$"_q,
+			QRegularExpression::CaseInsensitiveOption);
+		name.remove(suffix);
+	}
+	const auto prefixed = (MatchText(name) != title);
+	if (prefixed && (!video || !MatchesPrefixedVideoTitle(name, artist, title, videoArtists))) {
+		return;
+	}
 	auto credits = QStringList();
 	auto firstCredit = QString();
 	auto duration = 0;
-	for (const auto &entry : runs(1)) {
-		const auto run = entry.toObject();
-		const auto text = run.value("text").toString().trimmed();
-		const auto channel = run.value("navigationEndpoint").toObject()
-			.value("browseEndpoint").toObject().value("browseId").toString();
-		if (channel.startsWith(u"UC"_q)) credits.push_back(text);
-		if (const auto length = ReadSeconds(text)) {
-			duration = length;
-		} else if (firstCredit.isEmpty() && text != u"Song"_q && !MatchText(text).isEmpty()) {
-			firstCredit = text;
+	const auto readByline = [&](const QJsonArray &byline) {
+		for (const auto &entry : byline) {
+			const auto run = entry.toObject();
+			const auto text = run.value("text").toString().trimmed();
+			const auto channel = run.value("navigationEndpoint").toObject()
+				.value("browseEndpoint").toObject().value("browseId").toString();
+			if (channel.startsWith(u"UC"_q)) credits.push_back(text);
+			if (const auto length = ReadSeconds(text)) {
+				duration = length;
+			} else if (firstCredit.isEmpty() && text != u"Song"_q && (!video || text != u"Video"_q)
+				&& !MatchText(text).isEmpty()) {
+				firstCredit = text;
+			}
+		}
+	};
+	readByline(runs(1));
+	if (video && columns.size() > 2) {
+		readByline(runs(2));
+	}
+	const auto orderedArtist = MatchText(credits.empty() ? firstCredit : credits.join(u", "_q));
+	if (orderedArtist != artist) {
+		if (!video) return;
+		auto reported = credits.empty() ? QStringList{ firstCredit } : credits;
+		for (auto &credit : reported) credit = ClipWords(std::move(credit));
+		const auto sameArtists = !videoArtists.empty() && std::ranges::all_of(videoArtists,
+			[&](const QString &credit) { return reported.contains(credit); });
+		// Videos uploaded by a label can credit only the label in the
+		// byline. An exact song title and all artists in the prefix is
+		// sufficient for an asset YouTube Music classifies as an OMV.
+		if (!sameArtists && !(prefixed && type == expectedType)) return;
+	}
+	if (video && !duration) {
+		for (const auto &column : row.value("fixedColumns").toArray()) {
+			const auto text = column.toObject()
+				.value("musicResponsiveListItemFixedColumnRenderer").toObject()
+				.value("text").toObject();
+			if (const auto length = ReadSeconds(NativeText(text))) {
+				duration = length;
+				break;
+			}
 		}
 	}
-	if (MatchText(credits.empty() ? firstCredit : credits.join(u", "_q)) != artist) return;
 	if (seconds > 0 && duration == 0) return;
 	const auto delta = seconds > 0 ? std::abs(duration - seconds) : 0;
-	if (delta < best.delta) best = { id, delta };
+	if (video) {
+		// This type can also identify teasers and Shorts.
+		if (type == linkedVideoType && (seconds <= 0 || duration < 60 || delta > 12)) return;
+		if (type == expectedType && seconds > 0 && delta > (prefixed ? 35 : 20)) return;
+	}
+	if (prefixed) {
+		// Prefer any unprefixed match over this optional title fallback.
+		if (delta < best.prefixedDelta) {
+			best.prefixedId = std::move(id);
+			best.prefixedDelta = delta;
+		}
+	} else if (delta < best.delta) {
+		best.id = std::move(id);
+		best.delta = delta;
+	}
 }
 
 [[nodiscard]] QString RowVideoId(const QJsonObject &row) {
-	static const auto valid = QRegularExpression(u"^[A-Za-z0-9_-]{11}$"_q);
 	auto id = row.value("playlistItemData").toObject()
 		.value("videoId").toString();
-	if (!valid.match(id).hasMatch()) {
-		id = row.value("navigationEndpoint").toObject()
-			.value("watchEndpoint").toObject()
-			.value("videoId").toString();
-	}
-	return valid.match(id).hasMatch() ? id : QString();
+	if (ValidVideoId(id)) return id;
+	id = row.value("navigationEndpoint").toObject()
+		.value("watchEndpoint").toObject()
+		.value("videoId").toString();
+	return ValidVideoId(id) ? id : QString();
 }
 
 [[nodiscard]] QString LargestThumbnail(const QJsonArray &list) {
@@ -299,10 +515,24 @@ void FindSong(const QJsonValue &value, const QString &title, const QString &arti
 	return result.trimmed();
 }
 
-[[nodiscard]] QJsonArray FlexRuns(const QJsonObject &row, int index) {
-	const auto columns = row.value("flexColumns").toArray();
+[[nodiscard]] QJsonArray FlexRuns(const QJsonArray &columns, int index) {
 	return columns.at(index).toObject().value("musicResponsiveListItemFlexColumnRenderer")
 		.toObject().value("text").toObject().value("runs").toArray();
+}
+
+void AppendNativeCredit(
+		const QString &channel,
+		const QString &text,
+		QStringList &names,
+		QString &id) {
+	if (!IsArtistBrowseId(channel)) return;
+	const auto name = text.trimmed();
+	if (!name.isEmpty() && !names.contains(name)) {
+		names.push_back(name);
+	}
+	if (id.isEmpty()) {
+		id = u"yt:"_q + channel;
+	}
 }
 
 void NativeCredits(const QJsonArray &runs, QString &name, QString &id) {
@@ -310,16 +540,8 @@ void NativeCredits(const QJsonArray &runs, QString &name, QString &id) {
 	for (const auto &value : runs) {
 		const auto run = value.toObject();
 		const auto channel = BrowseEndpoint(run).value("browseId").toString();
-		if (!IsArtistBrowseId(channel)) {
-			continue;
-		}
-		const auto text = run.value("text").toString().trimmed();
-		if (!text.isEmpty() && !names.contains(text)) {
-			names.push_back(text);
-		}
-		if (id.isEmpty()) {
-			id = u"yt:"_q + channel;
-		}
+		if (!channel.startsWith(u"UC"_q)) continue;
+		AppendNativeCredit(channel, run.value("text").toString(), names, id);
 	}
 	if (!names.empty()) {
 		name = names.join(u", "_q);
@@ -393,14 +615,19 @@ struct NativePage {
 
 // Only walk content-bearing branches, never menu commands, related-page links,
 // radio buttons or reload/sort continuations.
-constexpr auto kNativeContentKeys = {
-	"contents", "content", "tabs", "tabRenderer",
-	"singleColumnBrowseResultsRenderer", "twoColumnBrowseResultsRenderer",
-	"sectionListRenderer", "secondaryContents", "continuationContents",
-	"sectionListContinuation", "musicShelfContinuation",
-	"musicPlaylistShelfContinuation", "gridContinuation",
-	"onResponseReceivedActions", "onResponseReceivedEndpoints",
-	"appendContinuationItemsAction", "continuationItems",
+struct NativeContentKey {
+	QStringView name;
+	bool continuation = false;
+};
+
+constexpr NativeContentKey kNativeContentKeys[] = {
+	{ u"contents" }, { u"content" }, { u"tabs" }, { u"tabRenderer" },
+	{ u"singleColumnBrowseResultsRenderer" }, { u"twoColumnBrowseResultsRenderer" },
+	{ u"sectionListRenderer" }, { u"secondaryContents" }, { u"continuationContents" },
+	{ u"sectionListContinuation", true }, { u"musicShelfContinuation", true },
+	{ u"musicPlaylistShelfContinuation", true }, { u"gridContinuation", true },
+	{ u"onResponseReceivedActions" }, { u"onResponseReceivedEndpoints" },
+	{ u"appendContinuationItemsAction", true }, { u"continuationItems" },
 };
 
 [[nodiscard]] ReleaseKind NativeReleaseKind(const QString &text) {
@@ -429,12 +656,40 @@ constexpr auto kNativeContentKeys = {
 			return result;
 		}
 		for (const auto branch : kNativeContentKeys) {
-			if (auto result = NativeFindRenderer(object.value(branch), key); !result.isEmpty()) {
+			if (auto result = NativeFindRenderer(object.value(branch.name), key); !result.isEmpty()) {
 				return result;
 			}
 		}
 	}
 	return {};
+}
+
+void NativeArtistVideos(const QJsonValue &value, ArtistInfo &info) {
+	if (value.isArray()) {
+		for (const auto &child : value.toArray()) NativeArtistVideos(child, info);
+		return;
+	}
+	if (!value.isObject()) return;
+	const auto object = value.toObject();
+	const auto shelf = object.value("musicCarouselShelfRenderer").toObject();
+	const auto header = shelf.value("header").toObject()
+		.value("musicCarouselShelfBasicHeaderRenderer").toObject();
+	if (NativeText(header.value("title").toObject()).toCaseFolded() == u"videos"_q) {
+		for (const auto &item : shelf.value("contents").toArray()) {
+			const auto row = item.toObject().value("musicTwoRowItemRenderer").toObject();
+			const auto id = RowVideoId(row);
+			if (id.isEmpty()) continue;
+			auto video = CatalogTrack(id, NativeThumbnail(row));
+			video.artist = info.name;
+			video.title = NativeText(row.value("title").toObject());
+			video.permalink = u"https://www.youtube.com/watch?v="_q + id;
+			if (!video.title.isEmpty()) info.videos.push_back(std::move(video));
+		}
+	}
+	for (const auto branch : kNativeContentKeys) {
+		const auto child = object.value(branch.name);
+		if (!child.isUndefined()) NativeArtistVideos(child, info);
+	}
 }
 
 [[nodiscard]] ArtistInfo NativeArtistInfo(const QJsonObject &response, const QString &id) {
@@ -445,17 +700,30 @@ constexpr auto kNativeContentKeys = {
 	info.name = NativeText(artist.value("title").toObject());
 	if (info.name.isEmpty()) return {};
 	info.id = u"yt:"_q + id;
+	info.permalink = u"https://music.youtube.com/channel/"_q + id;
+	info.description = NativeText(artist.value("description").toObject());
+	const auto subscribe = artist.value("subscriptionButton").toObject()
+		.value("subscribeButtonRenderer").toObject();
+	info.subscribers = NativeText(subscribe.value("subscriberCountText").toObject());
+	for (const auto &badge : artist.value("badges").toArray()) {
+		const auto type = badge.toObject().value("metadataBadgeRenderer").toObject()
+			.value("style").toString();
+		if (type.startsWith(u"BADGE_STYLE_TYPE_VERIFIED"_q)) info.verified = true;
+	}
+	NativeArtistVideos(response.value("contents"), info);
 	info.bannerUrl = NativeThumbnail(artist);
 	info.avatarUrl = NativeThumbnail(QJsonObject{ { "thumbnail", artist.value("foregroundThumbnail") } });
 	if (info.avatarUrl.isEmpty()) info.avatarUrl = info.bannerUrl;
 	return info;
 }
 
+using NativeArtistPageDone = Fn<void(QJsonObject, ArtistInfo, QString)>;
+
 struct NativeArtistCacheEntry {
 	QJsonObject response;
 	ArtistInfo info;
 	qint64 expires = 0;
-	std::vector<Fn<void(QJsonObject, QString)>> pending;
+	std::vector<NativeArtistPageDone> pending;
 };
 
 auto &NativeArtistCache() {
@@ -463,29 +731,58 @@ auto &NativeArtistCache() {
 	return cache;
 }
 
-void NativeArtistPage(const QString &id, Fn<void(QJsonObject, QString)> done) {
+void TrimNativeArtistCache(const QString &keep) {
+	constexpr auto kMaxCachedPages = 64;
+	auto &cache = NativeArtistCache();
+	if (cache.size() <= kMaxCachedPages) return;
+	auto completed = std::count_if(cache.begin(), cache.end(), [](const auto &entry) {
+		return entry.second.pending.empty();
+	});
+	while (completed > kMaxCachedPages) {
+		auto oldest = cache.end();
+		for (auto i = cache.begin(); i != cache.end(); ++i) {
+			if (i->first == keep || !i->second.pending.empty()) continue;
+			if (oldest == cache.end() || i->second.expires < oldest->second.expires) {
+				oldest = i;
+			}
+		}
+		if (oldest == cache.end()) return;
+		cache.erase(oldest);
+		--completed;
+	}
+}
+
+void NativeArtistPage(const QString &id, NativeArtistPageDone done) {
 	auto &entry = NativeArtistCache()[id];
 	if (entry.expires > QDateTime::currentSecsSinceEpoch()) {
-		done(entry.response, {});
+		done(entry.response, entry.info, {});
 		return;
 	}
 	entry.pending.push_back(std::move(done));
 	if (entry.pending.size() != 1) return;
 	NativeRequest(u"browse"_q, QJsonObject{ { "browseId", id } }, {},
 		[=](QJsonObject response, QString error) {
-			auto &entry = NativeArtistCache()[id];
+			auto info = ArtistInfo();
 			if (error.isEmpty()) {
-				entry.info = NativeArtistInfo(response, id);
-				if (entry.info.id.isEmpty()) {
+				info = NativeArtistInfo(response, id);
+				if (info.id.isEmpty()) {
 					error = u"Could not parse YouTube Music artist profile."_q;
-				} else {
-					entry.response = response;
-					entry.expires = QDateTime::currentSecsSinceEpoch() + 300;
 				}
 			}
-			auto pending = std::move(entry.pending);
-			entry.pending.clear();
-			for (const auto &callback : pending) callback(response, error);
+			auto &cache = NativeArtistCache();
+			const auto i = cache.find(id);
+			auto pending = std::move(i->second.pending);
+			if (error.isEmpty()) {
+				i->second.pending.clear();
+				i->second.response = response;
+				i->second.info = info;
+				i->second.expires = QDateTime::currentSecsSinceEpoch() + 300;
+				TrimNativeArtistCache(id);
+			} else {
+				cache.erase(i);
+			}
+			// Snapshot metadata before callbacks: they may load and evict entries.
+			for (const auto &callback : pending) callback(response, info, error);
 		});
 }
 
@@ -503,7 +800,8 @@ void NativeArtistPage(const QString &id, Fn<void(QJsonObject, QString)> done) {
 		const auto id = endpoint.value("browseId").toString();
 		const auto type = endpoint.value("browseEndpointContextSupportedConfigs").toObject()
 			.value("browseEndpointContextMusicConfig").toObject().value("pageType").toString();
-		const auto title = NativeText(QJsonObject{ { "runs", FlexRuns(row, 0) } });
+		const auto title = NativeText(QJsonObject{ { "runs",
+			FlexRuns(row.value("flexColumns").toArray(), 0) } });
 		if (IsArtistBrowseId(id) && type == u"MUSIC_PAGE_TYPE_ARTIST"_q
 			&& MatchText(title) == name) {
 			auto info = ArtistInfo();
@@ -656,9 +954,10 @@ private:
 	}
 
 	void song(const QJsonObject &row) {
+		const auto columns = row.value("flexColumns").toArray();
 		auto id = RowVideoId(row);
 		if (id.isEmpty()) {
-			for (const auto &value : FlexRuns(row, 0)) {
+			for (const auto &value : FlexRuns(columns, 0)) {
 				id = RowVideoId(value.toObject());
 				if (!id.isEmpty()) break;
 			}
@@ -676,11 +975,11 @@ private:
 		if (_tracks.contains(id)) {
 			return;
 		}
-		auto track = CatalogTrack(id, NativeThumbnail(row));
-		track.title = NativeText(QJsonObject{ { "runs", FlexRuns(row, 0) } });
-		const auto columns = row.value("flexColumns").toArray();
+		auto track = CatalogTrack(id,
+			albumArtwork.isEmpty() ? NativeThumbnail(row) : albumArtwork);
+		track.title = NativeText(QJsonObject{ { "runs", FlexRuns(columns, 0) } });
 		for (auto i = 1; i < columns.size(); ++i) {
-			const auto runs = FlexRuns(row, i);
+			const auto runs = FlexRuns(columns, i);
 			NativeCredits(runs, track.artist, track.artistId);
 			for (const auto &value : runs) {
 				const auto text = value.toObject().value("text").toString();
@@ -702,7 +1001,6 @@ private:
 		if (track.artist.isEmpty()) track.artist = artistName;
 		if (track.artistId.isEmpty()) track.artistId = artistId;
 		track.uploaderName = track.artist;
-		if (!albumArtwork.isEmpty()) track.artworkUrl = albumArtwork;
 		_tracks.insert(id);
 		tracks.push_back(std::move(track));
 	}
@@ -800,21 +1098,22 @@ private:
 			}
 		}
 		for (const auto branch : kNativeContentKeys) {
-			if (object.contains(branch)) {
-				if (QLatin1StringView(branch).endsWith(QLatin1StringView("Continuation"))
-					|| QLatin1StringView(branch) == u"appendContinuationItemsAction"_q) {
-					recognized = true;
-					const auto content = object.value(branch).toObject();
-					if (!content.value("contents").isArray()
-						&& !content.value("items").isArray()
-						&& !content.value("continuationItems").isArray()) {
-						_error = u"Could not parse YouTube Music continuation contents."_q;
-					}
+			const auto child = object.value(branch.name);
+			if (child.isUndefined()) continue;
+			if (branch.continuation) {
+				recognized = true;
+				const auto content = child.toObject();
+				if (!content.value("contents").isArray()
+					&& !content.value("items").isArray()
+					&& !content.value("continuationItems").isArray()) {
+					_error = u"Could not parse YouTube Music continuation contents."_q;
 				}
-				parse(object.value(branch), page, recognized);
 			}
+			parse(child, page, recognized);
 		}
-		if (object.contains("items")) parse(object.value("items"), page, recognized);
+		if (const auto items = object.value(u"items"); !items.isUndefined()) {
+			parse(items, page, recognized);
+		}
 	}
 
 	void next() {
@@ -831,8 +1130,8 @@ private:
 		auto body = QJsonObject{ { "browseId", page.browseId } };
 		if (!page.params.isEmpty()) body.insert("params", page.params);
 		const auto self = shared_from_this();
-		auto completed = Fn<void(QJsonObject, QString)>(
-			[self, page](QJsonObject response, QString error) {
+		auto completed = Fn<void(QJsonObject, ArtistInfo, QString)>(
+			[self, page](QJsonObject response, ArtistInfo info, QString error) {
 				if (!error.isEmpty()) {
 					self->_error = std::move(error);
 					self->next();
@@ -840,7 +1139,6 @@ private:
 				}
 				auto recognized = false;
 				if (page.kind == NativePageKind::Artist && page.continuation.isEmpty()) {
-					const auto &info = NativeArtistCache().at(page.browseId).info;
 					self->artistName = info.name;
 					recognized = !info.id.isEmpty();
 				} else if (page.kind == NativePageKind::Album && page.continuation.isEmpty()) {
@@ -865,7 +1163,10 @@ private:
 		if (page.kind == NativePageKind::Artist && page.continuation.isEmpty()) {
 			NativeArtistPage(page.browseId, std::move(completed));
 		} else {
-			NativeRequest(u"browse"_q, std::move(body), page.continuation, std::move(completed));
+			NativeRequest(u"browse"_q, std::move(body), page.continuation,
+				[completed = std::move(completed)](QJsonObject response, QString error) {
+					completed(std::move(response), {}, std::move(error));
+				});
 		}
 	}
 };
@@ -880,7 +1181,6 @@ private:
 		.value("content").toObject().value("playlistPanelRenderer").toObject()
 		.value("contents").toArray();
 	auto result = std::vector<Track>();
-	static const auto valid = QRegularExpression(u"^[A-Za-z0-9_-]{11}$"_q);
 	for (const auto &entry : rows) {
 		auto item = entry.toObject();
 		if (item.contains("playlistPanelVideoWrapperRenderer")) {
@@ -889,20 +1189,22 @@ private:
 		}
 		const auto row = item.value("playlistPanelVideoRenderer").toObject();
 		const auto id = row.value("videoId").toString();
-		if (!valid.match(id).hasMatch() || row.contains("unplayableText")) {
+		if (!ValidVideoId(id) || row.contains("unplayableText")) {
 			continue;
 		}
 		const auto title = row.value("title").toObject()
 			.value("runs").toArray().at(0).toObject().value("text").toString().trimmed();
 		const auto byline = row.value("longBylineText").toObject().value("runs").toArray();
 		auto credits = QStringList();
+		auto nativeNames = QStringList();
+		auto artistId = QString();
 		for (const auto &entry : byline) {
 			const auto run = entry.toObject();
-			const auto channel = run.value("navigationEndpoint").toObject()
-				.value("browseEndpoint").toObject().value("browseId").toString();
-			if (channel.startsWith(u"UC"_q)) {
-				credits.push_back(run.value("text").toString());
-			}
+			const auto channel = BrowseEndpoint(run).value("browseId").toString();
+			if (!channel.startsWith(u"UC"_q)) continue;
+			const auto text = run.value("text").toString();
+			credits.push_back(text);
+			AppendNativeCredit(channel, text, nativeNames, artistId);
 		}
 		const auto artist = credits.empty()
 			? byline.at(0).toObject().value("text").toString().trimmed()
@@ -913,8 +1215,8 @@ private:
 		auto track = CatalogTrack(id, LargestThumbnail(row.value("thumbnail").toObject()
 			.value("thumbnails").toArray()));
 		track.title = title;
-		track.artist = artist;
-		NativeCredits(byline, track.artist, track.artistId);
+		track.artist = nativeNames.empty() ? artist : nativeNames.join(u", "_q);
+		track.artistId = std::move(artistId);
 		track.uploaderName = artist;
 		track.durationMs = ReadSeconds(row.value("lengthText").toObject()
 			.value("runs").toArray().at(0).toObject().value("text").toString()) * 1000;
@@ -923,7 +1225,7 @@ private:
 	return result;
 }
 
-void SearchSong(const Track &track, Fn<void(QString)> done) {
+void SearchTrack(const Track &track, bool video, Fn<void(QString)> done) {
 	LoadCatalogConfig([=](CatalogConfig config) {
 		if (config.key.isEmpty()) {
 			done({});
@@ -937,13 +1239,16 @@ void SearchSong(const Track &track, Fn<void(QString)> done) {
 		CatalogRequest(url, QJsonObject{
 			{ "context", QJsonObject{ { "client", config.client } } },
 			{ "query", (track.artist + u' ' + track.title).simplified() },
-			{ "params", QString::fromLatin1(kSongFilter) },
+			{ "params", QString::fromLatin1(video ? kVideoFilter : kSongFilter) },
 		}, [=](QByteArray data) {
 			if (data.isEmpty()) Config() = {};
 			const auto contents = QJsonDocument::fromJson(data).object().value("contents");
-			auto match = Match();
-			FindSong(contents, MatchText(track.title), MatchText(track.artist), track.durationMs / 1000, match);
-			done(match.id);
+			auto match = Match{ .delta = video ? std::numeric_limits<int>::max() : 13 };
+			auto videoArtists = video ? TrackArtistNames(track) : QStringList();
+			for (auto &credit : videoArtists) credit = ClipWords(std::move(credit));
+			FindTrack(contents, MatchText(track.title), MatchText(track.artist),
+				track.durationMs / 1000, video, match, track.title, videoArtists);
+			done(match.id.isEmpty() ? match.prefixedId : match.id);
 		});
 	});
 }
@@ -974,8 +1279,43 @@ void SearchSong(const Track &track, Fn<void(QString)> done) {
 	return {};
 }
 
+[[nodiscard]] QString ReadDownloadLogTail(QFile &log) {
+	constexpr auto kCharacters = 2000;
+	// Four UTF-8 bytes per character also leave room for a partial leading byte.
+	constexpr auto kTailBytes = 4 * kCharacters;
+	const auto size = log.size();
+	if (size > kTailBytes && !log.seek(size - kTailBytes)) {
+		return {};
+	}
+	return QString::fromUtf8(log.read(kTailBytes)).right(kCharacters);
+}
+
 [[nodiscard]] QString DownloadError() {
 	return QString::fromUtf8(Lang::Tr("Не удалось воспроизвести трек из YouTube Music"));
+}
+
+QStringList DownloadArguments(
+		const QString &id,
+		QString format,
+		QString output,
+		const QString &ffmpeg = {},
+		int maxFileSize = kAudioLimit) {
+	auto args = QStringList{
+		u"--ignore-config"_q, u"--no-plugin-dirs"_q, u"--no-playlist"_q,
+		u"--no-progress"_q, u"--socket-timeout"_q, u"10"_q, u"--retries"_q, u"1"_q,
+		u"--max-filesize"_q, QString::number(maxFileSize), u"--check-formats"_q,
+		u"--format"_q, std::move(format),
+		u"--output"_q, std::move(output),
+	};
+	for (const auto &runtime : { u"deno"_q, u"node"_q }) {
+		const auto path = FindTool(runtime);
+		if (!path.isEmpty()) args << u"--js-runtimes"_q << (runtime + u':' + path);
+	}
+	if (!ffmpeg.isEmpty()) {
+		args << u"--ffmpeg-location"_q << ffmpeg << u"--merge-output-format"_q << u"mp4"_q;
+	}
+	args << (QString::fromLatin1(kOrigin) + u"/watch?v="_q + id);
+	return args;
 }
 
 void DownloadSong(const QString &tool, const QString &id, const QString &cachePrefix, AudioFileDone done) {
@@ -1003,7 +1343,7 @@ void DownloadSong(const QString &tool, const QString &id, const QString &cachePr
 		if (file.isEmpty()) {
 			auto log = QFile(temp->filePath(u"yt-dlp.log"_q));
 			if (log.open(QIODevice::ReadOnly)) {
-				const auto text = QString::fromUtf8(log.readAll()).right(2000);
+				const auto text = ReadDownloadLogTail(log);
 				LOG(("[yt] download failed %1 code %2 status %3: %4")
 					.arg(id)
 					.arg(code)
@@ -1026,19 +1366,9 @@ void DownloadSong(const QString &tool, const QString &id, const QString &cachePr
 		done(saved, saved.isEmpty() ? DownloadError() : QString());
 	});
 	QTimer::singleShot(60000, process, [=] { process->kill(); });
-	auto args = QStringList{
-		u"--ignore-config"_q, u"--no-plugin-dirs"_q, u"--no-playlist"_q,
-		u"--no-progress"_q, u"--socket-timeout"_q, u"10"_q, u"--retries"_q, u"1"_q,
-		u"--max-filesize"_q, u"100M"_q, u"--check-formats"_q,
-		u"--format"_q, u"bestaudio[ext=m4a]/bestaudio[ext=webm]"_q,
-		u"--output"_q, temp->filePath(u"audio.%(ext)s"_q),
-	};
-	for (const auto &runtime : { u"deno"_q, u"node"_q }) {
-		const auto path = FindTool(runtime);
-		if (!path.isEmpty()) args << u"--js-runtimes"_q << (runtime + u':' + path);
-	}
-	args << (QString::fromLatin1(kOrigin) + u"/watch?v="_q + id);
-	process->start(tool, args, QIODevice::ReadOnly);
+	process->start(tool, DownloadArguments(id,
+		u"bestaudio[ext=m4a]/bestaudio[ext=webm]"_q,
+		temp->filePath(u"audio.%(ext)s"_q)), QIODevice::ReadOnly);
 }
 
 } // namespace
@@ -1058,8 +1388,8 @@ void LoadYouTubeMusicArtistInfo(const QString &artistId, Fn<void(ArtistInfo)> do
 		done({});
 		return;
 	}
-	NativeArtistPage(id, [=](QJsonObject, QString error) {
-		done(error.isEmpty() ? NativeArtistCache().at(id).info : ArtistInfo());
+	NativeArtistPage(id, [=](QJsonObject, ArtistInfo info, QString error) {
+		done(error.isEmpty() ? std::move(info) : ArtistInfo());
 	});
 }
 
@@ -1147,7 +1477,7 @@ void DownloadYouTubeMusic(const Track &track, AudioFileDone done) {
 			DownloadSong(tool, track.videoId, prefix, finish);
 			return;
 		}
-		SearchSong(track, [=](QString videoId) {
+		SearchTrack(track, false, [=](QString videoId) {
 			if (videoId.isEmpty()) {
 				finish({}, DownloadError());
 				return;
@@ -1155,6 +1485,551 @@ void DownloadYouTubeMusic(const Track &track, AudioFileDone done) {
 			DownloadSong(tool, videoId, prefix, finish);
 		});
 	}, std::move(done));
+}
+
+namespace {
+
+[[nodiscard]] QString VideoCacheDir() {
+	return CacheDir() + u"/youtube_clips"_q;
+}
+
+[[nodiscard]] QString VideoCacheFile(const QString &id, int maxHeight) {
+	return VideoCacheDir() + u'/' + id + u'-' + QString::number(maxHeight) + u".mp4"_q;
+}
+
+void ExpireVideoCache() {
+	const auto now = QDateTime::currentDateTimeUtc();
+	static auto nextSweep = QDateTime();
+	if (nextSweep.isValid() && now < nextSweep) return;
+	nextSweep = now.addSecs(3600);
+	const auto cutoff = now.addDays(-kVideoCacheDays);
+	auto files = QDirIterator(
+		VideoCacheDir(), { u"*.mp4"_q }, QDir::Files | QDir::NoSymLinks);
+	while (files.hasNext()) {
+		files.next();
+		const auto file = files.fileInfo();
+		if (file.lastModified() < cutoff) QFile::remove(file.absoluteFilePath());
+	}
+}
+
+[[nodiscard]] YouTubeMusicVideo UseCachedVideo(const QString &path) {
+	const auto info = QFileInfo(path);
+	if (!info.isFile() || info.isSymLink() || info.size() <= 0 || info.size() > kVideoLimit) {
+		return {};
+	}
+	const auto now = QDateTime::currentDateTimeUtc();
+	if (info.lastModified() < now.addDays(-kVideoCacheDays)) {
+		QFile::remove(path);
+		return {};
+	}
+	auto file = QFile(path);
+	if (file.open(QIODevice::ReadWrite)) {
+		file.setFileTime(now, QFileDevice::FileModificationTime);
+	}
+	return std::make_shared<const QString>(path);
+}
+
+using ClipVideoDone = Fn<void(YouTubeMusicVideo)>;
+
+struct ClipDownloadRequest {
+	QPointer<QProcess> process;
+	std::vector<std::shared_ptr<ClipVideoDone>> waiters;
+};
+
+auto &ClipDownloads() {
+	static auto requests = std::map<QString, std::shared_ptr<ClipDownloadRequest>>();
+	return requests;
+}
+
+void ForgetClipDownload(
+		const QString &cachedPath,
+		const std::shared_ptr<ClipDownloadRequest> &request) {
+	auto &downloads = ClipDownloads();
+	const auto i = downloads.find(cachedPath);
+	if (i != downloads.end() && i->second == request) {
+		downloads.erase(i);
+	}
+}
+
+[[nodiscard]] bool HasClipWaiters(const ClipDownloadRequest &request) {
+	return std::any_of(request.waiters.begin(), request.waiters.end(),
+		[](const auto &waiter) { return bool(*waiter); });
+}
+
+void FinishClipDownload(
+		const QString &cachedPath,
+		const std::shared_ptr<ClipDownloadRequest> &request,
+		const YouTubeMusicVideo &video) {
+	ForgetClipDownload(cachedPath, request);
+	request->process = nullptr;
+	auto waiters = std::exchange(request->waiters, {});
+	for (const auto &waiter : waiters) {
+		auto done = std::exchange(*waiter, {});
+		if (done) done(video);
+	}
+}
+
+[[nodiscard]] Fn<void()> AddClipWaiter(
+		const QString &cachedPath,
+		std::shared_ptr<ClipDownloadRequest> request,
+		ClipVideoDone done) {
+	const auto waiter = std::make_shared<ClipVideoDone>(std::move(done));
+	request->waiters.push_back(waiter);
+	return [cachedPath, request = std::move(request), waiter] {
+		if (!*waiter) return;
+		*waiter = {};
+		if (request->process && !HasClipWaiters(*request)) {
+			ForgetClipDownload(cachedPath, request);
+			request->process->kill();
+		}
+	};
+}
+
+enum class ClipFrames { Moving, Still, Unknown };
+constexpr auto kClipPreviewBudgetMs = 900;
+constexpr auto kClipSearchBudgetMs = 8000;
+
+[[nodiscard]] ClipFrames ClassifyClipFrames(const std::array<QImage, 3> &frames) {
+	auto samples = frames;
+	for (auto &frame : samples) {
+		if (frame.isNull()) continue;
+		frame = frame.scaled(24, 18, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+			.convertToFormat(QImage::Format_RGB32);
+	}
+	const auto distance = [](const QImage &a, const QImage &b) {
+		auto sum = 0;
+		for (auto y = 0; y != a.height(); ++y) {
+			const auto lhs = reinterpret_cast<const QRgb*>(a.constScanLine(y));
+			const auto rhs = reinterpret_cast<const QRgb*>(b.constScanLine(y));
+			for (auto x = 0; x != a.width(); ++x) {
+				sum += std::abs(qRed(lhs[x]) - qRed(rhs[x]))
+					+ std::abs(qGreen(lhs[x]) - qGreen(rhs[x]))
+					+ std::abs(qBlue(lhs[x]) - qBlue(rhs[x]));
+			}
+		}
+		return sum;
+	};
+	auto strongest = 0;
+	auto present = 0;
+	for (auto i = 0; i != 3; ++i) {
+		if (samples[i].isNull()) continue;
+		++present;
+		for (auto j = 0; j != i; ++j) {
+			if (!samples[j].isNull()) {
+				strongest = std::max(strongest, distance(samples[i], samples[j]));
+			}
+		}
+	}
+	constexpr auto cells = 24 * 18 * 3;
+	if (strongest >= 8 * cells) return ClipFrames::Moving;
+	return (present == 3 && strongest <= 6 * cells)
+		? ClipFrames::Still
+		: ClipFrames::Unknown;
+}
+
+// The YouTube Music video flag is not conclusive: some audio uploads are
+// labelled OMV. Three public previews can rule out a repeated cover image.
+void CheckClipFrames(const QString &id, Fn<void(ClipFrames)> done) {
+	if (!ValidVideoId(id) || id.size() != 11) {
+		done(ClipFrames::Unknown);
+		return;
+	}
+	static const auto net = new QNetworkAccessManager(QCoreApplication::instance());
+	struct State {
+		std::array<QImage, 3> frames;
+		int pending = 3;
+	};
+	const auto state = std::make_shared<State>();
+	for (auto i = 0; i != 3; ++i) {
+		const auto url = QUrl(u"https://i.ytimg.com/vi/"_q + id + u'/'
+			+ QString::number(i + 1) + u".jpg"_q);
+		auto request = QNetworkRequest(url);
+		request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+		request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+		request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+		request.setTransferTimeout(kClipPreviewBudgetMs);
+		const auto reply = net->get(request);
+		constexpr auto kMaxPreview = 128 * 1024;
+		reply->setReadBufferSize(kMaxPreview + 1);
+		QObject::connect(reply, &QNetworkReply::downloadProgress, reply, [=](qint64 received, qint64 total) {
+			if (received > kMaxPreview || total > kMaxPreview) reply->abort();
+		});
+		QTimer::singleShot(kClipPreviewBudgetMs, reply, [=] { if (reply->isRunning()) reply->abort(); });
+		QObject::connect(reply, &QNetworkReply::finished, reply, [=] {
+			const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+			if (reply->error() == QNetworkReply::NoError && status == 200) {
+				const auto bytes = reply->readAll();
+				if (bytes.size() <= kMaxPreview) state->frames[i] = QImage::fromData(bytes, "JPG");
+			}
+			reply->deleteLater();
+			if (--state->pending == 0) done(ClassifyClipFrames(state->frames));
+		});
+	}
+}
+
+[[nodiscard]] QString CreditedClipLink(const QString &description) {
+	static const auto link = QRegularExpression(
+		u"(?:смотреть клип|(?:watch|view) (?:the )?music video)\\s*:?\\s*"
+		u"https://(?:youtu\\.be/|(?:www\\.)?youtube\\.com/watch\\?v=)"
+		u"([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])"_q,
+		QRegularExpression::CaseInsensitiveOption);
+	return link.match(description.left(1200)).captured(1);
+}
+
+struct ClipMatch {
+	QString id;
+	int confidence = -1;
+	int delta = std::numeric_limits<int>::max();
+	bool hasVideoMetadata = true;
+};
+
+[[nodiscard]] std::vector<ClipMatch> RankYouTubeClips(const Track &track, const QByteArray &output) {
+	const auto title = ClipWords(track.title);
+	if (title.isEmpty()) return {};
+	auto artists = TrackArtistNames(track);
+	for (auto &artist : artists) artist = ClipWords(std::move(artist));
+	if (artists.empty() || artists.front().isEmpty()) return {};
+	static const auto video = QRegularExpression(
+		u"(?:^| )(music video|official video|video clip|clip|клип|клипа|видеоклип|видеоклипа)(?: |$)"_q);
+	static const auto official = QRegularExpression(
+		u"(?:^| )(official (music )?video|официальный (видео)?клип)(?: |$)"_q);
+	auto candidates = std::vector<ClipMatch>();
+	auto referenced = QSet<QString>();
+	// yt-dlp returns one JSON object per search expression.
+	for (const auto &line : output.split('\n')) {
+		const auto entries = QJsonDocument::fromJson(line).object().value("entries").toArray();
+		for (const auto &entry : entries) {
+			const auto row = entry.toObject();
+			const auto id = row.value("id").toString();
+			if (!ValidVideoId(id)) continue;
+			const auto name = ClipWords(row.value("title").toString());
+			if (!ContainsClipWords(name, title)) continue;
+			auto channel = ClipWords(row.value("channel").toString());
+			if (channel.isEmpty()) channel = ClipWords(row.value("uploader").toString());
+			if (channel.endsWith(u" topic"_q)
+				|| row.value("description").toString().startsWith(
+					u"Provided to YouTube by "_q, Qt::CaseInsensitive)) {
+				continue;
+			}
+			auto qualifiers = u' ' + name + u' ';
+			qualifiers.replace(u' ' + title + u' ', u" "_q);
+			if (AlternateClipTitle(name, title)) continue;
+			const auto titleHasVideo = video.match(qualifiers).hasMatch();
+			const auto descriptionHasOfficial = official.match(ClipWords(
+				row.value("description").toString().section(u'\n', 0, 0))).hasMatch();
+			const auto labeled = titleHasVideo || descriptionHasOfficial;
+			const auto allCredited = std::ranges::all_of(artists, [&](const QString &credit) {
+				return ContainsClipWords(name, credit) || ContainsClipWords(channel, credit);
+			});
+			if (!allCredited) continue;
+			const auto knownLength = track.durationMs > 0;
+			const auto seconds = row.value("duration").toInt();
+			const auto delta = (knownLength && seconds > 0)
+				? std::abs(seconds - track.durationMs / 1000)
+				: std::numeric_limits<int>::max();
+			const auto artistChannel = artists.contains(channel);
+			if (artistChannel && row.value("channel_is_verified").toBool()) {
+				const auto linked = CreditedClipLink(row.value("description").toString());
+				if (ValidVideoId(linked) && linked != id) referenced.insert(linked);
+			}
+			// Narrative intros are common on the actual artist’s video.
+			const auto tolerance = (labeled && artistChannel)
+				? std::clamp(track.durationMs / 7000, 35, 60)
+				: 35;
+			if (knownLength && delta > tolerance) continue;
+			// A bare title is only a candidate from the artist’s own
+			// channel and near the audio length. It still needs motion.
+			if (!labeled && (!artistChannel || delta > 8)) continue;
+			if (!titleHasVideo && descriptionHasOfficial && !artistChannel) continue;
+			const auto confidence = (artistChannel ? 3 : 0)
+				+ (official.match(qualifiers).hasMatch() ? 2 : labeled ? 1 : 0);
+			candidates.push_back({ id, confidence, delta, labeled });
+		}
+	}
+	for (auto &candidate : candidates) {
+		if (referenced.contains(candidate.id)) candidate.confidence += 4;
+	}
+	std::stable_sort(candidates.begin(), candidates.end(),
+		[](const ClipMatch &a, const ClipMatch &b) {
+			return (a.confidence != b.confidence)
+				? (a.confidence > b.confidence)
+				: (a.delta < b.delta);
+		});
+	auto seen = QSet<QString>();
+	std::erase_if(candidates, [&](const ClipMatch &item) {
+		if (seen.contains(item.id)) return true;
+		seen.insert(item.id);
+		return false;
+	});
+	return candidates;
+}
+
+// Try the three best candidates concurrently. A missing preview
+// is not evidence that the video is a static cover.
+void ChooseMovingClip(
+		std::shared_ptr<const std::vector<ClipMatch>> candidates,
+		Fn<void(QString)> done,
+		Fn<void(const QString&, Fn<void(ClipFrames)>)> check = CheckClipFrames) {
+	const auto count = std::min(int(candidates->size()), 3);
+	if (!count) {
+		done({});
+		return;
+	}
+	struct Selection {
+		std::array<std::optional<ClipFrames>, 3> results;
+		int pending = 0;
+		bool finished = false;
+	};
+	const auto selection = std::make_shared<Selection>();
+	selection->pending = count;
+	const auto finish = [=](QString id) {
+		if (!std::exchange(selection->finished, true)) done(std::move(id));
+	};
+	for (auto i = 0; i != count && !selection->finished; ++i) {
+		check((*candidates)[i].id, [=](ClipFrames verdict) {
+			if (selection->finished) return;
+			selection->results[i] = verdict;
+			--selection->pending;
+			// A later answer cannot overtake a better verified candidate.
+			for (auto j = 0; j != count && selection->results[j]; ++j) {
+				if (selection->results[j] == ClipFrames::Moving) {
+					finish((*candidates)[j].id);
+					return;
+				}
+			}
+			if (selection->pending) return;
+			for (auto j = 0; j != count; ++j) {
+				if (selection->results[j] == ClipFrames::Unknown
+					&& (*candidates)[j].hasVideoMetadata) {
+					finish((*candidates)[j].id);
+					return;
+				}
+			}
+			finish({});
+		});
+	}
+}
+
+[[nodiscard]] QStringList YouTubeClipSearchArguments(const Track &track) {
+	const auto query = (track.artist + u' ' + track.title).simplified();
+	static const auto cyrillic = QRegularExpression(u"[\\x{0400}-\\x{052F}]"_q);
+	const auto russian = cyrillic.match(query).hasMatch();
+	auto result = QStringList{
+		u"--ignore-config"_q, u"--no-plugin-dirs"_q, u"--flat-playlist"_q,
+		u"--dump-single-json"_q, u"--ignore-errors"_q, u"--socket-timeout"_q,
+		u"5"_q, u"--retries"_q, u"0"_q,
+	};
+	if (russian) {
+		result.push_back(u"--extractor-args"_q);
+		result.push_back(u"youtube:lang=ru"_q);
+	}
+	result.push_back(u"ytsearch8:"_q + query + u" music video"_q);
+	result.push_back(u"ytsearch12:"_q + query);
+	if (TrackArtistNames(track).size() >= 3) {
+		result.push_back(u"ytsearch8:"_q + track.title.simplified() + u" music video"_q);
+	} else if (russian) {
+		result.push_back(u"ytsearch8:"_q + query + u" клип"_q);
+	}
+	return result;
+}
+
+void SearchYouTubeVideo(
+		const Track &track,
+		Fn<void(QString)> done,
+		const QString &skipped = {}) {
+	const auto tool = FindTool(u"yt-dlp"_q);
+	if (tool.isEmpty()) {
+		done({});
+		return;
+	}
+	auto flags = YouTubeClipSearchArguments(track);
+	auto queries = QStringList();
+	while (!flags.empty() && flags.back().startsWith(u"ytsearch"_q)) {
+		queries.push_front(flags.takeLast());
+	}
+	if (queries.empty()) {
+		done({});
+		return;
+	}
+	struct Search {
+		std::vector<QByteArray> output;
+		int pending = 0;
+	};
+	const auto state = std::make_shared<Search>();
+	state->pending = queries.size();
+	state->output.resize(queries.size());
+	for (auto i = 0; i != queries.size(); ++i) {
+		const auto process = new QProcess(QCoreApplication::instance());
+		process->setStandardErrorFile(QProcess::nullDevice());
+		const auto completed = std::make_shared<bool>(false);
+		const auto finish = [=] {
+			if (std::exchange(*completed, true)) return;
+			state->output[i] = process->readAllStandardOutput();
+			process->deleteLater();
+			if (--state->pending) return;
+			auto output = QByteArray();
+			for (const auto &page : state->output) {
+				output += page;
+				if (!output.endsWith('\n')) output += '\n';
+			}
+			auto candidates = RankYouTubeClips(track, output);
+			std::erase_if(candidates, [&](const ClipMatch &match) { return match.id == skipped; });
+			ChooseMovingClip(std::make_shared<const std::vector<ClipMatch>>(
+				std::move(candidates)), done);
+		};
+		QObject::connect(process, &QProcess::errorOccurred, process, [=](QProcess::ProcessError error) {
+			if (error == QProcess::FailedToStart) finish();
+		});
+		QObject::connect(process, &QProcess::finished, process, finish);
+		QTimer::singleShot(kClipSearchBudgetMs, process, [=] {
+			if (process->state() != QProcess::NotRunning) {
+				process->kill();
+			}
+		});
+		process->start(tool, flags + QStringList{ queries[i] }, QIODevice::ReadOnly);
+	}
+}
+
+} // namespace
+
+void FindYouTubeMusicVideo(const Track &track, Fn<void(QString)> done) {
+	const auto title = MatchText(track.title);
+	const auto artist = MatchText(track.artist);
+	if (title.isEmpty() || artist.isEmpty()) {
+		done({});
+		return;
+	}
+	// Preserve the known match for the existing track and all downloaded
+	// clips from the original index. Neither path requires any network I/O.
+	if ((title == u"династия"_q || title == u"dynasty"_q || title == u"dinastiya"_q)
+		&& (artist.contains(u"villian"_q) || artist.contains(u"viilian"_q))
+		&& artist.contains(u"madk1d"_q)) {
+		done(u"J7NFL-eOxiQ"_q);
+		return;
+	}
+	// The catalog credits are in Russian; the official upload uses English aliases.
+	if ((title == u"malo20"_q || title == u"мало20"_q)
+		&& artist.contains(u"madk1d"_q)
+		&& (artist.contains(u"егоркрид"_q) || artist.contains(u"egorkrid"_q))) {
+		done(u"tP3h0iP8OY8"_q);
+		return;
+	}
+	const auto hash = QCryptographicHash::hash(
+		(title + u':' + artist).toUtf8(), QCryptographicHash::Sha256);
+	const auto key = QString::fromLatin1(hash.toHex());
+	const auto dir = VideoCacheDir();
+	const auto indexFile = dir + u"/matches.ini"_q;
+	for (const auto &file : { indexFile, dir + u"/matches-v2.ini"_q }) {
+		const auto known = QSettings(file, QSettings::IniFormat).value(key).toString();
+		if (ValidVideoId(known) && (QFileInfo::exists(dir + u'/' + known + u".mp4"_q)
+			|| !QDir(dir).entryList(
+				{ known + u"-*.mp4"_q }, QDir::Files | QDir::NoSymLinks).isEmpty())) {
+			done(known);
+			return;
+		}
+	}
+	const auto finish = [=](QString id) {
+		if (ValidVideoId(id)) {
+			QSettings(indexFile, QSettings::IniFormat).setValue(key, id);
+		}
+		done(std::move(id));
+	};
+	SearchTrack(track, true, [=](QString id) {
+		if (id.isEmpty()) {
+			SearchYouTubeVideo(track, finish);
+			return;
+		}
+		CheckClipFrames(id, [=](ClipFrames frames) {
+			if (frames != ClipFrames::Still) {
+				finish(id);
+			} else {
+				SearchYouTubeVideo(track, finish, id);
+			}
+		});
+	});
+}
+
+Fn<void()> DownloadYouTubeMusicVideo(
+		const QString &videoId,
+		int maxHeight,
+		Fn<void(YouTubeMusicVideo)> done) {
+	if (!ValidVideoId(videoId)) {
+		done({});
+		return {};
+	}
+	ExpireVideoCache();
+	maxHeight = std::clamp(maxHeight, 1, kYouTubeMusicVideoMaxHeight);
+	const auto cachedPath = VideoCacheFile(videoId, maxHeight);
+	if (const auto cached = UseCachedVideo(cachedPath)) {
+		done(cached);
+		return {};
+	}
+	auto &downloads = ClipDownloads();
+	if (const auto i = downloads.find(cachedPath); i != downloads.end()) {
+		return AddClipWaiter(cachedPath, i->second, std::move(done));
+	}
+	const auto tool = FindTool(u"yt-dlp"_q);
+	if (tool.isEmpty() || !QDir().mkpath(VideoCacheDir())) {
+		done({});
+		return {};
+	}
+	const auto ffmpeg = FindTool(u"ffmpeg"_q);
+	const auto temp = std::make_shared<QTemporaryDir>(VideoCacheDir() + u"/.clip-XXXXXX"_q);
+	if (!temp->isValid()) {
+		done({});
+		return {};
+	}
+	const auto path = temp->filePath(u"clip.mp4"_q);
+	const auto process = new QProcess(QCoreApplication::instance());
+	const auto request = std::make_shared<ClipDownloadRequest>();
+	request->process = process;
+	auto cancel = AddClipWaiter(cachedPath, request, std::move(done));
+	downloads.emplace(cachedPath, request);
+	process->setStandardOutputFile(QProcess::nullDevice());
+	process->setStandardErrorFile(QProcess::nullDevice());
+	QObject::connect(process, &QProcess::errorOccurred, process, [=](QProcess::ProcessError error) {
+		if (error == QProcess::FailedToStart) {
+			process->deleteLater();
+			FinishClipDownload(cachedPath, request, {});
+		}
+	});
+	QObject::connect(process, &QProcess::finished, process, [=](int code, QProcess::ExitStatus status) {
+		process->deleteLater();
+		if (!HasClipWaiters(*request) || status != QProcess::NormalExit || code != 0) {
+			FinishClipDownload(cachedPath, request, {});
+			return;
+		}
+		const auto size = QFileInfo(path).size();
+		if (size <= 0 || size > kVideoLimit) {
+			FinishClipDownload(cachedPath, request, {});
+			return;
+		}
+		if (QFile::rename(path, cachedPath)) {
+			FinishClipDownload(cachedPath, request, UseCachedVideo(cachedPath));
+			return;
+		}
+		if (const auto cached = UseCachedVideo(cachedPath)) {
+			FinishClipDownload(cachedPath, request, cached);
+			return;
+		}
+		// Keep a usable temporary copy if the cache cannot be updated.
+		const auto file = std::shared_ptr<const QString>(new QString(path), [temp](const QString *value) {
+			delete value;
+		});
+		FinishClipDownload(cachedPath, request, file);
+	});
+	QTimer::singleShot(180000, process, [=] { process->kill(); });
+	const auto filters = u"[ext=mp4][height<="_q + QString::number(maxHeight) + u']';
+	const auto progressive = u'b' + filters;
+	const auto format = ffmpeg.isEmpty()
+		? progressive
+		: u"bv*"_q + filters + u"+ba[ext=m4a]/"_q + progressive;
+	auto arguments = DownloadArguments(videoId, format, path, ffmpeg, kVideoLimit);
+	arguments.removeLast();
+	arguments << u"--format-sort-force"_q << u"--format-sort"_q << u"height,vcodec:h264"_q
+		<< (u"https://www.youtube.com/watch?v="_q + videoId);
+	process->start(tool, arguments, QIODevice::ReadOnly);
+	return cancel;
 }
 
 } // namespace Mokagram::Music

@@ -4,6 +4,8 @@
 #pragma once
 
 #include "mokagram/music/mokagram_lyrics.h"
+#include "mokagram/music/mokagram_player_text.h"
+#include "mokagram/music/rust_karaoke_view.h"
 #include "ui/effects/animations.h"
 #include "ui/rp_widget.h"
 
@@ -34,10 +36,9 @@ class CoverBackground final {
 public:
 	void refresh(Fn<void()> repaint, bool visible);
 	void paint(QPainter &p, QRect area, QRect canvas) const;
-
-private:
 	[[nodiscard]] QImage frame() const;
 
+private:
 	QImage _from;
 	QImage _to;
 	Ui::Animations::Simple _animation;
@@ -59,6 +60,7 @@ public:
 	void setCommentsTrack(const QString &id);
 	void followPlayback();
 	void setPosition(qint64 ms, bool playing, double speed);
+	[[nodiscard]] qint64 karaokePosition() const;
 
 	[[nodiscard]] rpl::producer<qint64> lineClicked() const;
 
@@ -84,6 +86,8 @@ private:
 
 	[[nodiscard]] qint64 livePosition() const;
 	void tick();
+	void tickFullscreen(qint64 now, double elapsed);
+	void updateTick(bool changed, bool fillChanged, bool needLayout);
 	[[nodiscard]] double lineProgress(int index, qint64 at) const;
 	[[nodiscard]] double anchorY() const;
 	[[nodiscard]] int textWidth() const;
@@ -124,7 +128,7 @@ private:
 	rpl::event_stream<qint64> _lineClicked;
 	const not_null<TimedComments*> _comments;
 	Lyrics _lyrics;
-	std::vector<int> _timedLines;
+	std::vector<RustKaraokeView::TimedLine> _timedLines;
 	QString _status;
 	QTimer _timer;
 	QElapsedTimer _clock;
@@ -132,6 +136,7 @@ private:
 	std::vector<double> _lineTops;
 	std::vector<LineLayout> _layouts;
 	QCache<const QTextLayout*, LineRaster> _lineRasters{ 4 * 1024 * 1024 };
+	QCache<std::pair<const QTextLayout*, int>, PlayerText::GlyphMask> _glyphMasks{ 8 * 1024 * 1024 };
 	qreal _lineRasterRatio = 0.;
 	int _subtitleMode = 0;
 	QString _timingTrack;
@@ -139,7 +144,8 @@ private:
 	CoverBackground _backdrop;
 	Fn<void(QPainter&, QRect)> _background;
 	std::vector<float> _weights;
-	std::vector<int> _fadingWeights;
+	std::vector<std::int32_t> _fadingWeights;
+	std::size_t _fadingCount = 0;
 	double _fill = 0.;
 	qint64 _position = 0;
 	qint64 _positionAt = 0;

@@ -7,6 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/profile/info_profile_top_bar.h"
 
+#include "mokagram/avatar/mokagram_avatar_shape.h"
+
+#include "api/api_news_feed.h"
 #include "api/api_peer_colors.h"
 #include "api/api_peer_photo.h"
 #include "api/api_statistics.h"
@@ -51,7 +54,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_user.h"
 #include "mainwindow.h"
 #include "ui/unread_badge.h"
-#include "data/stickers/data_custom_emoji.h"
 #include "editor/photo_editor_common.h"
 #include "editor/photo_editor_layer_widget.h"
 #include "history/history.h"
@@ -65,18 +67,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/profile/info_profile_top_bar_action_button.h"
 #include "info/profile/info_profile_values.h"
 #include "info/userpic/info_userpic_emoji_builder_common.h"
-#include "info/userpic/info_userpic_emoji_builder_common.h"
 #include "info/userpic/info_userpic_emoji_builder_menu_item.h"
 #include "info/info_memento.h"
 #include "lang/lang_keys.h"
 #include "lottie/lottie_animation.h"
 #include "lottie/lottie_multi_player.h"
 #include "main/main_session.h"
-#include "mainwindow.h"
 #include "media/stories/media_stories_post.h"
 #include "menu/menu_mute.h"
 #include "mokagram/appearance/mokagram_appearance.h"
-#include "mokagram/avatar/mokagram_avatar_shape.h"
 #include "mokagram/settings/mokagram_settings.h"
 #include "mokagram/lang/mokagram_lang.h"
 #include "mokagram/misc/mokagram_misc.h"
@@ -85,7 +84,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mokagram/ui/mokagram_box_parts.h"
 #include "settings/settings_credits_graphics.h"
 #include "settings/sections/settings_premium.h"
-#include "settings/settings_credits_graphics.h"
 #include "storage/storage_media_prepare.h"
 #include "ui/boxes/peer_qr_box.h"
 #include "ui/boxes/show_or_premium_box.h"
@@ -94,6 +92,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/controls/userpic_button.h"
 #include "ui/effects/animated_string.h"
 #include "ui/effects/animations.h"
+#include "ui/power_saving.h"
 #include "ui/effects/numbers_animation.h"
 #include "ui/effects/outline_segments.h"
 #include "ui/effects/round_checkbox.h"
@@ -101,7 +100,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/layers/generic_box.h"
 #include "ui/peer/video_userpic_player.h"
 #include "ui/rect.h"
-#include "ui/effects/numbers_animation.h"
 #include "ui/text/text_custom_emoji.h"
 #include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
@@ -122,9 +120,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/color_contrast.h"
 #include "ui/empty_userpic.h"
 #include "ui/painter.h"
-#include "ui/rect.h"
-#include "ui/top_background_gradient.h"
-#include "ui/ui_utility.h"
 #include "window/themes/window_theme.h"
 #include "window/window_peer_menu.h"
 #include "window/window_session_controller.h"
@@ -144,7 +139,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Info::Profile {
 
-constexpr auto kHeaderInset = 0;
 namespace {
 
 // Mokagram: the profile badge uses the anchored tooltip from swrm.
@@ -652,6 +646,14 @@ TopBar::TopBar(
 }())
 , _backToggles(std::move(descriptor.backToggles)) {
 	setObjectName(u"profileTopBar"_q);
+	// Mokagram: one light sweep per opening, no idle animation loop.
+	shownValue() | rpl::on_next([=](bool shown) {
+		_schemeEntrance.stop();
+		if (shown && !anim::Disabled() && !PowerSaving::On(PowerSaving::kAnimations)
+			&& (_hasGradientBg || _solidBg)) {
+			_schemeEntrance.start([=] { update(); }, 0., 1., crl::time(1600), anim::sineInOut);
+		}
+	}, lifetime());
 	if (_source == Source::Preview) {
 		_localCollectible = _peer->emojiStatusId().collectible;
 	}
@@ -802,10 +804,16 @@ TopBar::TopBar(
 			update();
 		}, lifetime());
 	} else if (_hasActions) {
-		_peer->session().changes().peerFlagsValue(
-			_peer,
-			Data::PeerUpdate::Flag::FullInfo
-				| Data::PeerUpdate::Flag::ChannelAmIn
+		rpl::merge(
+			_peer->session().changes().peerFlagsValue(
+				_peer,
+				Data::PeerUpdate::Flag::FullInfo
+					| Data::PeerUpdate::Flag::ChannelAmIn
+			) | rpl::to_empty,
+			Api::NewsAvailableValue(&_peer->session())
+				| rpl::skip(1)
+				| rpl::filter([=] { return _peer->isBroadcast(); })
+				| rpl::to_empty
 		) | rpl::on_next([=] {
 			setupActions(controller);
 		}, lifetime());
@@ -1262,8 +1270,7 @@ void TopBar::setupStoryDrop(
 	const auto peer = _peer;
 	const auto accepts = [=](not_null<const QMimeData*> data) {
 		return !button->isDisabled()
-			&& Storage::IsAcceptableStoryDragState(
-				Storage::ComputeMimeDataState(data));
+			&& ::Media::Stories::CanDropStoryMedia(peer, data);
 	};
 	button->setAcceptDrops(true);
 	base::install_event_filter(button, [=](not_null<QEvent*> e) {
@@ -1309,7 +1316,8 @@ void TopBar::openBoostsSectionForStory(
 	if (_boostsStatus) {
 		_storyBoostsLoading = false;
 		controller->showSection(
-			Info::Boosts::MakeForStory(peer, *_boostsStatus));
+			Info::Boosts::Make(peer, *_boostsStatus),
+			Window::SectionShow().withStoryBoostsRequired());
 		return;
 	}
 	_boostsApi->request(
@@ -1317,7 +1325,8 @@ void TopBar::openBoostsSectionForStory(
 		[=](const QString &) {
 			_storyBoostsLoading = false;
 			controller->showSection(
-				Info::Boosts::MakeForStory(peer));
+				Info::Boosts::Make(peer),
+				Window::SectionShow().withStoryBoostsRequired());
 		},
 		[=] {
 			auto status = _boostsApi->boostStatus();
@@ -1326,11 +1335,11 @@ void TopBar::openBoostsSectionForStory(
 				_boostsStatus = std::move(status);
 			}
 			_storyBoostsLoading = false;
-			controller->showSection(complete
-				? Info::Boosts::MakeForStory(
-					peer,
-					*_boostsStatus)
-				: Info::Boosts::MakeForStory(peer));
+			controller->showSection(
+				complete
+					? Info::Boosts::Make(peer, *_boostsStatus)
+					: Info::Boosts::Make(peer),
+				Window::SectionShow().withStoryBoostsRequired());
 		},
 		lifetime());
 }
@@ -1458,16 +1467,24 @@ void TopBar::setupActions(not_null<Window::SessionController*> controller) {
 		buttons.push_back(message);
 		_actions->add(message);
 	}
-	const auto canJoin = (!sublist && !topic && channel && !channel->amIn());
+	const auto notInChats = !sublist && !topic && channel && !channel->amIn();
+	const auto news = notInChats && Api::UsesNewsSubscription(channel);
+	const auto canJoin = notInChats && !(news && channel->inNews());
 	if (canJoin) {
+		const auto text = news
+			? tr::lng_profile_action_short_add_to_news(tr::now)
+			: tr::lng_profile_action_short_join(tr::now);
 		const auto join = Ui::CreateChild<TopBarActionButton>(
 			this,
-			tr::lng_profile_action_short_join(tr::now),
+			text,
 			st::infoProfileTopBarActionJoin);
 		join->setClickedCallback([=] {
-			channel->session().api().joinChannel(channel);
+			using Mode = ApiWrap::JoinChannelMode;
+			channel->session().api().joinChannel(
+				channel,
+				news ? Mode::News : Mode::Chats);
 		});
-		join->setAccessibleName(tr::lng_profile_action_short_join(tr::now));
+		join->setAccessibleName(text);
 		buttons.push_back(join);
 		_actions->add(join);
 	} else if (const auto channel = peer->monoforumBroadcast()) {
@@ -1737,7 +1754,7 @@ void TopBar::setupActions(not_null<Window::SessionController*> controller) {
 		return;
 	}
 	if (!topic
-		&& canJoin
+		&& notInChats
 		&& ((chat && !chat->amCreator() && !chat->hasAdminRights())
 			|| (channel
 				&& !channel->amCreator()
@@ -1757,7 +1774,7 @@ void TopBar::setupActions(not_null<Window::SessionController*> controller) {
 	if (chechMax()) {
 		return;
 	}
-	if (!canJoin && !topic && !sublist && (chat || channel)) {
+	if (!notInChats && !topic && !sublist && (chat || channel)) {
 		const auto leaveButton = Ui::CreateChild<TopBarActionButton>(
 			this,
 			tr::lng_profile_action_short_leave(tr::now),
@@ -2413,13 +2430,10 @@ auto TopBar::effectiveCollectible() const
 }
 
 bool TopBar::clipTouchesRoundedCorners(const QRect &clip) const {
-	const auto material = Mokagram::Appearance::UseMaterial3();
-	if (!_roundEdges || (material && _wrap.current() == Wrap::Side)) {
+	if (!_roundEdges || Mokagram::Appearance::UseMaterial3()) {
 		return false;
 	}
-	// Mokagram: радиус шапки 32, иначе при частичной перерисовке (наведение,
-	// ripple) участок углов рисуется квадратным и торчит «уголком».
-	const auto radius = material ? 32 : st::boxRadius;
+	const auto radius = st::boxRadius;
 	return (clip.top() < radius)
 		&& ((clip.left() < radius) || (clip.right() >= width() - radius));
 }
@@ -2428,33 +2442,19 @@ void TopBar::paintEdges(
 		QPainter &p,
 		const QRect &clip,
 		const QBrush &brush) const {
-	if (!Mokagram::Appearance::UseMaterial3()) {
-		if (clipTouchesRoundedCorners(clip)) {
-			const auto radius = st::boxRadius;
-			auto hq = PainterHighQualityEnabler(p);
-			p.setPen(Qt::NoPen);
-			p.setBrush(brush);
-			p.drawRoundedRect(
-				rect() + QMargins(0, 0, 0, radius + 1),
-				radius,
-				radius);
-		} else {
-			p.fillRect(rect().intersected(clip), brush);
-		}
-		return;
+	if (clipTouchesRoundedCorners(clip)) {
+		const auto radius = st::boxRadius;
+		auto hq = PainterHighQualityEnabler(p);
+		p.setPen(Qt::NoPen);
+		p.setBrush(brush);
+		p.drawRoundedRect(
+			rect() + QMargins(0, 0, 0, radius + 1),
+			radius,
+			radius);
+	} else {
+		// The modern profile has one clip for the whole header in paintEvent.
+		p.fillRect(rect().intersected(clip), brush);
 	}
-	// Mokagram: боковая панель примыкает к краям окна без верхних скруглений.
-	const auto kRadius = (_wrap.current() == Wrap::Side)
-		? 0
-		: style::ConvertScale(32);
-	auto hq = PainterHighQualityEnabler(p);
-	p.setPen(Qt::NoPen);
-	p.setBrush(brush);
-	p.drawRoundedRect(
-		rect().marginsRemoved(QMargins(kHeaderInset, kHeaderInset, kHeaderInset, 0))
-			+ QMargins{ 0, 0, 0, kRadius + 1 },
-		kRadius,
-		kRadius);
 }
 
 void TopBar::paintEdges(QPainter &p, const QRect &clip) const {
@@ -3493,14 +3493,10 @@ void TopBar::paintEvent(QPaintEvent *e) {
 			- _cachedGradient.height() / style::DevicePixelRatio())
 				/ 2;
 		if (clipTouchesRoundedCorners(clipBounds)) {
-			// Mokagram: радиус 32.
-			const auto material = Mokagram::Appearance::UseMaterial3();
-			const auto radius = material ? 32 : st::boxRadius;
+			const auto radius = st::boxRadius;
 			auto clipPath = QPainterPath();
-			const auto bounds = material
-				? rect()
-				: (rect() + QMargins(0, 0, 0, radius + 1));
-			clipPath.addRoundedRect(bounds, radius, radius);
+			clipPath.addRoundedRect(
+				rect() + QMargins(0, 0, 0, radius + 1), radius, radius);
 			auto hq = PainterHighQualityEnabler(p);
 			p.setPen(Qt::NoPen);
 			p.setClipPath(clipPath);
@@ -3511,6 +3507,16 @@ void TopBar::paintEvent(QPaintEvent *e) {
 	}
 	if (_patternEmoji && _patternEmoji->ready()) {
 		paintAnimatedPattern(p, clipBounds, geometry);
+	}
+
+	// Mokagram: retain the theme hue and keep the lower action row clear.
+	if (_schemeEntrance.animating() && !PowerSaving::On(PowerSaving::kAnimations)) {
+		const auto phase = _schemeEntrance.value(1.);
+		const auto center = QPointF(width() * (1.6 * phase - .3), height() * .18);
+		auto glow = QRadialGradient(center, std::max(1., width() * .65));
+		glow.setColorAt(0., QColor(255, 255, 255, qRound(140. * phase * (1. - phase))));
+		glow.setColorAt(1., QColor(255, 255, 255, 0));
+		p.fillRect(clipBounds, glow);
 	}
 
 	if (clipBounds.bottom() >= geometry.top()
@@ -3527,6 +3533,8 @@ void TopBar::paintEvent(QPaintEvent *e) {
 		}
 		paintStoryOutline(p, geometry);
 	}
+	// Mokagram: the profile renders its own avatar cache.
+	Mokagram::Avatar::PaintDecoration(p, _peer, geometry, true);
 
 	paintTabSubtitle(p);
 }

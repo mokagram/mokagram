@@ -170,6 +170,48 @@ template <typename T>
 	});
 }
 
+// Mokagram: the server does not supply URL entities for our local links.
+void AddMokaLinks(TextWithEntities &text) {
+	if (!text.text.contains(u"moka://"_q, Qt::CaseInsensitive)) {
+		return;
+	}
+	static const auto pattern = QRegularExpression(
+		uR"moka((?:^|(?<=[\s([{"'«]))moka://[a-z][a-z0-9-]*(?:\?[a-z0-9_]+(?:[.-][a-z0-9_]+)*)?(?=[.,!;:]*(?:$|[\s)\]}"'»])))moka"_q,
+		QRegularExpression::CaseInsensitiveOption
+			| QRegularExpression::UseUnicodePropertiesOption);
+	auto matches = pattern.globalMatch(text.text);
+	while (matches.hasNext()) {
+		const auto match = matches.next();
+		const auto start = int(match.capturedStart());
+		const auto length = int(match.capturedLength());
+		const auto end = start + length;
+		// Mokagram: Telegram may mark the artist ID as a phone number.
+		const auto prefix = u"moka://artist?"_q;
+		auto number = text.entities.end();
+		auto blocked = false;
+		for (auto i = text.entities.begin(); i != text.entities.end(); ++i) {
+			if (i->offset() >= end || i->offset() + i->length() <= start) continue;
+			if ((i->type() == EntityType::Phone || i->type() == EntityType::BankCard)
+				&& i->offset() == start + prefix.size()
+				&& i->offset() + i->length() == end
+				&& match.capturedView().startsWith(prefix, Qt::CaseInsensitive)) {
+				number = i;
+			} else {
+				blocked = true;
+				break;
+			}
+		}
+		if (blocked) continue;
+		if (number != text.entities.end()) {
+			*number = EntityInText(EntityType::Url, start, length);
+			continue;
+		}
+		const auto position = ranges::lower_bound(
+			text.entities, start, ranges::less{}, &EntityInText::offset);
+		text.entities.insert(position, { EntityType::Url, start, length });
+	}
+}
+
 [[nodiscard]] TextWithEntities SpoilerLoginCode(
 		TextWithEntities text,
 		int minLength = 4) {
@@ -404,7 +446,7 @@ std::unique_ptr<Data::Media> HistoryItem::CreateMedia(
 			qs(media.vfirst_name()),
 			qs(media.vlast_name()),
 			qs(media.vphone_number()),
-			Data::SharedContact::ParseVcard(qs(media.vvcard())));
+			qs(media.vvcard()));
 	}, [&](const MTPDmessageMediaGeo &media) -> Result {
 		const auto point = Data::LocationPoint::FromMTP(media.vgeo());
 		if (!point) {
@@ -2456,6 +2498,10 @@ void HistoryItem::clearMainView() {
 void HistoryItem::applyEdition(HistoryMessageEdition &&edition) {
 	if (_isServiceMessage) {
 		return;
+	} else if (isTtlCoveredMedia()
+		&& edition.mtpReactions
+		&& !edition.useSameReactions) {
+		return;
 	}
 	Mokagram::History::ForgetFilterResult(this);
 	history()->session().ephemeralMessages().revertAnchored(this);
@@ -3137,15 +3183,9 @@ void HistoryItem::clearMediaAsExpired() {
 		return;
 	}
 	unarmMediaDestroy();
-	auto &owner = _history->owner();
 	const auto wasServiceMessage = _isServiceMessage;
 	if (const auto document = media->document()) {
-		document->cancel();
-		if (const auto active = document->activeMediaView()) {
-			active->setBytes(QByteArray());
-		}
-		owner.cache().remove(document->cacheKey());
-		owner.cache().remove(document->goodThumbnailCacheKey());
+		document->clearLocalCache();
 
 		applyEditionToHistoryCleared();
 		_isServiceMessage = wasServiceMessage;
@@ -4258,6 +4298,7 @@ TextWithEntities HistoryItem::translatedTextWithLocalEntities() const {
 		return {};
 	}
 	auto result = withLocalEntities(translatedText());
+	AddMokaLinks(result);
 
 	if (hideLinks()) {
 		const auto isUrl = [](const EntityInText &entity) {
@@ -4556,6 +4597,15 @@ void HistoryItem::retainAfterServerDeletion() {
 }
 
 void HistoryItem::applyTTL(TimeId destroyAt) {
+	if (destroyAt && isTtlCoveredMedia()) {
+		const auto selfdestruct = Get<HistoryServiceSelfDestruct>();
+		const auto armed = selfdestruct
+			? std::get_if<TimeId>(&selfdestruct->destructAt)
+			: nullptr;
+		if (armed && *armed > 0) {
+			return;
+		}
+	}
 	const auto previousDestroyAt = std::exchange(_ttlDestroyAt, destroyAt);
 	if (previousDestroyAt) {
 		_history->owner().unregisterMessageTTL(previousDestroyAt, this);
@@ -5084,7 +5134,10 @@ const HiddenSenderInfo *HistoryItem::savedFromHiddenSenderInfo() const {
 TextWithEntities HistoryItem::notificationText(
 		NotificationTextOptions options) const {
 	auto result = [&] {
-		if (_media && !isService()) {
+		const auto unavailable = computeUnavailableReason();
+		if (!unavailable.isEmpty()) {
+			return tr::italic(unavailable);
+		} else if (_media && !isService()) {
 			return _media->notificationText();
 		}
 		const auto request = Get<HistoryServiceTonConnectRequest>();
@@ -5136,7 +5189,10 @@ ItemPreview HistoryItem::toPreview(ToPreviewOptions options) const {
 	}
 
 	auto result = [&]() -> ItemPreview {
-		if (_media) {
+		const auto unavailable = computeUnavailableReason();
+		if (!unavailable.isEmpty()) {
+			return { .text = tr::italic(unavailable) };
+		} else if (_media) {
 			return _media->toPreview(options);
 		} else if (!emptyText()) {
 			return {
@@ -8693,9 +8749,12 @@ PreparedServiceText HistoryItem::preparePinnedText() {
 	auto result = PreparedServiceText();
 	auto pinned = Get<HistoryServicePinned>();
 	if (pinned && pinned->msg) {
+		const auto reason = pinned->msg->computeUnavailableReason();
 		const auto mediaText = [&] {
 			using TTL = HistoryServiceSelfDestruct;
-			if (const auto media = pinned->msg->media()) {
+			if (!reason.isEmpty()) {
+				return QString();
+			} else if (const auto media = pinned->msg->media()) {
 				return media->pinnedTextSubstring();
 			} else if (const auto selfdestruct = pinned->msg->Get<TTL>()) {
 				if (selfdestruct->type == TTL::Type::Photo) {
@@ -8709,7 +8768,9 @@ PreparedServiceText HistoryItem::preparePinnedText() {
 		result.links.push_back(fromLink());
 		result.links.push_back(pinned->lnk);
 		if (mediaText.isEmpty()) {
-			auto original = pinned->msg->translatedText();
+			auto original = reason.isEmpty()
+				? pinned->msg->translatedText()
+				: tr::italic(reason);
 			auto cutAt = 0;
 			auto limit = kPinnedMessageTextLimit;
 			auto size = original.text.size();

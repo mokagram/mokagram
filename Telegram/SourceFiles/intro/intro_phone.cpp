@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "intro/intro_phone.h"
 
+#include "mokagram/appearance/mokagram_appearance.h"
+
 #include "boxes/abstract_box.h"
 #include "boxes/phone_banned_box.h"
 #include "core/application.h"
@@ -23,8 +25,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/boxes/confirm_box.h"
 #include "ui/widgets/fields/special_fields.h"
 #include "ui/widgets/buttons.h"
-#include "ui/widgets/labels.h"
-#include "ui/wrap/fade_wrap.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
 
@@ -55,14 +55,39 @@ namespace {
 	return value.replace(RegExp, QString());
 }
 
-[[nodiscard]] const style::InputField &CenteredCountryCodeStyle() {
-	static const auto result = CenteredPhoneField(st::introCountryCode);
-	return result;
+// Mokagram: restore the stock background and underline for the classic form.
+[[nodiscard]] style::InputField ClassicCountryField(style::InputField field) {
+	field.textBg = st::windowBg;
+	field.textBgActive = st::windowBg;
+	field.border = style::ConvertScale(1);
+	field.borderRadius = 0;
+	return field;
 }
 
-[[nodiscard]] const style::InputField &CenteredPhoneStyle() {
-	static const auto result = CenteredPhoneField(st::introPhone);
-	return result;
+[[nodiscard]] const style::InputField &CountryFieldStyle() {
+	static const auto classic = ClassicCountryField(st::introCountry);
+	return Mokagram::Appearance::UseMaterial3() ? st::introCountry : classic;
+}
+
+[[nodiscard]] const style::InputField &CountryCodeStyle() {
+	static const auto material = CenteredPhoneField(st::introCountryCode);
+	static const auto classic = [] {
+		auto field = ClassicCountryField(st::introCountryCode);
+		field.width = style::ConvertScale(64);
+		field.textMargins = st::introCountry.textMargins;
+		return field;
+	}();
+	return Mokagram::Appearance::UseMaterial3() ? material : classic;
+}
+
+[[nodiscard]] const style::InputField &PhoneFieldStyle() {
+	static const auto material = CenteredPhoneField(st::introPhone);
+	static const auto classic = [] {
+		auto field = ClassicCountryField(st::introPhone);
+		field.textMargins.setLeft(style::ConvertScale(12));
+		return field;
+	}();
+	return Mokagram::Appearance::UseMaterial3() ? material : classic;
 }
 
 } // namespace
@@ -75,11 +100,11 @@ PhoneWidget::PhoneWidget(
 , _country(
 	this,
 	getData()->controller->uiShow(),
-	st::introCountry)
-, _code(this, CenteredCountryCodeStyle())
+	CountryFieldStyle())
+, _code(this, CountryCodeStyle())
 , _phone(
 	this,
-	CenteredPhoneStyle(),
+	PhoneFieldStyle(),
 	[](const QString &s) { return Countries::Groups(s); })
 , _checkRequestTimer([=] { checkRequest(); }) {
 	_code->setAccessibleName(tr::lng_country_code(tr::now));

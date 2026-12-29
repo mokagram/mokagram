@@ -4,6 +4,7 @@
 #include "lang/lang_keys.h"
 #include "mokagram/lang/mokagram_lang.h"
 #include "mokagram/settings/mokagram_settings.h"
+#include "settings.h"
 #include "styles/style_info.h"
 #include "styles/style_widgets.h"
 #include "ui/painter.h"
@@ -14,8 +15,13 @@
 #include "webview/webview_interface.h"
 #include "window/section_memento.h"
 #include "window/section_widget.h"
+#include "window/window_controller.h"
+#include "window/window_session_controller.h"
 
 #include <QContextMenuEvent>
+#include <QDir>
+#include <QFile>
+#include <QSaveFile>
 #include <QSvgRenderer>
 #include <QTemporaryDir>
 #include <QUrl>
@@ -132,6 +138,32 @@ constexpr auto kServices = std::array{
 	return QString::fromUtf8(Lang::Tr(service.title));
 }
 
+[[nodiscard]] Webview::StorageId TikTokStorage() {
+	const auto path = cWorkingDir() + u"tdata/moka_tiktok"_q;
+	if (!QDir().mkpath(path)) {
+		return {};
+	}
+	const auto tokenPath = path + u"/storage-id"_q;
+	auto existing = QFile(tokenPath);
+	if (existing.exists()) {
+		if (!existing.open(QIODevice::ReadOnly)) {
+			return {};
+		}
+		const auto token = existing.read(17);
+		return (token.size() == 16)
+			? Webview::StorageId{ path, token }
+			: Webview::StorageId();
+	}
+	const auto token = QByteArray::fromStdString(Webview::GenerateStorageToken());
+	auto file = QSaveFile(tokenPath);
+	if (!file.open(QIODevice::WriteOnly)
+		|| file.write(token) != token.size()
+		|| !file.commit()) {
+		return {};
+	}
+	return { path, token };
+}
+
 [[nodiscard]] bool AllowsNavigation(
 		const Service &service,
 		const QUrl &url,
@@ -244,8 +276,8 @@ private:
 	Ui::FlatLabel *_error = nullptr;
 	bool _failed = true;
 	bool _loaded = false;
-	QTemporaryDir _storage;
-	std::string _storageToken = Webview::GenerateStorageToken();
+	std::unique_ptr<QTemporaryDir> _temporaryStorage;
+	std::string _temporaryStorageToken;
 	std::unique_ptr<Webview::Window> _webview;
 };
 
@@ -260,12 +292,26 @@ Section::Section(
 , _error(Ui::CreateChild<Ui::FlatLabel>(
 	this, tr::lng_bot_webview_failed(tr::now), st::defaultFlatLabel)) {
 	_close->setAccessibleName(tr::lng_close(tr::now));
-	if (!_storage.isValid()) {
+	const auto isTikTok = (service.domain == u"tiktok.com");
+	auto storage = Webview::StorageId();
+	if (isTikTok) {
+		storage = TikTokStorage();
+	} else {
+		_temporaryStorage = std::make_unique<QTemporaryDir>();
+		if (_temporaryStorage->isValid()) {
+			_temporaryStorageToken = Webview::GenerateStorageToken();
+			storage = {
+				_temporaryStorage->path(),
+				QByteArray::fromStdString(_temporaryStorageToken),
+			};
+		}
+	}
+	if (!storage) {
 		return;
 	}
 	_webview = std::make_unique<Webview::Window>(this, Webview::WindowConfig{
 		.opaqueBg = st::windowBg->c,
-		.storageId = { _storage.path(), QByteArray::fromStdString(_storageToken) },
+		.storageId = storage,
 		.safe = true,
 	});
 	if (_webview->widget()) {
@@ -280,29 +326,40 @@ Section::Section(
 			if (!_loaded) {
 				_loaded = success;
 				_failed = !success;
-				showFinishedHook();
 			}
+			showFinishedHook();
 		});
-		if (service.domain == u"tiktok.com") {
+		if (isTikTok) {
 			_webview->init(QByteArray(kFitPage));
 		}
+		controller->window().layerShownValue() | rpl::on_next([this] {
+			showFinishedHook();
+		}, lifetime());
 		_webview->navigate(QString::fromLatin1(service.url));
 	}
 }
 
 Section::~Section() {
+	// Remove the native surface before replacing the third column with Qt UI.
+	if (_webview && _webview->valid()) {
+		_webview->setVisible(false);
+	}
 	_webview.reset();
-	Webview::ClearStorageDataByToken(_storageToken);
-	if (_storage.isValid()
-		&& Webview::DeferTemporaryStorageRemoval(_storage.path())) {
-		_storage.setAutoRemove(false);
+	if (_temporaryStorage && _temporaryStorage->isValid()) {
+		Webview::ClearStorageDataByToken(_temporaryStorageToken);
+		if (Webview::DeferTemporaryStorageRemoval(_temporaryStorage->path())) {
+			_temporaryStorage->setAutoRemove(false);
+		}
 	}
 }
 
 void Section::showFinishedHook() {
 	_error->setVisible(_failed);
 	if (const auto view = _webview ? _webview->widget() : nullptr) {
-		const auto visible = isVisible() && !_failed;
+		// A native webview can stack above Qt layers regardless of its section.
+		const auto visible = isVisible()
+			&& !_failed
+			&& !controller()->window().isLayerShown();
 		view->setVisible(visible);
 		_webview->setVisible(visible);
 	}
@@ -340,10 +397,6 @@ void Section::resizeEvent(QResizeEvent *) {
 
 class Memento final : public Window::SectionMemento {
 public:
-	bool instant() const override {
-		return true;
-	}
-
 	object_ptr<Window::SectionWidget> createWidget(
 			QWidget *parent,
 			not_null<Window::SessionController*> controller,

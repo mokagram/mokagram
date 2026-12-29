@@ -14,9 +14,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/share_box.h"
 #include "core/application.h"
 #include "core/file_utilities.h"
+#include "data/data_changes.h"
 #include "data/data_emoji_statuses.h"
 #include "data/data_file_origin.h"
 #include "data/data_peer.h"
+#include "data/data_photo.h"
 #include "data/data_photo_media.h"
 #include "data/data_session.h"
 #include "data/stickers/data_custom_emoji.h"
@@ -49,6 +51,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/layers/generic_box.h"
 #include "ui/layers/show.h"
 #include "ui/toast/toast.h"
+#include "ui/peer/video_userpic_player.h"
 #include "ui/widgets/menu/menu_item_base.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
@@ -86,6 +89,7 @@ constexpr auto kShareCutoff = crl::time(3000);
 constexpr auto kMaxEmojiPicks = 6;
 constexpr auto kProfileImageRatio = 4;
 constexpr auto kProfileEmojiRatio = 8;
+constexpr auto kProfileAssetTimeout = crl::time(6000);
 
 enum class FreeMode {
 	Fee,
@@ -185,7 +189,10 @@ struct BoxState {
 	bool rendering = false;
 	bool profileExport = false;
 	QImage profileCard;
-	Fn<bool()> profileAssetsReady;
+	Fn<QImage(bool, Fn<void(QPainter&, crl::time)>&)> profileGifCard;
+	std::unique_ptr<VideoUserpicPlayer> profileVideo;
+	rpl::lifetime profileVideoLoad;
+	Fn<bool(bool)> profileAssetsReady;
 	Fn<void()> pendingProfileRender;
 	uint32 profileRenderRequest = 0;
 };
@@ -194,14 +201,15 @@ struct ProfileTitleMarks {
 	std::unique_ptr<Text::CustomEmoji> support;
 	std::unique_ptr<Text::CustomEmoji> status;
 	std::unique_ptr<Text::CustomEmoji> statusBody;
+	std::shared_ptr<Text::CustomEmoji> animatedStatus;
 	QImage supportFrame;
 	QImage statusFrame;
 	QImage statusBodyFrame;
 };
 
 struct ProfileEmojiResolution {
-	ProfileEmojiResolution()
-	: previous(std::exchange(CustomEmoji::ShotScale(), kProfileEmojiRatio)) {
+	explicit ProfileEmojiResolution(int ratio = kProfileEmojiRatio)
+	: previous(std::exchange(CustomEmoji::ShotScale(), ratio)) {
 	}
 	~ProfileEmojiResolution() {
 		CustomEmoji::ShotScale() = previous;
@@ -213,13 +221,14 @@ void PaintProfileMark(
 		QPainter &p,
 		not_null<Text::CustomEmoji*> emoji,
 		QPoint position,
-		QColor color) {
+		QColor color,
+		crl::time now = 0) {
 	emoji->paint(p, {
 		.textColor = color,
-		.now = crl::now(),
+		.now = now ? now : crl::now(),
 		.position = position,
-		.paused = true,
-		.internal = { .forceFirstFrame = true },
+		.paused = !now,
+		.internal = { .forceFirstFrame = !now },
 	});
 }
 
@@ -266,7 +275,7 @@ void PaintProfileMark(
 		QImage::Format_ARGB32_Premultiplied);
 	image.setDevicePixelRatio(ratio);
 	image.fill(Qt::transparent);
-	auto p = Painter(&image);
+	auto p = QPainter(&image);
 	p.setPen(Qt::white);
 	name.drawElided(p, padding, padding, available);
 	p.end();
@@ -363,6 +372,38 @@ void SaveProfileLook(
 		QString::fromUtf8(QJsonDocument(looks).toJson(QJsonDocument::Compact)));
 }
 
+// Mokagram: inherit the worn gift when no separate share look is set.
+[[nodiscard]] rpl::producer<Info::Profile::QrServedTheme> ProfileExportThemeValue(
+		not_null<PeerData*> peer) {
+	using Info::Profile::QrServedTheme;
+	return rpl::combine(
+		rpl::single(QrServedTheme{
+			.swatch = { .appearance = PeerQrDefaultAppearance() },
+			.kept = true,
+		}) | rpl::then(Info::Profile::QrServedThemeValue(peer)),
+		Info::Profile::EmojiStatusIdValue(peer)
+	) | rpl::map([](QrServedTheme theme, const EmojiStatusId &status) {
+		const auto &gift = status.collectible;
+		if (theme.swatch.key == PeerQrThemeKey() && gift && *gift) {
+			theme.swatch = {
+				.key = { .type = PeerQrThemeKey::Type::Gift, .gift = gift->id },
+				.appearance = {
+					.edge = gift->edgeColor,
+					.center = gift->centerColor,
+					.gift = {
+						.id = gift->id,
+						.pattern = gift->patternDocumentId
+							? Data::SerializeCustomEmojiId(gift->patternDocumentId)
+							: QString(),
+						.patternColor = gift->patternColor,
+					},
+				},
+			};
+		}
+		return theme;
+	}) | rpl::distinct_until_changed();
+}
+
 // Mokagram: the identity card uses the player's type roles and spacing.
 [[nodiscard]] QImage ProfileExportCard(
 		not_null<PeerData*> peer,
@@ -370,7 +411,9 @@ void SaveProfileLook(
 		const QImage *photo,
 		const ProfileTitleMarks &marks,
 		QColor backdrop,
-		int width) {
+		int width,
+		bool videoOverlay = false,
+		Fn<void(QPainter&, crl::time)> *animatedStatus = nullptr) {
 	using namespace Mokagram::Music::PlayerStyle;
 	const auto inset = style::ConvertScale(kSpace24);
 	const auto gap = style::ConvertScale(kSpace16);
@@ -402,9 +445,16 @@ void SaveProfileLook(
 		QImage::Format_ARGB32_Premultiplied);
 	result.setDevicePixelRatio(ratio);
 	result.fill(Qt::transparent);
-	auto p = Painter(&result);
+	auto p = QPainter(&result);
 	auto hq = PainterHighQualityEnabler(p);
+	if (videoOverlay) {
+		p.save();
+		p.setClipRect(QRect(0, width, width, height - width));
+	}
 	Mokagram::BoxParts::PaintCard(p, QRect(0, 0, width, height));
+	if (videoOverlay) {
+		p.restore();
+	}
 	p.save();
 	auto clip = QPainterPath();
 	const auto radius = Mokagram::BoxParts::CardRadius();
@@ -426,6 +476,9 @@ void SaveProfileLook(
 			side,
 			side);
 		p.drawImage(cover, *photo, source);
+	}
+	const auto hasCover = photo || videoOverlay;
+	if (hasCover) {
 		const auto accent = backdrop.isValid() ? backdrop : st::windowBg->c;
 		auto veil = QColor::fromHslF(
 			accent.hslHueF(),
@@ -481,7 +534,7 @@ void SaveProfileLook(
 		- (statusWidth
 			? statusGap + int(std::ceil(statusInk.right() - statusCore.left()))
 			: 0));
-	const auto titleColor = photo ? QColor(Qt::white) : st::windowFg->c;
+	const auto titleColor = hasCover ? QColor(Qt::white) : st::windowFg->c;
 	const auto middle = detailsTop + kTrackTitle.lineHeight() / 2;
 	const auto paintMark = [&](Text::CustomEmoji *emoji, int x, int size) {
 		if (emoji) {
@@ -493,15 +546,25 @@ void SaveProfileLook(
 	if (marks.status) {
 		const auto inkWidth = ProfileNameInkWidth(
 			name, available, kTrackTitle.lineHeight());
-		paintMark(marks.status.get(),
-			nameX + inkWidth + statusGap - int(std::round(statusCore.left())),
-			statusWidth);
+		const auto x = nameX + inkWidth + statusGap
+			- int(std::round(statusCore.left()));
+		if (animatedStatus && marks.animatedStatus) {
+			// Mokagram: lay out the collectible once and paint it on each GIF frame.
+			const auto position = QPoint(x, middle - statusWidth / 2);
+			*animatedStatus = [emoji = marks.animatedStatus, position, titleColor](
+					QPainter &p, crl::time now) {
+				const auto resolution = ProfileEmojiResolution(kProfileImageRatio);
+				PaintProfileMark(p, emoji.get(), position, titleColor, now);
+			};
+		} else {
+			paintMark(marks.status.get(), x, statusWidth);
+		}
 	}
 	p.setPen(titleColor);
 	name.drawElided(p, nameX, middle - title->height / 2, available);
 	if (!handle.isEmpty()) {
 		p.setFont(subtitle->f);
-		p.setPen(photo ? QColor(255, 255, 255, 215) : st::windowSubTextFg->c);
+		p.setPen(hasCover ? QColor(255, 255, 255, 215) : st::windowSubTextFg->c);
 		p.drawText(QRect(inset, titleEnd + smallGap, textWidth,
 			kTrackArtist.lineHeight()), Qt::AlignVCenter | Qt::AlignLeading,
 			QFontMetrics(subtitle->f).elidedText(handle, Qt::ElideRight, textWidth));
@@ -574,9 +637,6 @@ public:
 	QAccessible::Role accessibilityRole() override;
 	QString accessibilityName() override;
 
-	bool isEnabled() const override;
-	not_null<QAction*> action() const override;
-
 	void handleKeyPress(not_null<QKeyEvent*> e) override;
 
 protected:
@@ -586,7 +646,6 @@ private:
 	QImage prepareRippleMask() const override;
 	int contentHeight() const override;
 
-	const not_null<QAction*> _dummyAction;
 	const style::Menu &_st;
 	const style::icon *_icon = nullptr;
 	const QString _text;
@@ -669,7 +728,6 @@ AboutAction::AboutAction(
 	const style::icon *icon,
 	Fn<void()> callback)
 : ItemBase(parent, st)
-, _dummyAction(CreateChild<QAction>(parent))
 , _st(st)
 , _icon(icon)
 , _text(text)
@@ -700,14 +758,6 @@ QString AboutAction::accessibilityName() {
 	return _text + u", "_q + _about;
 }
 
-bool AboutAction::isEnabled() const {
-	return true;
-}
-
-not_null<QAction*> AboutAction::action() const {
-	return _dummyAction;
-}
-
 void AboutAction::handleKeyPress(not_null<QKeyEvent*> e) {
 	if (!isSelected()) {
 		return;
@@ -719,7 +769,7 @@ void AboutAction::handleKeyPress(not_null<QKeyEvent*> e) {
 }
 
 void AboutAction::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 	const auto selected = isSelected();
 	if (selected && _st.itemBgOver->c.alpha() < 255) {
 		p.fillRect(0, 0, width(), _height, _st.itemBg);
@@ -746,7 +796,8 @@ void AboutAction::paintEvent(QPaintEvent *e) {
 	const auto &font = _st.itemStyle.font;
 	p.setFont(font);
 	p.setPen(selected ? _st.itemFgOver : _st.itemFg);
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		padding.left(),
 		padding.top(),
 		width(),
@@ -754,7 +805,8 @@ void AboutAction::paintEvent(QPaintEvent *e) {
 	const auto &aboutFont = st::peerQrMenuAboutFont;
 	p.setFont(aboutFont);
 	p.setPen(selected ? _st.itemFgShortcutOver : _st.itemFgShortcut);
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		padding.left(),
 		padding.top() + font->height,
 		width(),
@@ -1009,14 +1061,19 @@ void WaitForProfileAssets(
 		not_null<GenericBox*> box,
 		not_null<BoxState*> state,
 		not_null<PeerQrButton*> button,
+		bool gif,
 		Fn<void()> resume) {
 	const auto request = ++state->profileRenderRequest;
 	button->setBusy(true);
 	state->pendingProfileRender = [=, resume = std::move(resume)] {
+		if (!state->profileAssetsReady(gif)) {
+			return;
+		}
+		state->pendingProfileRender = nullptr;
 		button->setBusy(false);
 		resume();
 	};
-	base::call_delayed(6000, box, [=] {
+	base::call_delayed(kProfileAssetTimeout, box, [=] {
 		if (state->profileRenderRequest == request
 			&& base::take(state->pendingProfileRender)) {
 			button->setBusy(false);
@@ -1037,8 +1094,8 @@ void RenderCardImage(
 		|| RefuseImage(surface, state)) {
 		return;
 	}
-	if (state->profileAssetsReady && !state->profileAssetsReady()) {
-		WaitForProfileAssets(box, state, button, [=, done = std::move(done)] {
+	if (state->profileAssetsReady && !state->profileAssetsReady(false)) {
+		WaitForProfileAssets(box, state, button, false, [=, done = std::move(done)] {
 			RenderCardImage(box, surface, state, button, done);
 		});
 		return;
@@ -1099,47 +1156,139 @@ void RenderCardImage(
 	});
 }
 
+// Mokagram: a peer can advertise a video before its full photo arrives.
+[[nodiscard]] PhotoData *ProfilePhoto(not_null<PeerData*> peer) {
+	const auto id = peer->userpicPhotoId();
+	return id ? peer->owner().photo(id).get() : nullptr;
+}
+
+void WaitForProfileVideo(
+		not_null<GenericBox*> box,
+		not_null<BoxState*> state,
+		not_null<PeerData*> peer,
+		Fn<void(bool)> done) {
+	const auto request = ++state->profileRenderRequest;
+	const auto finish = [=, done = std::move(done)](bool ready) {
+		if (state->profileRenderRequest != request) {
+			return;
+		}
+		++state->profileRenderRequest;
+		state->profileVideoLoad.destroy();
+		done(ready);
+	};
+	const auto load = [=] {
+		const auto photo = ProfilePhoto(peer);
+		if (state->profileVideo || !photo || !photo->hasVideo()) {
+			return;
+		}
+		const auto check = [=] {
+			if (state->profileRenderRequest != request) {
+				return;
+			} else if (photo->id != peer->userpicPhotoId()
+				|| photo->videoPlaybackFailed()) {
+				finish(false);
+			} else if (state->profileVideo->ready()) {
+				finish(true);
+			}
+		};
+		state->profileVideo = std::make_unique<VideoUserpicPlayer>([=] {
+			if (state->profileRenderRequest == request) {
+				PostponeCall(box, check);
+			}
+		});
+		state->profileVideo->setup(peer, photo);
+		PostponeCall(box, check);
+	};
+	load();
+	if (!state->profileVideo) {
+		using Flag = Data::PeerUpdate::Flag;
+		peer->session().changes().peerFlagsValue(
+			peer,
+			Flag::Photo | Flag::FullInfo
+		) | rpl::on_next(load, state->profileVideoLoad);
+		if (!state->profileVideo) {
+			peer->updateFull();
+		}
+	}
+	base::call_delayed(kProfileAssetTimeout, box, [=] { finish(false); });
+}
+
 // Mokagram: record the selected profile look, not the surrounding dialog.
 void RenderProfileGif(
 		not_null<GenericBox*> box,
 		not_null<PeerQrSurface*> surface,
 		not_null<BoxState*> state,
+		not_null<PeerData*> peer,
 		not_null<PeerQrButton*> button,
 		Fn<void(QByteArray)> done) {
 	if (state->rendering || state->pendingProfileRender) {
 		return;
-	} else if (state->profileAssetsReady && !state->profileAssetsReady()) {
-		WaitForProfileAssets(box, state, button, [=, done = std::move(done)] {
-			RenderProfileGif(box, surface, state, button, done);
+	} else if (state->profileAssetsReady && !state->profileAssetsReady(true)) {
+		WaitForProfileAssets(box, state, button, true, [=, done = std::move(done)] {
+			RenderProfileGif(box, surface, state, peer, button, done);
 		});
 		return;
 	}
-	auto render = surface->prepareProfileGif();
-	if (!render) {
-		done({});
-		return;
-	}
-	const auto appearance = surface->appearance();
-	const auto cardKey = state->profileCard.cacheKey();
-	const auto current = [=] {
-		return surface->appearance() == appearance
-			&& state->profileCard.cacheKey() == cardKey;
-	};
 	state->rendering = true;
 	button->setBusy(true);
-	Mokagram::RecordProfileGif(
-		box.get(),
-		[current, render = std::move(render)](QImage &frame) {
-			return current() && render(frame);
-		},
-		!anim::Disabled() && (!appearance.emoji.empty() || appearance.gift),
-		[=, done = std::move(done)](QByteArray bytes) {
-			state->rendering = false;
-			button->setBusy(false);
-			if (current()) {
-				done(std::move(bytes));
+	const auto finish = [=, done = std::move(done)](
+			QByteArray bytes,
+			bool notify = true) {
+		state->profileVideo.reset();
+		state->rendering = false;
+		button->setBusy(false);
+		if (notify) {
+			done(std::move(bytes));
+		}
+	};
+	const auto record = [=](bool withVideo) {
+		const auto appearance = surface->appearance();
+		const auto cardKey = state->profileCard.cacheKey();
+		const auto photoId = peer->userpicPhotoId();
+		const auto current = [=] {
+			return surface->appearance() == appearance
+				&& (withVideo
+					? peer->userpicPhotoId() == photoId
+					: state->profileCard.cacheKey() == cardKey);
+		};
+		auto videoFrame = Fn<QImage(int)>();
+		if (withVideo) {
+			const auto video = state->profileVideo.get();
+			videoFrame = [=](int side) { return video->coverFrame(side); };
+		}
+		auto paintStatus = Fn<void(QPainter&, crl::time)>();
+		auto card = state->profileGifCard(withVideo, paintStatus);
+		const auto animatedStatus = bool(paintStatus);
+		auto render = surface->prepareProfileGif(
+			std::move(card), std::move(videoFrame), std::move(paintStatus));
+		if (!render) {
+			finish({});
+			return;
+		}
+		Mokagram::RecordProfileGif(
+			box.get(),
+			[current, render = std::move(render)](QImage &frame) {
+				return current() && render(frame);
+			},
+			!anim::Disabled()
+				&& (withVideo || animatedStatus || !appearance.emoji.empty() || appearance.gift),
+			[=](QByteArray bytes) {
+				finish(std::move(bytes), current());
+			});
+	};
+	const auto photo = ProfilePhoto(peer);
+	if (!anim::Disabled()
+		&& (peer->userpicHasVideo() || (photo && photo->hasVideo()))) {
+		WaitForProfileVideo(box, state, peer, [=](bool ready) {
+			if (ready) {
+				record(true);
+			} else {
+				finish({});
 			}
 		});
+	} else {
+		record(false);
+	}
 }
 
 void SetupFreeCodes(
@@ -1941,8 +2090,9 @@ void SetupAppearance(
 			ApplyServedTheme(surface, appearance, *stored, anim::type::instant);
 		}
 	}
-	Info::Profile::QrServedThemeValue(
-		peer
+	(state->profileExport
+		? ProfileExportThemeValue(peer)
+		: Info::Profile::QrServedThemeValue(peer)
 	) | rpl::on_next([=](Info::Profile::QrServedTheme &&theme) {
 		appearance->served = theme.swatch;
 		if (appearance->chosen) {
@@ -2043,33 +2193,53 @@ static void FillPeerQrBoxImpl(
 	if (profileExport) {
 		const auto view = box->lifetime().make_state<PeerUserpicView>(
 			peer->createUserpicView());
-		const auto photoId = peer->userpicPhotoId();
-		const auto full = (photoId && !peer->userpicPhotoUnknown())
-			? peer->owner().photo(photoId)->createMediaView()
+		const auto photo = ProfilePhoto(peer);
+		const auto full = photo
+			? photo->createMediaView()
 			: std::shared_ptr<Data::PhotoMedia>();
 		if (full) {
 			full->wanted(Data::PhotoSize::Large, peer->userpicPhotoOrigin());
 		}
 		const auto photoKey = box->lifetime().make_state<qint64>(-1);
 		const auto marks = box->lifetime().make_state<ProfileTitleMarks>();
-		state->profileAssetsReady = [=] {
+		state->profileAssetsReady = [=](bool gif) {
 			const auto resolved = [](const auto &emoji) {
 				return !emoji || emoji->ready();
 			};
-			return resolved(marks->support) && resolved(marks->status);
+			return resolved(marks->support)
+				&& resolved(marks->status)
+				&& (!gif || anim::Disabled() || resolved(marks->animatedStatus));
 		};
 		const auto backdrop = box->lifetime().make_state<QColor>();
-		const auto refreshCard = [=](bool force) {
+		const auto currentPhoto = [=] {
 			const auto loaded = full ? full->image(Data::PhotoSize::Large) : nullptr;
 			const auto original = loaded ? loaded->original() : QImage();
-			const auto photo = original.isNull()
-				? peer->userpicCloudImage(*view)
-				: &original;
-			const auto key = photo ? photo->cacheKey() : 0;
+			if (!original.isNull()) {
+				return original;
+			}
+			const auto fallback = peer->userpicCloudImage(*view);
+			return fallback ? *fallback : QImage();
+		};
+		state->profileGifCard = [=](
+				bool withVideo, Fn<void(QPainter&, crl::time)> &paintStatus) {
+			const auto animatedStatus = !anim::Disabled() && marks->animatedStatus;
+			if (!withVideo && !animatedStatus) {
+				return state->profileCard;
+			}
+			const auto photo = withVideo ? QImage() : currentPhoto();
+			return ProfileExportCard(
+				peer, *view, photo.isNull() ? nullptr : &photo,
+				*marks, *backdrop, st::peerQrCardWidth, withVideo,
+				animatedStatus ? &paintStatus : nullptr);
+		};
+		const auto refreshCard = [=](bool force) {
+			const auto photo = currentPhoto();
+			const auto key = photo.cacheKey();
 			if (force || *photoKey != key) {
 				*photoKey = key;
 				state->profileCard = ProfileExportCard(
-					peer, *view, photo, *marks, *backdrop, st::peerQrCardWidth);
+					peer, *view, photo.isNull() ? nullptr : &photo,
+					*marks, *backdrop, st::peerQrCardWidth);
 				surface->setProfileCard(state->profileCard);
 			}
 		};
@@ -2088,32 +2258,37 @@ static void FillPeerQrBoxImpl(
 		) | rpl::on_next([=](
 				Info::Profile::Badge::Content support,
 				EmojiStatusId status) {
-			const auto create = [=](EmojiStatusId id, auto member, auto frame) {
-				marks->*frame = QImage();
+			const auto create = [=](
+					EmojiStatusId id, auto member, QImage ProfileTitleMarks::* frame) {
+				if (frame) {
+					marks->*frame = QImage();
+				}
 				if (!id) {
 					(marks->*member).reset();
 					return;
 				}
-				const auto scale = ProfileEmojiResolution();
+				// Mokagram: the moving collectible has its own emoji cache.
+				const auto scale = ProfileEmojiResolution(
+					frame ? kProfileEmojiRatio : kProfileImageRatio);
 				marks->*member = peer->owner().customEmojiManager().create(
 					Data::EmojiStatusCustomId(id),
 					crl::guard(box, [=] {
 						PostponeCall(box, [=] {
 							const auto &emoji = marks->*member;
-							if (emoji && emoji->ready()) {
+							if (frame && emoji && emoji->ready()) {
 								auto image = ProfileMarkFrame(emoji.get());
 								if (image != marks->*frame) {
 									marks->*frame = std::move(image);
 									refreshCard(true);
 								}
 							}
-							if (state->pendingProfileRender && state->profileAssetsReady()) {
-								base::take(state->pendingProfileRender)();
+							if (const auto pending = state->pendingProfileRender) {
+								pending();
 							}
 						});
 					}),
 					Data::CustomEmojiSizeTag::Large);
-				if (const auto &emoji = marks->*member) {
+				if (const auto &emoji = marks->*member; frame && emoji) {
 					marks->*frame = ProfileMarkFrame(emoji.get());
 				}
 			};
@@ -2121,6 +2296,8 @@ static void FillPeerQrBoxImpl(
 				&ProfileTitleMarks::support, &ProfileTitleMarks::supportFrame);
 			create(status,
 				&ProfileTitleMarks::status, &ProfileTitleMarks::statusFrame);
+			create(status.collectible ? status : EmojiStatusId(),
+				&ProfileTitleMarks::animatedStatus, nullptr);
 			create(
 				EmojiStatusId{ status.collectible ? status.collectible->documentId : 0 },
 				&ProfileTitleMarks::statusBody, &ProfileTitleMarks::statusBodyFrame);
@@ -2232,7 +2409,7 @@ static void FillPeerQrBoxImpl(
 		if (!profileExport || peer->isSelf()) {
 			SetupAppearance(box, surface, state, peer, controller, copy, share);
 		} else {
-			Info::Profile::QrServedThemeValue(peer) | rpl::on_next([=](
+			ProfileExportThemeValue(peer) | rpl::on_next([=](
 					Info::Profile::QrServedTheme &&theme) {
 				const auto look = theme.swatch.appearance.empty()
 					? PeerQrDefaultAppearance()
@@ -2471,7 +2648,7 @@ static void FillPeerQrBoxImpl(
 		const auto menu = Ui::CreateChild<Ui::PopupMenu>(copy);
 		menu->addAction(ProfileExportText("Копировать картинку"), copyImage);
 		menu->addAction(ProfileExportText("Копировать как GIF"), [=] {
-			RenderProfileGif(box, surface, state, copy, [=](QByteArray gif) {
+			RenderProfileGif(box, surface, state, peer, copy, [=](QByteArray gif) {
 				const auto copied = !gif.isEmpty() && Mokagram::CopyProfileGif(gif);
 				box->uiShow()->showToast(copied
 					? ProfileExportText("GIF скопирован")
@@ -2537,7 +2714,7 @@ static void FillPeerQrBoxImpl(
 						if (path.isEmpty()) {
 							return;
 						}
-						RenderProfileGif(box, surface, state, share, [=](QByteArray gif) {
+						RenderProfileGif(box, surface, state, peer, share, [=](QByteArray gif) {
 							auto file = QSaveFile(path);
 							const auto saved = !gif.isEmpty()
 								&& file.open(QIODevice::WriteOnly)

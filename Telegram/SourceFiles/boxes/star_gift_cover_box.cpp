@@ -25,7 +25,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/effects/premium_stars_colored.h"
 #include "ui/effects/ripple_animation.h"
 #include "ui/effects/unique_gift_message_bubble.h"
-#include "ui/text/format_values.h"
 #include "ui/text/text.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
@@ -154,7 +153,7 @@ int UniqueGiftCoverMessageWidget::resizeGetHeight(int newWidth) {
 }
 
 void UniqueGiftCoverMessageWidget::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 	UniqueGiftMessageBubble::Paint(
 		p,
 		st::chatUniqueMessageBubble,

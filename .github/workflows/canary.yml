@@ -336,7 +336,7 @@ jobs:
 
     steps:
       - name: Python 3.12 for embedded plugins.
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12.10'
 
@@ -554,15 +554,15 @@ jobs:
       # renaming the stage cannot silently delete it again. The rest of the
       # Rust tree (the cargo target above all) is still pruned.
       #
-      # The tlottie and wallet-engine checkouts are kept for the same
-      # reason. Neither is built any more, they are the sources the
-      # tdesktop_rust stage compiles, so a tree that lost them can restore
-      # a valid stage key and still fail to rebuild the stage. Their cargo
-      # target trees are still dropped, and -empty has to skip them too:
-      # an empty .rs file is a legal module.
+      # The tlottie, wallet-engine, tinyasr, tinylid, tmath and tmarkdown
+      # checkouts are kept for the same reason. None of them is built on its
+      # own, they are the sources the tdesktop_rust stage compiles, so a tree
+      # that lost them can restore a valid stage key and still fail to rebuild
+      # the stage. Their cargo target trees are still dropped, and -empty has
+      # to skip them too: an empty .rs file is a legal module.
       - name: Free up some disk space.
         shell: bash
-        run: find $LibrariesPath '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' -o '(' '(' -path '*/tlottie/*' -o -path '*/wallet-engine/*' ')' ! -path '*/target/*' ')' ')' -type f ')' -o '(' -empty ! -path '*/tlottie/*' ! -path '*/wallet-engine/*' ')' ')' -delete
+        run: find $LibrariesPath '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' -o '(' '(' -path '*/tlottie/*' -o -path '*/wallet-engine/*' -o -path '*/tinyasr/*' -o -path '*/tinylid/*' -o -path '*/tmath/*' -o -path '*/tmarkdown/*' ')' ! -path '*/target/*' ')' ')' -type f ')' -o '(' -empty ! -path '*/tlottie/*' ! -path '*/wallet-engine/*' ! -path '*/tinyasr/*' ! -path '*/tinylid/*' ! -path '*/tmath/*' ! -path '*/tmarkdown/*' ')' ')' -delete
 
       - name: Save ThirdParty cache.
         if: steps.cache-third-party.outputs.cache-hit != 'true'
@@ -643,6 +643,7 @@ jobs:
           echo "$SM_CLIENT_CERT_FILE_B64" | base64 -d > /tmp/keylocker.p12
           export SM_CLIENT_CERT_FILE=/tmp/keylocker.p12
           smctl sign --keypair-alias "$SM_KEYPAIR_ALIAS" --input Telegram.exe
+          smctl sign --keypair-alias "$SM_KEYPAIR_ALIAS" --input tinyasr.dll
           smctl sign --keypair-alias "$SM_KEYPAIR_ALIAS" --input Updater.exe
           smctl sign --keypair-alias "$SM_KEYPAIR_ALIAS" --input modules/x64/TelegramWidgetHelper.exe
           # Every binary is verified here, on the exact bytes that get
@@ -650,13 +651,14 @@ jobs:
           # the publish job can re-check just the portable's Telegram.exe.
           # Per command: smctl needs Git Bash to convert SM_CLIENT_CERT_FILE.
           MSYS_NO_PATHCONV=1 signtool verify /pa /all Telegram.exe
+          MSYS_NO_PATHCONV=1 signtool verify /pa /all tinyasr.dll
           MSYS_NO_PATHCONV=1 signtool verify /pa /all Updater.exe
           MSYS_NO_PATHCONV=1 signtool verify /pa /all modules/x64/TelegramWidgetHelper.exe
           echo "signed=true" >> $GITHUB_OUTPUT
 
       - name: Azure login for update signing.
         if: needs.version.outputs.publish == 'true'
-        uses: azure/login@7ddb5af1ef8758cf1353cf3b42f940aee27ba21c # v3.0.2
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -671,7 +673,7 @@ jobs:
           # the release copy is a pinned known-good build for Windows 7,
           # while CI would grab whatever the runner's SDK ships. Canary
           # machines use the system compiler dll.
-          ./Packer.exe -path Telegram.exe -path Updater.exe \
+          ./Packer.exe -path Telegram.exe -path tinyasr.dll -path Updater.exe \
             -path modules/x64/TelegramWidgetHelper.exe \
             -target win64 \
             -version $BASE \
@@ -705,7 +707,7 @@ jobs:
           rm -rf portable
           mkdir -p portable/$CANARY_FOLDER/TelegramForcePortable portable/$CANARY_FOLDER/modules/x64
           touch portable/$CANARY_FOLDER/TelegramForcePortable/.keep
-          cp Telegram.exe portable/$CANARY_FOLDER/
+          cp Telegram.exe tinyasr.dll portable/$CANARY_FOLDER/
           cp modules/x64/TelegramWidgetHelper.exe portable/$CANARY_FOLDER/modules/x64/
           cp -R fonts portable/$CANARY_FOLDER/
           PYTHON_VERSION=$(python --version | awk '{print $2}')
@@ -717,7 +719,7 @@ jobs:
           mv $UPDATE artifact/update/
           mv $PORTABLE artifact/portable/
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         name: Upload the update.
         with:
           name: canary-win64
@@ -727,7 +729,7 @@ jobs:
       # The portable is its own artifact so its link can be handed to a
       # user in an issue; on the private lane it is transport to the
       # publish job only.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         name: Upload the portable.
         with:
           name: canary-win64-portable
@@ -853,14 +855,14 @@ jobs:
       # build input, not a leftover, and matches none of the extensions
       # kept below.
       #
-      # The tlottie and wallet-engine checkouts are kept for the same
-      # reason. Neither is built any more, they are the sources the
-      # tdesktop_rust stage compiles, so a tree that lost them can restore
-      # a valid stage key and still fail to rebuild the stage. Their cargo
-      # target trees are still dropped, and -empty has to skip them too:
-      # an empty .rs file is a legal module.
+      # The tlottie, wallet-engine, tinyasr, tinylid, tmath and tmarkdown
+      # checkouts are kept for the same reason. None of them is built on its
+      # own, they are the sources the tdesktop_rust stage compiles, so a tree
+      # that lost them can restore a valid stage key and still fail to rebuild
+      # the stage. Their cargo target trees are still dropped, and -empty has
+      # to skip them too: an empty .rs file is a legal module.
       - name: Free up some disk space.
-        run: find Libraries '(' '(' ! '(' -name '*.a' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -name 'macos_toolchain.json' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/src/wallet_engine/*' -o '(' '(' -path '*/tlottie/*' -o -path '*/wallet-engine/*' ')' ! -path '*/target/*' ')' -o -perm +111 ')' -type f ')' -o '(' -empty ! -path '*/tlottie/*' ! -path '*/wallet-engine/*' ')' ')' -delete
+        run: find Libraries '(' '(' ! '(' -name '*.a' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -name 'macos_toolchain.json' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/src/wallet_engine/*' -o '(' '(' -path '*/tlottie/*' -o -path '*/wallet-engine/*' -o -path '*/tinyasr/*' -o -path '*/tinylid/*' -o -path '*/tmath/*' -o -path '*/tmarkdown/*' ')' ! -path '*/target/*' ')' -o -perm +111 ')' -type f ')' -o '(' -empty ! -path '*/tlottie/*' ! -path '*/wallet-engine/*' ! -path '*/tinyasr/*' ! -path '*/tinylid/*' ! -path '*/tmath/*' ! -path '*/tmarkdown/*' ')' ')' -delete
 
       - name: Save Libraries cache.
         if: steps.cache-libs.outputs.cache-hit != 'true'
@@ -942,7 +944,7 @@ jobs:
           cp ../../../MACOS_TOOLCHAIN.txt macos-toolchain.txt
           tar -cf transport/mac-${{ matrix.arch }}.tar mokaGram.app Packer macos-toolchain.txt
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         name: Upload the half.
         with:
           name: canary-mac-build-${{ matrix.arch }}
@@ -1118,7 +1120,7 @@ jobs:
 
       - name: Azure login for update signing.
         if: needs.version.outputs.publish == 'true'
-        uses: azure/login@7ddb5af1ef8758cf1353cf3b42f940aee27ba21c # v3.0.2
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -1181,14 +1183,14 @@ jobs:
           mv td-update-mac-*-$BASE$CANARY_SUFFIX* artifact/update/
           mv $PORTABLE artifact/portable/
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         name: Upload the updates.
         with:
           name: canary-mac
           path: ${{ env.REPO_NAME }}/out/Release/artifact/update/
           retention-days: 7
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         name: Upload the portable.
         with:
           name: canary-mac-portable
@@ -1253,9 +1255,6 @@ jobs:
 
       - name: First set up.
         run: |
-          # The template only needs Jinja2: the distro package replaces
-          # the curl-piped poetry installer linux.yml uses, so no code
-          # from an unpinned URL runs in a job that later signs.
           sudo apt update
           sudo apt install -y python3-jinja2
           cd Telegram/build/docker/centos_env
@@ -1393,7 +1392,7 @@ jobs:
 
       - name: Azure login for update signing.
         if: needs.version.outputs.publish == 'true'
-        uses: azure/login@7ddb5af1ef8758cf1353cf3b42f940aee27ba21c # v3.0.2
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -1440,14 +1439,14 @@ jobs:
           mv $UPDATE artifact/update/
           mv $PORTABLE artifact/portable/
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         name: Upload the update.
         with:
           name: canary-linux
           path: out/Release/artifact/update/
           retention-days: 7
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         name: Upload the portable.
         with:
           name: canary-linux-portable
@@ -1510,14 +1509,15 @@ jobs:
           # Publishing unsigned binaries is never allowed: this is a hard
           # gate, not a warning. Every binary inside the update envelope
           # was verified with signtool right after signing in the build
-          # job; here the portable's Telegram.exe is re-checked as the
-          # publish-side witness.
+          # job; re-check the portable's executable and bundled DLL here.
           sudo apt-get update && sudo apt-get install -y osslsigncode
           unzip -q artifacts/portable/td-portable-win-x64-*.zip -d /tmp/winapp
-          if ! osslsigncode verify /tmp/winapp/${{ needs.version.outputs.folder }}/Telegram.exe; then
-            echo "::error::The portable Telegram.exe is not Authenticode-signed."
-            exit 1
-          fi
+          for binary in Telegram.exe tinyasr.dll; do
+            if ! osslsigncode verify "/tmp/winapp/${{ needs.version.outputs.folder }}/$binary"; then
+              echo "::error::The portable $binary is not Authenticode-signed."
+              exit 1
+            fi
+          done
 
       - name: Publish.
         env:

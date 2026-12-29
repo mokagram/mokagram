@@ -42,17 +42,11 @@ void PaintBubblePiece(
 		bool tillBottom) {
 	auto simple = args;
 	simple.geometry = geometry;
-	if (!fromTop) {
-		simple.rounding.topLeft
-			= simple.rounding.topRight
-			= Corner::None;
-	}
-	if (!tillBottom) {
-		simple.rounding.bottomLeft
-			= simple.rounding.bottomRight
-			= Corner::None;
-		simple.shadowed = false;
-	}
+	simple.rounding = BubbleRoundingForPiece(
+		args.rounding,
+		fromTop,
+		tillBottom);
+	simple.shadowed = args.shadowed && tillBottom;
 	PaintBubble(p, simple);
 }
 
@@ -555,6 +549,19 @@ QPainterPath SquirclePath(
 	AddSquircleCorner(result, rect.topLeft(), { 0., -1. }, { 1., 0. }, corner, false);
 	result.closeSubpath();
 	return result;
+}
+
+BubbleRounding BubbleRoundingForPiece(
+		BubbleRounding rounding,
+		bool fromTop,
+		bool tillBottom) {
+	if (!fromTop) {
+		rounding.topLeft = rounding.topRight = Corner::None;
+	}
+	if (!tillBottom) {
+		rounding.bottomLeft = rounding.bottomRight = Corner::None;
+	}
+	return rounding;
 }
 
 void PaintBubble(QPainter &p, const SimpleBubble &args) {

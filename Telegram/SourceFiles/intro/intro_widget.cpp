@@ -9,7 +9,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_text_entities.h"
 #include "base/platform/base_platform_info.h"
-#include "base/qt/qt_common_adapters.h"
 #include "boxes/abstract_box.h"
 #include "core/application.h"
 #include "core/update_checker.h"
@@ -31,11 +30,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_domain.h"
 #include "main/main_session.h"
 #include "mainwindow.h"
+#include "mokagram/appearance/mokagram_appearance.h"
 #include "mtproto/mtproto_dc_options.h"
 #include "storage/localstorage.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/text/format_values.h" // Ui::FormatPhone
-#include "ui/text/text_utilities.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
 #include "ui/wrap/fade_wrap.h"
@@ -53,6 +52,19 @@ namespace Intro {
 namespace {
 
 using namespace ::Intro::details;
+
+// Mokagram: use the stock corner radius in the classic login flow.
+[[nodiscard]] const style::RoundButton &IntroNextStyle() {
+	if (Mokagram::Appearance::UseMaterial3()) {
+		return st::introNextButton;
+	}
+	static const auto classic = [] {
+		auto result = st::introNextButton;
+		result.radius = style::ConvertScale(6);
+		return result;
+	}();
+	return classic;
+}
 
 [[nodiscard]] QString ComputeNewAccountCountry() {
 	if (const auto parent
@@ -82,7 +94,7 @@ Widget::Widget(
 	.controller = controller,
 	.accountBeforeIntro = base::make_weak(accountBeforeIntro),
 })
-, _nextStyle(&st::introNextButton)
+, _nextStyle(&IntroNextStyle())
 , _back(this, object_ptr<Ui::IconButton>(this, st::introBackButton))
 , _settings(
 	this,
@@ -355,7 +367,7 @@ void Widget::setInnerFocus() {
 void Widget::setupStep() {
 	getStep()->nextButtonStyle(
 	) | rpl::on_next([=](const style::RoundButton *st) {
-		const auto nextStyle = st ? st : &st::introNextButton;
+		const auto nextStyle = st ? st : &IntroNextStyle();
 		if (_nextStyle != nextStyle) {
 			_nextStyle = nextStyle;
 			const auto wasShown = _next->toggled();

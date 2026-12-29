@@ -25,7 +25,7 @@ private:
 			SettingsButton::paintEvent(e);
 			return;
 		}
-		auto p = Painter(this);
+		auto p = QPainter(this);
 		const auto over = (isOver() || isDown()) && !isDisabled();
 		if (over) {
 			auto hq = PainterHighQualityEnabler(p);

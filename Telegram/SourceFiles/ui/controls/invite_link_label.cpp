@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/controls/invite_link_label.h"
 
+#include "mokagram/appearance/mokagram_appearance.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/popup_menu.h"
@@ -64,10 +65,10 @@ InviteLinkLabel::InviteLinkLabel(
 		p.setBrush(st::filterInputInactiveBg);
 		{
 			PainterHighQualityEnabler hq(p);
-			p.drawRoundedRect(
-				_outer->rect(),
-				st::inviteLinkFieldRadius,
-				st::inviteLinkFieldRadius);
+			const auto radius = Mokagram::Appearance::UseMaterial3()
+				? st::inviteLinkFieldRadius
+				: style::ConvertScale(5);
+			p.drawRoundedRect(_outer->rect(), radius, radius);
 		}
 	}, _outer->lifetime());
 

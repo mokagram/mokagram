@@ -46,6 +46,7 @@ struct Host {
 
 // Питомец живёт, пока жив parent. Тумблер pet.clawd включает и выключает его.
 void Attach(Host host);
+void ReplyClosed(not_null<Ui::RpWidget*> parent);
 
 // Отладка (MOKAGRAM_DEBUG_CMD): clawd, clawdsheet:<png>, clawd:<действие>.
 bool DebugCommand(const QString &cmd, not_null<Main::Session*> session);

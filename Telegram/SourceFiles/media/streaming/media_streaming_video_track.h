@@ -55,6 +55,7 @@ public:
 	void addTimelineDelay(crl::time delayed);
 	bool markFrameShown();
 	[[nodiscard]] crl::time nextFrameDisplayTime() const;
+	[[nodiscard]] int64 framePts() const;
 	[[nodiscard]] QImage frame(
 		const FrameRequest &request,
 		const Instance *instance);
@@ -87,6 +88,7 @@ private:
 		FrameYUV yuv;
 		NativeFrame nativeFrame;
 		crl::time position = kTimeUnknown;
+		int64 pts = kTimeUnknown;
 		crl::time displayed = kTimeUnknown;
 		crl::time display = kTimeUnknown;
 		FrameFormat format = FrameFormat::None;
@@ -116,7 +118,11 @@ private:
 		};
 
 		// Called from the wrapped object queue.
-		void init(QImage &&cover, bool hasAlpha, crl::time position);
+		void init(
+			QImage &&cover,
+			bool hasAlpha,
+			crl::time position,
+			int64 pts);
 		[[nodiscard]] bool initialized() const;
 
 		[[nodiscard]] PrepareState prepareState(
@@ -178,6 +184,8 @@ private:
 	const int _streamRotation = 0;
 	const AVRational _streamAspect = FFmpeg::kNormalAspect;
 	std::unique_ptr<Shared> _shared;
+	// Mokagram: owned and used by the main-thread QImage fallback.
+	FFmpeg::SwscalePointer _fallbackSwscale;
 
 	using Implementation = VideoTrackObject;
 	crl::object_on_queue<Implementation> _wrapped;

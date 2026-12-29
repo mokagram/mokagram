@@ -12,7 +12,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "tgw/tgw_runtime.h"
 #include "tgw/tgw_theme.h"
 
+#include <QtGui/QImage>
+class QPainter;
+
 namespace HistoryView {
+
+class WidgetSnapshotDelegate {
+public:
+	virtual ~WidgetSnapshotDelegate() = default;
+	[[nodiscard]] virtual QImage widgetSnapshot(not_null<HistoryItem*> item) = 0;
+};
 
 struct HtmlWidgetGeometry {
 	QRect bubble;
@@ -40,7 +49,7 @@ public:
 		Element *replacing);
 	~HtmlWidget();
 
-	void draw(Painter &p, const PaintContext &context) const override;
+	void draw(QPainter &p, const PaintContext &context) const override;
 	TextState textState(QPoint point, StateRequest request) const override;
 	void updatePressed(QPoint point) override;
 
@@ -109,14 +118,17 @@ private:
 	[[nodiscard]] Tgw::RendererCore *pointerCore() const;
 	void pressCard();
 	void releaseCard();
-	void drawStopped(
-		Painter &p,
+	void drawStopped(QPainter &p, const PaintContext &context, QRect card) const;
+	void drawStatus(
+		QPainter &p,
 		const PaintContext &context,
-		QRect card) const;
+		QRect card,
+		const QString &text) const;
 	void runtimeHeightChanged();
 	void runtimeHeavyChanged();
 
 	const Tgw::Anchors _anchors;
+	std::optional<QImage> _snapshot;
 	std::unique_ptr<Tgw::Runtime> _runtime;
 	const ClickHandlerPtr _cardLink;
 	mutable Tgw::ThemeKey _themeKey;

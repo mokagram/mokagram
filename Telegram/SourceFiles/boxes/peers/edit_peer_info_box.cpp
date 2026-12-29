@@ -60,7 +60,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/bot/starref/info_bot_starref_join_widget.h"
 #include "info/bot/starref/info_bot_starref_setup_widget.h"
 #include "info/channel_statistics/boosts/info_boosts_widget.h"
-#include "info/channel_statistics/earn/earn_format.h"
 #include "info/channel_statistics/earn/earn_icons.h"
 #include "info/channel_statistics/earn/info_channel_earn_widget.h"
 #include "info/profile/info_profile_values.h"
@@ -68,7 +67,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mtproto/sender.h"
 #include "info/info_memento.h"
 #include "lang/lang_hardcoded.h"
-#include "lang/lang_keys.h"
 #include "main/main_app_config.h"
 #include "mokagram/appearance/mokagram_appearance.h"
 #include "settings/settings_common.h"
@@ -78,7 +76,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/controls/userpic_button.h"
 #include "ui/effects/premium_graphics.h"
 #include "ui/text/text_utilities.h"
-#include "ui/toast/toast.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
@@ -88,7 +85,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/wrap/vertical_blocks.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/new_badges.h"
-#include "ui/rect.h"
 #include "ui/rp_widget.h"
 #include "ui/ui_utility.h"
 #include "ui/vertical_list.h"
@@ -106,6 +102,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtSvg/QSvgRenderer>
 
 namespace {
+
+[[nodiscard]] const style::InputField &PeerDescriptionFieldStyle() {
+	if (Mokagram::Appearance::UseMaterial3()) {
+		return st::editPeerDescription;
+	}
+	static const auto classic = [] {
+		auto result = st::editPeerDescription;
+		const auto vertical = style::ConvertScale(7);
+		result.textBg = st::transparent;
+		result.textMargins = QMargins(0, vertical, 0, vertical);
+		result.borderActive = 0;
+		result.borderRadius = 0;
+		result.heightMin = style::ConvertScale(32);
+		return result;
+	}();
+	return classic;
+}
+
 
 constexpr auto kBotManagerUsername = "BotFather"_cs;
 constexpr auto kWelcomePreviewLength = 8;
@@ -863,7 +877,7 @@ object_ptr<Ui::RpWidget> Controller::createDescriptionEdit() {
 	const auto field = result->add(
 		object_ptr<Ui::InputField>(
 			result.data(),
-			st::editPeerDescription,
+			PeerDescriptionFieldStyle(),
 			Ui::InputField::Mode::MultiLine,
 			tr::lng_create_group_description(),
 			_peer->about()),
